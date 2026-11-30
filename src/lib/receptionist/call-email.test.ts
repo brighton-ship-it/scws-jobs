@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCallEmail, extractCallOutcome, jobberJobUrl, shortWindow, twilioCallSidFromVapi } from './call-email.ts';
+import { buildCallEmail, callSidFromRecordingFallback, extractCallOutcome, jobberJobUrl, shortWindow, twilioCallSidFromVapi } from './call-email.ts';
 import { FALLBACK_MARKER, isFallbackCandidate } from './alert-fallback.ts';
 import { resolveOfficeToolBatch, type OfficeRequestDeps } from './office-callback.ts';
 
@@ -125,6 +125,23 @@ describe('one email per call: outcome and subject', () => {
     assert.match(urgent.text, /Vapi call id: vapi-ann/);
     const ordinary = buildCallEmail({ outcome, callSid: sid, vapiCallId: 'vapi-ann' });
     assert.doesNotMatch(ordinary.text, /Twilio CallSid/);
+  });
+
+  it('uses a recording CallSid only when this caller has exactly one row in the window', () => {
+    const one = 'CA11111111111111111111111111111111';
+    const other = 'CA22222222222222222222222222222222';
+    assert.equal(callSidFromRecordingFallback([{ call_sid: one }]), one);
+    assert.equal(callSidFromRecordingFallback([
+      { call_sid: one },
+      { call_sid: other },
+    ]), null);
+    assert.equal(callSidFromRecordingFallback([]), null);
+    assert.equal(callSidFromRecordingFallback([{ call_sid: ' ' }]), null);
+    const outcome = extractCallOutcome(calls(['c3', 'createCallback', { phone: '7605550198', callerName: 'Ann Lee', reason: 'no water' }, { success: true }]));
+    const mail = buildCallEmail({ outcome, urgent: true, callSid: null, vapiCallId: 'vapi-ann' });
+    assert.match(mail.text, /Vapi call id: vapi-ann/);
+    assert.doesNotMatch(mail.text, /Twilio CallSid/);
+    assert.doesNotMatch(mail.text, /ops\/calls\?call=/);
   });
 });
 

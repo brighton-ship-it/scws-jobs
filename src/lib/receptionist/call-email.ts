@@ -284,6 +284,16 @@ function sidText(value: unknown): string | null {
   return TWILIO_CALL_SID.test(trimmed) ? trimmed : null;
 }
 
+/**
+ * Recording fallback for a CallSid. The query is already limited to this caller
+ * from 10 minutes before the call to 2 minutes after. Use it only when that
+ * window has exactly one row. A repeat caller with two rows gets no CallSid.
+ */
+export function callSidFromRecordingFallback(rows: Array<{ call_sid?: string | null }> | null | undefined): string | null {
+  if (!rows || rows.length !== 1) return null;
+  return sidText(rows[0]?.call_sid);
+}
+
 /** Twilio CallSid on a Vapi call, when the provider id is a CallSid. */
 export function twilioCallSidFromVapi(call: unknown): string | null {
   const record = call && typeof call === 'object' && !Array.isArray(call) ? call as Record<string, unknown> : null;

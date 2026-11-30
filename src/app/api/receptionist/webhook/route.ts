@@ -9,7 +9,7 @@ import { handleSendPayEmail, handleSendPayLink, paymentHostForLog } from '@/lib/
 import { authorizeVapiWebhook } from '@/lib/receptionist/vapi-webhook-auth';
 import { handleCheckSchedule, resolveReceptionistJobberToken } from '@/lib/receptionist/check-schedule';
 import { handleBookServiceCall } from '@/lib/receptionist/book-service-call';
-import { buildCallEmail, extractCallOutcome, twilioCallSidFromVapi } from '@/lib/receptionist/call-email';
+import { buildCallEmail, callSidFromRecordingFallback, extractCallOutcome, twilioCallSidFromVapi } from '@/lib/receptionist/call-email';
 import { deliverMikeCallEmail } from '@/lib/phone-calls/missed-alert';
 import { diversionNumbers, jobberClientLine, leadSourceLine, resolveLeadSource, vapiAnsweredNumber, type RecordingHint } from '@/lib/receptionist/lead-source';
 import { formatDurationLabel, resolveCallDurationSec } from '@/lib/receptionist/call-duration';
@@ -565,10 +565,7 @@ export async function POST(request: NextRequest) {
           .order('started_at', { ascending: false })
           .limit(5);
         recordings = (recRows || []) as RecordingHint[];
-        if (!twilioCallSid) {
-          const fromRecording = recordings.find((row) => typeof row.call_sid === 'string' && row.call_sid.trim());
-          twilioCallSid = fromRecording?.call_sid?.trim() || null;
-        }
+        if (!twilioCallSid) twilioCallSid = callSidFromRecordingFallback(recordings);
       }
       leadLine = callbackAttempt
         ? 'Lead source: Mike callback (outbound call)'
