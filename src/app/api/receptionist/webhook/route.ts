@@ -44,6 +44,7 @@ import {
 import { bookingRowForBookedJob, endOfCallLeadAction, shouldRecordBookedJob } from '@/lib/receptionist/booked-job-record';
 import { decideAddressCorrection, updateBookedPropertyAddress, type AddressAudit } from '@/lib/receptionist/address-correction';
 import { etaCallbackOwner, mikeCallTaskPlan, withLateTechCallback } from '@/lib/receptionist/late-tech';
+import { jobberIdsFromMessages, runJobberCallback, searchCallerJobberLink } from '@/lib/receptionist/jobber-callback-task';
 import { BOOK_TOOL_NAMES, checkBookingConsent, consentTurnsFromVapiBody } from '@/lib/receptionist/booking-consent';
 import { buildMissedServiceFlag, isMissingNeedsCallbackColumn } from '@/lib/receptionist/missed-service-flag';
 import { callerTownContext, rememberLookupCaller, withTownGuard } from '@/lib/receptionist/town-guard';
@@ -433,8 +434,9 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Office task. Pump and service go to Brian Schroeder. Drilling goes to Damian Famania.
+    // Office task. New drilling, deepening, or abandoning a well goes to Damian. Everything else goes to Brian.
     let taskCreated = false;
+    const lateWindow = await lateWindowForCall(call.id);
     try {
       const taskDescription = [
         `Mike received call at ${startTime.toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`,
@@ -449,7 +451,6 @@ export async function POST(request: NextRequest) {
         customerId ? `Customer: ${process.env.NEXT_PUBLIC_APP_URL || 'https://scws-jobs.vercel.app'}/customers/${customerId}` : '',
       ].filter(Boolean).join('\n');
 
-      const lateWindow = await lateWindowForCall(call.id);
       const owner = etaCallbackOwner(lateWindow?.service || serviceNeeded || summary);
       const byEmail = await supabase.from('users').select('id').eq('email', owner.email).maybeSingle();
       const byName = byEmail.data?.id
@@ -629,7 +630,53 @@ export async function POST(request: NextRequest) {
       false,
     );
 
-    console.log(`[Receptionist] Call processed: ${call.id} - ${customerName || phone} - Task: ${taskCreated}`);
+    let jobberTask: 'created' | 'skipped' | 'failed' = 'skipped';
+    try {
+      const { data: noteRow } = await supabase.from('receptionist_calls').select('notes').eq('id', callRecordId).maybeSingle();
+      const link = jobberIdsFromMessages(rawMessages);
+      const result = await runJobberCallback({
+        vapiCallId: call.id || '',
+        phone,
+        name: customerName || outcome.name || '',
+        city: city || outcome.city || '',
+        reason: lateWindow
+          ? 'tech running late, need an ETA'
+          : (outcome.issue || serviceNeeded || summary || 'callback'),
+        summary: summary || outcome.issue || '',
+        workText: lateWindow?.service || serviceNeeded || summary || outcome.issue || '',
+        emergency: outcome.emergency,
+        lateTech: Boolean(lateWindow),
+        needsFollowUp: Boolean(lateWindow) || outcome.callback || outcome.emergency || missedService.flag,
+        booked: outcome.booked,
+        testCall: isReceptionistTestCaller(phone),
+        now: new Date(),
+        clientId: link.clientId,
+        propertyId: link.propertyId,
+        notes: typeof noteRow?.notes === 'string' ? noteRow.notes : null,
+      }, {
+        findLink: link.clientId
+          ? undefined
+          : () => searchCallerJobberLink(phone, address || outcome.address || ''),
+      });
+      jobberTask = result.status === 'created' ? 'created' : result.status === 'failed' ? 'failed' : 'skipped';
+      if (result.status === 'failed') {
+        console.error('[Receptionist] Jobber callback task failed:', result.error);
+      } else if (result.status === 'created') {
+        const { error: noteError } = await supabase
+          .from('receptionist_calls')
+          .update({ notes: result.notes })
+          .eq('id', callRecordId);
+        if (noteError) console.error('[Receptionist] Jobber callback task note failed:', noteError.message);
+      }
+    } catch (jobberTaskErr) {
+      jobberTask = 'failed';
+      console.error(
+        '[Receptionist] Jobber callback task failed:',
+        jobberTaskErr instanceof Error ? jobberTaskErr.message : jobberTaskErr,
+      );
+    }
+
+    console.log(`[Receptionist] Call processed: ${call.id} - ${customerName || phone} - Task: ${taskCreated} - Jobber: ${jobberTask}`);
 
     if (callbackAttempt) {
       try {
@@ -652,6 +699,7 @@ export async function POST(request: NextRequest) {
       is_new_customer: isNewCustomer,
       is_urgent: isUrgent,
       task_created: taskCreated,
+      jobber_task: jobberTask,
       email_sent: emailResult?.success || false,
       email_error: emailResult?.error || null,
     });

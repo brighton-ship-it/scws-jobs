@@ -9,6 +9,7 @@ import {
   callerSaysTechNotHere,
   etaCallbackOwner,
   etaTaskPlan,
+  mikeCallIsDamianWork,
   mikeCallTaskPlan,
   taskAssigneeEmail,
   withLateTechCallback,
@@ -235,6 +236,23 @@ describe('late-tech routing', () => {
     assert.equal(taskAssigneeEmail({ workText: 'Abandon well' }), 'damian@scwellservice.com');
     assert.equal(taskAssigneeEmail({ workText: '' }), 'bschroeder@scwellservice.com');
     assert.notEqual(taskAssigneeEmail({ workText: 'Service Call' }), 'travis@scwellservice.com');
+    for (const brianWork of [
+      'pump and piping install on a new well',
+      'pump install on a new well',
+      'wiring on a new well',
+      'well certification',
+      'WCR request',
+      'need a WCR for the new well',
+      'well completion report',
+      'Deepen Pump Setting',
+    ]) {
+      assert.equal(mikeCallIsDamianWork(brianWork), false, brianWork);
+      assert.equal(etaCallbackOwner(brianWork).email, 'bschroeder@scwellservice.com', brianWork);
+    }
+    for (const damianWork of ['New Well Drilling', 'Air rotary new well', 'Deepen Existing Well', 'Abandon well', 'Well Destruction']) {
+      assert.equal(mikeCallIsDamianWork(damianWork), true, damianWork);
+      assert.equal(etaCallbackOwner(damianWork).email, 'damian@scwellservice.com', damianWork);
+    }
     const ordinary = mikeCallTaskPlan({
       owner: etaCallbackOwner('no water'),
       customerLabel: 'Judy Moon',
