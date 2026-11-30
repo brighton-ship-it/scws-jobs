@@ -9,7 +9,7 @@ import { handleSendPayEmail, handleSendPayLink, paymentHostForLog } from '@/lib/
 import { authorizeVapiWebhook } from '@/lib/receptionist/vapi-webhook-auth';
 import { handleCheckSchedule, resolveReceptionistJobberToken } from '@/lib/receptionist/check-schedule';
 import { handleBookServiceCall } from '@/lib/receptionist/book-service-call';
-import { buildCallEmail, extractCallOutcome } from '@/lib/receptionist/call-email';
+import { buildCallEmail, extractCallOutcome, twilioCallSidFromVapi } from '@/lib/receptionist/call-email';
 import { deliverMikeCallEmail } from '@/lib/phone-calls/missed-alert';
 import { diversionNumbers, jobberClientLine, leadSourceLine, resolveLeadSource, vapiAnsweredNumber, type RecordingHint } from '@/lib/receptionist/lead-source';
 import { formatDurationLabel, resolveCallDurationSec } from '@/lib/receptionist/call-duration';
@@ -550,6 +550,7 @@ export async function POST(request: NextRequest) {
     // Where the lead came from: the dialed number (SIP Diversion) plus any Twilio
     // tracking-line recording for this caller just before Mike answered.
     let leadLine: string | null = null;
+    let twilioCallSid = twilioCallSidFromVapi(message.call || body.call || call);
     try {
       const vapiCall = message.call || body.call || call;
       let recordings: RecordingHint[] = [];
@@ -557,13 +558,17 @@ export async function POST(request: NextRequest) {
         const t = startTime.getTime();
         const { data: recRows } = await (supabase as any)
           .from('inbound_call_recordings')
-          .select('tracking_number, source, started_at')
+          .select('tracking_number, source, started_at, call_sid')
           .eq('caller_number', `+1${phone.slice(-10)}`)
           .gte('started_at', new Date(t - 10 * 60_000).toISOString())
           .lte('started_at', new Date(t + 2 * 60_000).toISOString())
           .order('started_at', { ascending: false })
           .limit(5);
         recordings = (recRows || []) as RecordingHint[];
+        if (!twilioCallSid) {
+          const fromRecording = recordings.find((row) => typeof row.call_sid === 'string' && row.call_sid.trim());
+          twilioCallSid = fromRecording?.call_sid?.trim() || null;
+        }
       }
       leadLine = callbackAttempt
         ? 'Lead source: Mike callback (outbound call)'
@@ -581,6 +586,8 @@ export async function POST(request: NextRequest) {
       fallbackAddress: address,
       fallbackIssue: serviceNeeded,
       urgent: isUrgent || lateAlert.urgent,
+      callSid: twilioCallSid,
+      vapiCallId: call.id,
       autoFlagged: missedService.flag,
       summary,
       transcript,

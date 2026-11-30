@@ -70,7 +70,7 @@ export function vapiAnsweredNumber(call: unknown): string | null {
   return m ? digits10(m[1]) : null;
 }
 
-export type RecordingHint = { tracking_number?: string | null; source?: string | null; started_at?: string | null };
+export type RecordingHint = { tracking_number?: string | null; source?: string | null; started_at?: string | null; call_sid?: string | null };
 
 export type LeadSource = { label: string | null; dialed: string | null };
 

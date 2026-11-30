@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCallEmail, extractCallOutcome, jobberJobUrl, shortWindow } from './call-email.ts';
+import { buildCallEmail, extractCallOutcome, jobberJobUrl, shortWindow, twilioCallSidFromVapi } from './call-email.ts';
 import { FALLBACK_MARKER, isFallbackCandidate } from './alert-fallback.ts';
 import { resolveOfficeToolBatch, type OfficeRequestDeps } from './office-callback.ts';
 
@@ -110,6 +110,21 @@ describe('one email per call: outcome and subject', () => {
     assert.equal(jobberJobUrl(JOB_GID), 'https://secure.getjobber.com/jobs/159691229');
     assert.equal(jobberJobUrl(''), '');
     assert.equal(shortWindow('Friday, October 16', 'between 11:00 AM and 1:00 PM'), 'Friday, October 16 11 AM-1 PM');
+  });
+
+  it('an urgent callback carries the ops call link, the Twilio CallSid, and the Vapi call id', () => {
+    const sid = 'CA085fc32751c1bc4408f34a05ce7503cb';
+    assert.equal(twilioCallSidFromVapi({ phoneCallProviderId: sid }), sid);
+    assert.equal(twilioCallSidFromVapi({ transport: { callSid: sid } }), sid);
+    assert.equal(twilioCallSidFromVapi({ phoneCallProviderId: 'not-a-sid' }), null);
+    const outcome = extractCallOutcome(calls(['c3', 'createCallback', { phone: '7605550198', callerName: 'Ann Lee', reason: 'no water' }, { success: true }]));
+    const urgent = buildCallEmail({ outcome, urgent: true, callSid: sid, vapiCallId: 'vapi-ann' });
+    assert.match(urgent.subject, /URGENT/);
+    assert.match(urgent.text, new RegExp(`Call: https://scws-jobs\\.vercel\\.app/ops/calls\\?call=${sid}`));
+    assert.match(urgent.text, new RegExp(`Twilio CallSid: ${sid}`));
+    assert.match(urgent.text, /Vapi call id: vapi-ann/);
+    const ordinary = buildCallEmail({ outcome, callSid: sid, vapiCallId: 'vapi-ann' });
+    assert.doesNotMatch(ordinary.text, /Twilio CallSid/);
   });
 });
 

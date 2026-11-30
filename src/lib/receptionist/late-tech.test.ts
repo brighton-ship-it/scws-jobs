@@ -136,9 +136,14 @@ describe('late tech', () => {
         jobId: '',
       },
       urgent: alert.urgent,
+      callSid: 'CA085fc32751c1bc4408f34a05ce7503cb',
+      vapiCallId: 'vapi-judy',
     });
     assert.match(mail.subject, /URGENT/);
     assert.match(mail.text, /tech running late, needs ETA/);
+    assert.match(mail.text, /https:\/\/scws-jobs\.vercel\.app\/ops\/calls\?call=CA085fc32751c1bc4408f34a05ce7503cb/);
+    assert.match(mail.text, /Twilio CallSid: CA085fc32751c1bc4408f34a05ce7503cb/);
+    assert.match(mail.text, /Vapi call id: vapi-judy/);
     assert.equal(mail.subject.includes('EMERGENCY'), false);
 
     const emergency = officeRequestFromTool('flagEmergency', params, '7604642824');
@@ -274,11 +279,12 @@ describe('late-tech routing', () => {
       'need a WCR for the new well',
       'well completion report',
       'Deepen Pump Setting',
+      'pump test',
     ]) {
       assert.equal(mikeCallIsDamianWork(brianWork), false, brianWork);
       assert.equal(etaCallbackOwner(brianWork).email, 'bschroeder@scwellservice.com', brianWork);
     }
-    for (const damianWork of ['New Well Drilling', 'Air rotary new well', 'Deepen Existing Well', 'Abandon well', 'Well Destruction']) {
+    for (const damianWork of ['New Well Drilling', 'Air rotary new well', 'Deepen Existing Well', 'Abandon well', 'Well Destruction', 'test hole', 'pilot hole', 'Pilot holes', 'pump install after the test hole']) {
       assert.equal(mikeCallIsDamianWork(damianWork), true, damianWork);
       assert.equal(etaCallbackOwner(damianWork).email, 'damian@scwellservice.com', damianWork);
     }

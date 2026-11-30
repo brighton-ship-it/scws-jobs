@@ -104,7 +104,7 @@ export function applyLateArrival<T extends ScheduleLookupResult>(
   };
 }
 
-/** Brian Schroeder owns pump and service calls. Damian owns new drilling, deepening, and abandonment. Never Travis. */
+/** Brian owns pump and service. Damian owns new drilling, deepening, abandonment, test holes, and pilot holes. */
 export const ETA_OWNER_BRIAN = { name: 'Brian Schroeder', email: 'bschroeder@scwellservice.com' } as const;
 export const ETA_OWNER_DAMIAN = { name: 'Damian Famania', email: 'damian@scwellservice.com' } as const;
 
@@ -114,20 +114,21 @@ const DEEPEN = /\bdeepen\w*\b/i;
 const DEEPEN_THE_WELL = /\bdeepen\w*\s+(?:the\s+|an?\s+|existing\s+)?well\b/i;
 const DEEPEN_THE_PUMP = /\bdeepen\w*\s+(?:the\s+)?pump(?:\s+setting)?\b/i;
 const ABANDON_WELL = /\b(?:abandon\w*|well\s+destruction)\b/i;
+const TEST_OR_PILOT_HOLE = /\b(?:test|pilot)\s+holes?\b/i;
 const PUMP_WIRE_PIPE = /\b(?:pumps?|piping|pipes?|wiring|wires?|electrical)\b/i;
 const CERT_OR_WCR = /\b(?:well\s+certif\w*|certif\w*(?:\s+\S+){0,4}\s+well|wcr|well\s+completion\s+report)\b/i;
 
 /**
- * Damian only when the work is drilling a new well, deepening a well, or
- * abandoning a well. Pump, wiring, or piping on a new well, and a well
- * certification or WCR request, stay with Brian.
+ * Damian for a new drill, deepening, abandonment, a test hole, or a pilot hole.
+ * Pump, wiring, or piping on a new well, and a well certification or WCR
+ * request, stay with Brian.
  */
 export function mikeCallIsDamianWork(workText: string | null | undefined): boolean {
   const t = (workText ?? '').replace(DRILL_RIG_ASIDE, ' ');
   const newDrilling = NEW_DRILLING.test(t);
   const abandon = ABANDON_WELL.test(t);
   const deepenWell = DEEPEN.test(t) && (DEEPEN_THE_WELL.test(t) || !DEEPEN_THE_PUMP.test(t));
-  if (newDrilling || abandon || deepenWell) return true;
+  if (newDrilling || abandon || deepenWell || TEST_OR_PILOT_HOLE.test(t)) return true;
   if (CERT_OR_WCR.test(t) || PUMP_WIRE_PIPE.test(t)) return false;
   return /\bnew\s+well\b/i.test(t);
 }
