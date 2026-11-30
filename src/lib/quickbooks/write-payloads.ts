@@ -1335,20 +1335,35 @@ export function parseSetLineTaxCodes(value: unknown): LineTaxCodeChange[] {
   });
 }
 
+/**
+ * Contribution of one line to the invoice total.
+ * QuickBooks stores DiscountLineDetail amounts as positive numbers and subtracts them.
+ * GroupLineDetail amounts are part of the total.
+ */
+function chargeContribution(line: Record<string, any>): number {
+  const type = String(line?.DetailType || '');
+  if (type === 'SubTotalLineDetail' || type === 'DescriptionOnly') return 0;
+  const amount = Number(line?.Amount);
+  if (!Number.isFinite(amount)) return 0;
+  if (type === 'DiscountLineDetail') return -Math.abs(amount);
+  if (type === 'SalesItemLineDetail' || type === 'GroupLineDetail') return amount;
+  return 0;
+}
+
 /** Reject a negative invoice total or a negative taxable subtotal. A smaller discount is allowed. */
 export function assertInvoiceAmounts(lines: Array<Record<string, any>>): void {
   let total = 0;
   let taxable = 0;
   let sawTax = false;
   for (const line of lines) {
+    total += chargeContribution(line);
     const type = String(line?.DetailType || '');
-    if (type === 'SubTotalLineDetail' || type === 'DescriptionOnly') continue;
-    const amount = Number(line?.Amount);
-    if (!Number.isFinite(amount)) continue;
-    if (type === 'SalesItemLineDetail' || type === 'DiscountLineDetail') total += amount;
     if (type === 'SalesItemLineDetail' && line?.SalesItemLineDetail?.TaxCodeRef?.value === 'TAX') {
-      sawTax = true;
-      taxable += amount;
+      const amount = Number(line?.Amount);
+      if (Number.isFinite(amount)) {
+        sawTax = true;
+        taxable += amount;
+      }
     }
   }
   total = Math.round(total * 100) / 100;
@@ -1358,12 +1373,7 @@ export function assertInvoiceAmounts(lines: Array<Record<string, any>>): void {
 }
 
 function invoiceChargeSum(lines: Array<Record<string, any>>): number {
-  const sum = lines.reduce((total, line) => {
-    const type = String(line?.DetailType || '');
-    if (type !== 'SalesItemLineDetail' && type !== 'DiscountLineDetail') return total;
-    const amount = Number(line?.Amount);
-    return Number.isFinite(amount) ? total + amount : total;
-  }, 0);
+  const sum = lines.reduce((total, line) => total + chargeContribution(line), 0);
   return Math.round(sum * 100) / 100;
 }
 

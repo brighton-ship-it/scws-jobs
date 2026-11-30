@@ -175,8 +175,10 @@ export type ImportInvoicePlan = {
   addressSource?: 'job' | 'client_property' | 'client_property_ambiguous' | 'billing' | null;
   /** Candidate properties when the client has more than one and none was selected automatically. */
   addressWarning?: string | null;
-  /** Set when the tax rate could not be read, so the computed-tax check did not run. */
+  /** Set when the tax rate could not be read, so the computed-tax check did not run. Confirm will not post the invoice. */
   taxRateWarning?: string | null;
+  /** TAX lines on items QuickBooks marks Taxable false. Those lines stay in the taxable base. Not a refusal. */
+  nonTaxableItemWarning?: string | null;
   total: number;
   taxAmount: number;
   paymentsTotal: number;
@@ -879,7 +881,7 @@ export function isExemptTaxCategory(id: string | null | undefined, name?: string
   return /exempt|non-?taxable|nontaxable/i.test(name || '');
 }
 
-/** Why QuickBooks would ignore TAX on a line that uses this item. Null when the line can be taxed. */
+/** Why QuickBooks would ignore TAX on a line that uses this item. Taxable false is not a refusal. */
 export function taxLineItemProblem(item: ItemTaxSnapshot): string | null {
   const who = `QuickBooks item ${item.id}${item.name ? ` (${item.name})` : ''}`;
   if (isExemptTaxCategory(item.taxClassificationId, item.taxClassificationName)) {
@@ -887,10 +889,15 @@ export function taxLineItemProblem(item: ItemTaxSnapshot): string | null {
     const category = item.taxClassificationName ? `${id} (${item.taxClassificationName})` : id;
     return `${who} has exempt tax category ${category}. QuickBooks will leave a TAX line that uses it out of the taxable base.`;
   }
-  if (item.taxable === false) {
-    return `${who} is non-taxable. QuickBooks will not tax a line that uses it.`;
-  }
   return null;
+}
+
+/** A TAX line on an item marked Taxable false. QuickBooks still taxes it, so the amount stays in the base. */
+export function nonTaxableItemNote(item: ItemTaxSnapshot): string | null {
+  if (item.taxable !== false) return null;
+  if (isExemptTaxCategory(item.taxClassificationId, item.taxClassificationName)) return null;
+  const who = `QuickBooks item ${item.id}${item.name ? ` (${item.name})` : ''}`;
+  return `${who} is marked Taxable false. A TAX line on it is still taxed, so the amount stays in the taxable base.`;
 }
 
 export type PlannedTaxCheck = {
@@ -898,8 +905,10 @@ export type PlannedTaxCheck = {
   expectedTaxableAmount: number;
   expectedTax: number | null;
   reason: string | null;
-  /** Set when a taxable base exists but the tax rate could not be read. The match check does not run. */
+  /** Set when a taxable base exists but the tax rate could not be read. Confirm will not post. */
   taxRateWarning: string | null;
+  /** TAX lines whose items are Taxable false. They are included in the taxable base. */
+  nonTaxableItemWarning: string | null;
 };
 
 /** Tax QuickBooks will compute from the lines we would send, after exempt and non-taxable items are left out. */
@@ -911,7 +920,7 @@ export function assessImportTax(input: {
   rate: number | null;
   taxOverride: boolean;
   absorbExpectedTax: number | null;
-  /** Skip only the Taxable:false refusal. Exempt categories still block. */
+  /** Kept for callers. It does not lift an exempt-category block and is not required when an item is Taxable false. */
   allowTaxOnNonTaxableItems?: boolean;
   /** Refuse when the computed tax cannot be shown to match Jobber, including when the rate is missing. */
   requireTaxMatch?: boolean;
@@ -927,10 +936,18 @@ export function assessImportTax(input: {
     if (taxCode !== 'TAX' || !itemId) return null;
     const item = input.items.get(itemId);
     if (!item) return null;
-    const problem = taxLineItemProblem(item);
-    if (!problem) return null;
-    if (input.allowTaxOnNonTaxableItems && item.taxable === false && !isExemptTaxCategory(item.taxClassificationId, item.taxClassificationName)) return null;
-    return problem;
+    return taxLineItemProblem(item);
+  };
+  const itemWarnings: string[] = [];
+  const seenWarnings = new Set<string>();
+  const noteItem = (itemId: string | null, taxCode: string | null) => {
+    if (taxCode !== 'TAX' || !itemId) return;
+    const item = input.items.get(itemId);
+    if (!item) return;
+    const note = nonTaxableItemNote(item);
+    if (!note || seenWarnings.has(note)) return;
+    seenWarnings.add(note);
+    itemWarnings.push(note);
   };
   const lines = input.invoiceLines.map((line, index) => {
     const body = input.bodyLines[index];
@@ -938,6 +955,7 @@ export function assessImportTax(input: {
     const item = line.itemId ? input.items.get(line.itemId) ?? null : null;
     const problem = problemFor(line.itemId, taxCode);
     if (problem) push(problem);
+    noteItem(line.itemId, taxCode);
     const amount = body ? body.amount : line.amount;
     return {
       name: line.name,
@@ -950,6 +968,7 @@ export function assessImportTax(input: {
   let base = 0;
   for (const body of input.bodyLines) {
     if (body.taxCode !== 'TAX') continue;
+    noteItem(body.itemId, body.taxCode);
     const problem = problemFor(body.itemId, body.taxCode);
     if (problem) {
       push(problem);
@@ -980,7 +999,14 @@ export function assessImportTax(input: {
   if (mustMatch && expectedTax != null && Math.abs(expectedTax - target) > TAX_MATCH) {
     push(`Computed tax ${expectedTax} on taxable amount ${money(base)} does not match ${targetLabel} ${target} within $0.01.`);
   }
-  return { lines, expectedTaxableAmount: money(base), expectedTax, reason: problems.length ? problems.join(' ') : null, taxRateWarning };
+  return {
+    lines,
+    expectedTaxableAmount: money(base),
+    expectedTax,
+    reason: problems.length ? problems.join(' ') : null,
+    taxRateWarning,
+    nonTaxableItemWarning: itemWarnings.length ? itemWarnings.join(' ') : null,
+  };
 }
 
 function taxableLineBase(invoice: JobberInvoiceForQbo, negativeTaxable: boolean, forcedNon: Set<number>): number {
@@ -1721,6 +1747,7 @@ export async function runJobberInvoiceImport(
           expectedTaxableAmount: assessed.expectedTaxableAmount,
           expectedTax: assessed.expectedTax,
           ...(assessed.taxRateWarning ? { taxRateWarning: assessed.taxRateWarning } : {}),
+          ...(assessed.nonTaxableItemWarning ? { nonTaxableItemWarning: assessed.nonTaxableItemWarning } : {}),
           ...(taxOnNonTaxableItems ? { allowTaxOnNonTaxableItems: taxOnNonTaxableItems } : {}),
           ...(expenseProblem || assessed.reason ? { status: 'blocked' as const, reason: [expenseProblem, assessed.reason].filter(Boolean).join(' '), body: null } : {}),
         };
@@ -1823,6 +1850,11 @@ export async function runJobberInvoiceImport(
       posted.push(entry);
       continue;
     }
+    if (row.taxRateWarning) {
+      entry.invoice = { wrote: false, id: null, error: row.taxRateWarning };
+      posted.push(entry);
+      continue;
+    }
     // Computed tax is compared to Jobber before any create. taxOverride is the opt-in that sets TotalTax instead.
     if (!taxOverride && row.expectedTax != null) {
       const target = row.absorb ? row.absorb.expectedQboTax : money(row.taxAmount);
@@ -1834,13 +1866,22 @@ export async function runJobberInvoiceImport(
     }
     const invoiceBody = { ...row.body, ...(customerId ? { CustomerRef: { value: customerId } } : {}) };
     const allowance = row.allowTaxOnNonTaxableItems;
+    const changes: Record<string, unknown> = {};
+    if (allowance) {
+      changes.allowTaxOnNonTaxableItems = true;
+      changes.reason = allowance.reason;
+    }
+    if (row.addressSource) changes.addressSource = row.addressSource;
+    if (row.addressWarning) changes.addressWarning = row.addressWarning;
+    if (jobsiteOverrideReason) changes.jobsiteOverrideReason = jobsiteOverrideReason;
     const invoicePlan: QboPlan = {
       tool: 'qbo_import_jobber_invoices',
       entity: 'Invoice',
       action: 'create',
       path: '/invoice',
       body: invoiceBody,
-      ...(allowance ? { reason: allowance.reason, changes: { allowTaxOnNonTaxableItems: true, reason: allowance.reason } } : {}),
+      ...(allowance ? { reason: allowance.reason } : {}),
+      ...(Object.keys(changes).length ? { changes } : {}),
     };
     const invoiceResult = await runQboPlan(invoicePlan, { confirm: true, batchId, requestId: requestKey(batchId!, row.invoiceNumber, 'inv') }, deps);
     if (invoiceResult.wrote) {

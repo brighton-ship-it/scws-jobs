@@ -572,7 +572,7 @@ test('a sparse line update keeps description, discount, and group lines, and a d
     id: '5923',
     syncToken: '4',
     liveInvoice: live,
-    expectedTotal: 130,
+    expectedTotal: 180,
     expectedTotalTax: 0,
     lines: [{ lineId: '1', amount: 150, itemId: '30', description: 'Splice' }],
   });
@@ -589,23 +589,50 @@ test('a sparse line update keeps description, discount, and group lines, and a d
   assert.equal(body.Line[1].Id, '2');
   assert.equal(body.Line[2].Amount, -20);
   assert.equal(body.Line[3].GroupLineDetail.GroupItemRef.value, '9');
-  assert.equal(body.Line[4].Amount, 130);
+  assert.equal(body.Line[4].Amount, 180);
   const kept = inspectSavedInvoiceTotals({
-    Invoice: { ...live, TotalAmt: 130, Line: body.Line, TxnTaxDetail: { TxnTaxCodeRef: { value: '23' }, UseAutomatedSalesTax: false, TotalTax: 0 } },
-  }, { totalTax: 0, totalAmt: 130 }, live);
+    Invoice: { ...live, TotalAmt: 180, Line: body.Line, TxnTaxDetail: { TxnTaxCodeRef: { value: '23' }, UseAutomatedSalesTax: false, TotalTax: 0 } },
+  }, { totalTax: 0, totalAmt: 180 }, live);
   assert.equal(kept.ok, true, kept.reasons.join(' '));
   const dropped = inspectSavedInvoiceTotals({
     Invoice: {
       ...live,
-      TotalAmt: 130,
+      TotalAmt: 180,
       Line: [body.Line[0], body.Line[3], body.Line[4]],
       TxnTaxDetail: { TxnTaxCodeRef: { value: '23' }, UseAutomatedSalesTax: false, TotalTax: 0 },
     },
-  }, { totalTax: 0, totalAmt: 130 }, live);
+  }, { totalTax: 0, totalAmt: 180 }, live);
   assert.equal(dropped.ok, false);
   assert.match(dropped.reasons.join(' '), /DescriptionOnly/);
   assert.match(dropped.reasons.join(' '), /DiscountLineDetail/);
   assert.match(dropped.reasons.join(' '), /disappeared/);
+});
+
+test('a line update subtracts a positive DiscountLineDetail and includes the GroupLineDetail amount', () => {
+  const live = {
+    Id: '5924',
+    SyncToken: '1',
+    TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, UseAutomatedSalesTax: false, TotalTax: 0 },
+    Line: [
+      { Id: '1', LineNum: 1, Description: 'Service', Amount: 200, DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '23' }, Qty: 1, UnitPrice: 200, TaxCodeRef: { value: 'NON' } } },
+      { Id: '2', LineNum: 2, Description: 'Discount', Amount: 30, DetailType: 'DiscountLineDetail', DiscountLineDetail: { PercentBased: false } },
+      { Id: '3', LineNum: 3, Description: 'Group', Amount: 40, DetailType: 'GroupLineDetail', GroupLineDetail: { GroupItemRef: { value: '9' } } },
+      { Id: '4', LineNum: 4, Amount: 170, DetailType: 'SubTotalLineDetail', SubTotalLineDetail: {} },
+    ],
+  };
+  const plan = buildInvoice({
+    id: '5924',
+    syncToken: '1',
+    liveInvoice: live,
+    expectedTotal: 110,
+    expectedTotalTax: 0,
+    lines: [{ lineId: '1', amount: 100, itemId: '23', description: 'Service' }],
+  });
+  const body = plan.body as { Line: Array<{ Amount?: number; DetailType: string }> };
+  assert.equal(body.Line.find((line) => line.DetailType === 'DiscountLineDetail')?.Amount, 30);
+  assert.equal(body.Line.find((line) => line.DetailType === 'GroupLineDetail')?.Amount, 40);
+  assert.equal(body.Line.find((line) => line.DetailType === 'SubTotalLineDetail')?.Amount, 110);
+  assert.equal(plan.expectInvoiceTotals?.totalAmt, 110);
 });
 
 test('a create or update whose total or taxable subtotal is negative is refused, and a smaller discount is kept', () => {

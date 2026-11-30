@@ -194,6 +194,7 @@ test('preview does not post, and confirm is idempotent by DocNumber and request 
         if (sql.includes('Customer')) return { QueryResponse: { Customer: [{ Id: '15285' }] } };
         if (sql.includes('1MS')) return { QueryResponse: { Item: [{ Id: '23' }] } };
         if (sql.includes('MISC')) return { QueryResponse: { Item: [{ Id: '5' }] } };
+        if (sql.includes('SalesTaxRateList')) return countyCodes;
         if (sql.includes('TaxRate')) return { QueryResponse: { TaxRate: TAX_RATE_ROWS } };
         return { QueryResponse: { TaxCode: [{ Id: '3' }] } };
       },
@@ -395,6 +396,7 @@ test('payout confirm posts payment dates and a deposit with a fee line', async (
         if (sql.includes('Customer')) return { QueryResponse: { Customer: [{ Id: '15285' }] } };
         if (sql.includes('1MS')) return { QueryResponse: { Item: [{ Id: '23' }] } };
         if (sql.includes('MISC')) return { QueryResponse: { Item: [{ Id: '5' }] } };
+        if (sql.includes('SalesTaxRateList')) return countyCodes;
         if (sql.includes('TaxRate')) return { QueryResponse: { TaxRate: TAX_RATE_ROWS } };
         return { QueryResponse: { TaxCode: [{ Id: '3' }] } };
       },
@@ -465,6 +467,7 @@ test('createCustomers confirm posts the customer before the invoice', async () =
         if (sql.includes('DisplayName')) return { QueryResponse: {} };
         if (sql.includes('1MS')) return { QueryResponse: { Item: [{ Id: '23' }] } };
         if (sql.includes('MISC')) return { QueryResponse: { Item: [{ Id: '5' }] } };
+        if (sql.includes('SalesTaxRateList')) return countyCodes;
         if (sql.includes('TaxRate')) return { QueryResponse: { TaxRate: TAX_RATE_ROWS } };
         return { QueryResponse: {} };
       },
@@ -702,6 +705,7 @@ test('confirm stops the chunk on a tax mismatch before payments', async () => {
         if (sql.includes('Customer')) return { QueryResponse: { Customer: [{ Id: '16110' }] } };
         if (sql.includes('1MS')) return { QueryResponse: { Item: [{ Id: '23' }] } };
         if (sql.includes('MISC')) return { QueryResponse: { Item: [{ Id: '5' }] } };
+        if (sql.includes('SalesTaxRateList')) return countyCodes;
         if (sql.includes('TaxRate')) return { QueryResponse: { TaxRate: TAX_RATE_ROWS } };
         return { QueryResponse: {} };
       },
@@ -1679,7 +1683,7 @@ test('an exempt tax category on a TAX line is refused before any write', async (
   assert.equal((confirm.invoices as Array<{ status: string }>)[0].status, 'blocked');
 });
 
-test('a non-taxable QuickBooks item on a TAX line is refused before any write', async () => {
+test('a Taxable false item on a TAX line warns and stays in the taxable base', async () => {
   const job: JobberInvoiceForQbo = {
     ...invoice,
     invoiceNumber: '6039',
@@ -1704,13 +1708,16 @@ test('a non-taxable QuickBooks item on a TAX line is refused before any write', 
       fetchImpl: async () => { posts += 1; throw new Error('preview posted'); },
     }
   );
-  const row = (result.invoices as Array<{ status: string; reason: string | null; body: unknown; lines: Array<{ itemTaxCategory: string | null; expectedTaxableAmount: number }> }>)[0];
+  const row = (result.invoices as Array<{ status: string; reason: string | null; nonTaxableItemWarning: string | null; expectedTax: number | null; expectedTaxableAmount: number; body: unknown; lines: Array<{ itemTaxCategory: string | null; expectedTaxableAmount: number }> }>)[0];
   assert.equal(posts, 0);
-  assert.equal(row.status, 'blocked');
-  assert.equal(row.body, null);
-  assert.match(row.reason || '', /non-taxable/);
+  assert.equal(row.status, 'create', row.reason || '');
+  assert.equal(row.reason, null);
+  assert.match(row.nonTaxableItemWarning || '', /844/);
+  assert.match(row.nonTaxableItemWarning || '', /Taxable false/);
+  assert.equal(row.expectedTaxableAmount, 1000);
+  assert.equal(row.expectedTax, 77.5);
   assert.equal(row.lines[0].itemTaxCategory, 'EUC-99990202-V1-00020000');
-  assert.equal(row.lines[0].expectedTaxableAmount, 0);
+  assert.equal(row.lines[0].expectedTaxableAmount, 1000);
 });
 
 test('forceNonTaxableLineIds sends stale taxable lines as NON and refuses a tax that still differs', async () => {
@@ -1760,7 +1767,7 @@ test('forceNonTaxableLineIds sends stale taxable lines as NON and refuses a tax 
   );
 });
 
-test('invoice 6110 can tax Mobilization item 436 only with allowTaxOnNonTaxableItems and a reason', async () => {
+test('invoice 6110 taxes Mobilization item 436 without allowTaxOnNonTaxableItems, and an exempt category still blocks', async () => {
   const job: JobberInvoiceForQbo = {
     ...invoice,
     invoiceNumber: '6110',
@@ -1783,16 +1790,17 @@ test('invoice 6110 can tax Mobilization item 436 only with allowTaxOnNonTaxableI
   };
   const baseArgs = { invoiceNumbers: ['6110'], taxRate: 0.0775, customerIds: { 'Colleen Baker': '15' }, itemIds: { Mobilization: '436', Drilling: '30' } };
   let posts = 0;
-  const blocked = await runJobberInvoiceImport(baseArgs, {
+  const warned = await runJobberInvoiceImport(baseArgs, {
     qboQuery: qboQuery('EUC-99990202-V1-00020000'),
     loadJobberInvoices: async () => [job],
     fetchImpl: async () => { posts += 1; throw new Error('posted'); },
   });
-  const blockedRow = (blocked.invoices as Array<{ status: string; reason: string | null; body: unknown }>)[0];
+  const warnedRow = (warned.invoices as Array<{ status: string; reason: string | null; nonTaxableItemWarning: string | null; expectedTax: number | null; body: { Line: Array<{ SalesItemLineDetail: { TaxCodeRef: { value: string } } }> } }>)[0];
   assert.equal(posts, 0);
-  assert.equal(blockedRow.status, 'blocked');
-  assert.equal(blockedRow.body, null);
-  assert.match(blockedRow.reason || '', /non-taxable/);
+  assert.equal(warnedRow.status, 'create', warnedRow.reason || '');
+  assert.equal(warnedRow.expectedTax, 193.75);
+  assert.match(warnedRow.nonTaxableItemWarning || '', /436/);
+  assert.equal(warnedRow.body.Line[0].SalesItemLineDetail.TaxCodeRef.value, 'TAX');
   const exempt = await runJobberInvoiceImport(
     { ...baseArgs, allowTaxOnNonTaxableItems: true, reason },
     { qboQuery: qboQuery('EUC-99990101-V1-00020000'), loadJobberInvoices: async () => [job], fetchImpl: async () => { posts += 1; throw new Error('posted'); } }
@@ -1833,7 +1841,7 @@ test('invoice 6110 can tax Mobilization item 436 only with allowTaxOnNonTaxableI
   };
   const audits: Array<{ status: string; reason: string | null; payload: any }> = [];
   const confirm = await runJobberInvoiceImport(
-    { ...baseArgs, allowTaxOnNonTaxableItems: true, reason, confirm: true, batchId: 'tax-6110', payments: 'none' },
+    { ...baseArgs, confirm: true, batchId: 'tax-6110', payments: 'none' },
     {
       env,
       productionRealmId: '9130349321543166',
@@ -1848,9 +1856,7 @@ test('invoice 6110 can tax Mobilization item 436 only with allowTaxOnNonTaxableI
   );
   assert.equal(confirm.wrote, true, JSON.stringify(confirm.invoices));
   const pending = audits.find((entry) => entry.status === 'pending');
-  assert.equal(pending?.reason, reason);
-  assert.equal(pending?.payload?.changes?.allowTaxOnNonTaxableItems, true);
-  assert.equal(pending?.payload?.changes?.reason, reason);
+  assert.equal(pending?.payload?.changes?.allowTaxOnNonTaxableItems, undefined);
 });
 
 test('confirm refuses a computed tax mismatch before creating the invoice', async () => {
@@ -2306,4 +2312,175 @@ test('an expense income account is refused except absorb item 1715 on a negative
   assert.equal(positiveRow.body, null);
   assert.match(positiveRow.reason || '', /1715/);
   assert.match(positiveRow.reason || '', /negative line/);
+});
+
+test('Taxable false lines from 39388, 39389, 39391, 39387, and 39385 stay in the taxable base', async () => {
+  const qboQuery = async (sql: string) => {
+    if (sql.includes('SalesTaxRateList')) return countyCodes;
+    if (sql.includes('DocNumber')) return { QueryResponse: {} };
+    if (/Item where Id = '23'/.test(sql)) {
+      return { QueryResponse: { Item: [{ Id: '23', Name: '1MS', Taxable: true, TaxClassificationRef: { value: 'EUC-99990202-V1-00020000' } }] } };
+    }
+    if (/Item where Id = '(\d+)'/.test(sql)) {
+      const id = sql.match(/Id = '(\d+)'/)?.[1] || '0';
+      return { QueryResponse: { Item: [{ Id: id, Name: `Item ${id}`, Taxable: false, TaxClassificationRef: { value: 'EUC-99990202-V1-00020000' } }] } };
+    }
+    return { QueryResponse: {} };
+  };
+  const discount = await runJobberInvoiceImport(
+    { invoiceNumbers: ['39388'], taxRate: 0.0775, customerIds: { 'Colleen Baker': '15' }, itemIds: { '1MS': '23', Discount: '526' } },
+    {
+      qboQuery,
+      loadJobberInvoices: async () => [{
+        ...invoice,
+        invoiceNumber: '39388',
+        lines: [{ name: '1MS', description: 'Service', quantity: 1, unitPrice: 6356, taxable: true }],
+        discountAmount: 500,
+        taxAmount: 453.84,
+        total: 6309.84,
+        paymentsTotal: 0,
+      }],
+      fetchImpl: async () => { throw new Error('preview posted'); },
+    }
+  );
+  const discountRow = (discount.invoices as Array<{ status: string; reason: string | null; nonTaxableItemWarning: string | null; expectedTax: number | null; expectedTaxableAmount: number; body: { Line: Array<{ Amount: number; Description?: string; SalesItemLineDetail: { ItemRef: { value: string }; TaxCodeRef: { value: string } } }> } }>)[0];
+  assert.equal(discountRow.status, 'create', discountRow.reason || '');
+  assert.match(discountRow.nonTaxableItemWarning || '', /526/);
+  assert.equal(discountRow.expectedTaxableAmount, 5856);
+  assert.equal(discountRow.expectedTax, 453.84);
+  const discountLine = discountRow.body.Line.find((line) => line.Description === 'Jobber discount');
+  assert.equal(discountLine?.Amount, -500);
+  assert.equal(discountLine?.SalesItemLineDetail.ItemRef.value, '526');
+  assert.equal(discountLine?.SalesItemLineDetail.TaxCodeRef.value, 'TAX');
+
+  const cases = [
+    { number: '39389', lines: [{ name: 'Pump', itemId: '15', amount: 100 }, { name: 'Motor', itemId: '21', amount: 40 }], tax: 10.85, ids: ['15', '21'] },
+    { number: '39391', lines: [{ name: 'Trip', itemId: '9', amount: 80 }], tax: 6.2, ids: ['9'] },
+    { number: '39387', lines: [{ name: 'Pump', itemId: '15', amount: 200 }], tax: 15.5, ids: ['15'] },
+    { number: '39385', lines: [{ name: 'Labor line', itemId: '30', amount: 100 }], tax: 7.75, ids: ['30'] },
+  ];
+  for (const row of cases) {
+    const itemIds = Object.fromEntries(row.lines.map((line) => [line.name, line.itemId]));
+    const result = await runJobberInvoiceImport(
+      { invoiceNumbers: [row.number], taxRate: 0.0775, customerIds: { 'Colleen Baker': '15' }, itemIds },
+      {
+        qboQuery,
+        loadJobberInvoices: async () => [{
+          ...invoice,
+          invoiceNumber: row.number,
+          lines: row.lines.map((line) => ({ name: line.name, description: null, quantity: 1, unitPrice: line.amount, taxable: true })),
+          taxAmount: row.tax,
+          total: Math.round((row.lines.reduce((sum, line) => sum + line.amount, 0) + row.tax) * 100) / 100,
+          paymentsTotal: 0,
+        }],
+        fetchImpl: async () => { throw new Error('preview posted'); },
+      }
+    );
+    const planned = (result.invoices as Array<{ status: string; reason: string | null; nonTaxableItemWarning: string | null; expectedTax: number | null; expectedTaxableAmount: number; lines: Array<{ expectedTaxableAmount: number }> }>)[0];
+    assert.equal(planned.status, 'create', `${row.number} ${planned.reason || ''}`);
+    assert.equal(planned.expectedTax, row.tax, row.number);
+    assert.equal(planned.expectedTaxableAmount, row.lines.reduce((sum, line) => sum + line.amount, 0), row.number);
+    for (const id of row.ids) assert.match(planned.nonTaxableItemWarning || '', new RegExp(id), row.number);
+    assert.deepEqual(planned.lines.map((line) => line.expectedTaxableAmount), row.lines.map((line) => line.amount));
+  }
+});
+
+test('confirm refuses an invoice whose tax rate could not be read', async () => {
+  const job: JobberInvoiceForQbo = {
+    ...invoice,
+    invoiceNumber: '6207',
+    lines: [{ name: '1MS', description: 'service', quantity: 1, unitPrice: 200, taxable: true }],
+    taxAmount: 15.5,
+    total: 215.5,
+    paymentsTotal: 0,
+  };
+  const qboQuery = async (sql: string) => {
+    if (sql.includes('SalesTaxRateList')) return countyCodes;
+    if (sql.includes('DocNumber')) return { QueryResponse: {} };
+    if (/Item where Id/.test(sql)) return { QueryResponse: { Item: [{ Id: '23', Name: '1MS', Taxable: true, TaxClassificationRef: { value: 'EUC-99990202-V1-00020000' } }] } };
+    return { QueryResponse: {} };
+  };
+  const preview = await runJobberInvoiceImport(
+    { invoiceNumbers: ['6207'], customerIds: { 'Colleen Baker': '15' }, itemIds: { '1MS': '23' } },
+    { qboQuery, loadJobberInvoices: async () => [job], fetchImpl: async () => { throw new Error('preview posted'); } }
+  );
+  const previewRow = (preview.invoices as Array<{ status: string; taxRateWarning: string | null }>)[0];
+  assert.equal(previewRow.status, 'create');
+  assert.match(previewRow.taxRateWarning || '', /could not be read/);
+  const env = {
+    QBO_WRITES_ENABLED: 'true',
+    QBO_WRITE_REALM_ID: '2222222222222222',
+    QBO_PRODUCTION_REALM_ID: '9130349321543166',
+  };
+  let posts = 0;
+  const confirm = await runJobberInvoiceImport(
+    { invoiceNumbers: ['6207'], customerIds: { 'Colleen Baker': '15' }, itemIds: { '1MS': '23' }, confirm: true, batchId: 'rate-6207', payments: 'none' },
+    {
+      env,
+      productionRealmId: '9130349321543166',
+      accessToken: 'tok',
+      audit: async () => {},
+      qboQuery,
+      loadJobberInvoices: async () => [job],
+      fetchImpl: async () => { posts += 1; throw new Error('invoice was created'); },
+    }
+  );
+  assert.equal(posts, 0);
+  assert.equal(confirm.wrote, false);
+  const posted = (confirm.posted as Array<{ invoice: { wrote: boolean; error: string | null } }>)[0];
+  assert.equal(posted.invoice.wrote, false);
+  assert.match(posted.invoice.error || '', /could not be read/);
+});
+
+test('confirm writes the address warning and override reason on the audit row', async () => {
+  const ramona = { line1: '420 Pile Street', line2: null, city: 'Ramona', province: 'CA', postalCode: '92065', country: 'US' };
+  const hemet = { line1: '100 Main St', line2: null, city: 'Hemet', province: 'CA', postalCode: '92543', country: 'US' };
+  const job: JobberInvoiceForQbo = {
+    ...invoice,
+    invoiceNumber: '5974',
+    lines: [{ name: '1MS', description: 'service', quantity: 1, unitPrice: 100, taxable: false }],
+    taxAmount: 0,
+    total: 100,
+    paymentsTotal: 0,
+    city: null,
+    address: null,
+    jobsiteChoices: {
+      jobAddresses: [],
+      clientProperties: [
+        { id: 'p1', address: ramona, billing: false },
+        { id: 'p2', address: hemet, billing: true },
+      ],
+    },
+  };
+  const env = {
+    QBO_WRITES_ENABLED: 'true',
+    QBO_WRITE_REALM_ID: '2222222222222222',
+    QBO_PRODUCTION_REALM_ID: '9130349321543166',
+  };
+  const audits: Array<{ status: string; payload: { changes?: Record<string, unknown> } }> = [];
+  const confirm = await runJobberInvoiceImport(
+    { invoiceNumbers: ['5974'], customerIds: { 'Colleen Baker': '15' }, itemIds: { '1MS': '23' }, jobsiteOverrideReason: 'billing is the jobsite', confirm: true, batchId: 'addr-5974', payments: 'none' },
+    {
+      env,
+      productionRealmId: '9130349321543166',
+      accessToken: 'tok',
+      audit: async (entry) => { audits.push({ status: entry.status, payload: entry.payload as { changes?: Record<string, unknown> } }); },
+      qboQuery: async (sql: string) => {
+        if (sql.includes('SalesTaxRateList')) return countyCodes;
+        if (sql.includes('DocNumber')) return { QueryResponse: {} };
+        if (/Item where Id/.test(sql)) return { QueryResponse: { Item: [{ Id: '23', Name: '1MS', Taxable: true }] } };
+        return { QueryResponse: {} };
+      },
+      loadJobberInvoices: async () => [job],
+      fetchImpl: async () => new Response(JSON.stringify({ Invoice: { Id: '5974', SyncToken: '0', DocNumber: '5974', TotalAmt: 100, TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, TotalTax: 0 } } }), { status: 200 }),
+    }
+  );
+  assert.equal(confirm.wrote, true, JSON.stringify(confirm.posted));
+  const pending = audits.find((entry) => entry.status === 'pending');
+  assert.equal(pending?.payload.changes?.addressSource, 'client_property_ambiguous');
+  assert.match(String(pending?.payload.changes?.addressWarning || ''), /420 Pile Street/);
+  assert.match(String(pending?.payload.changes?.addressWarning || ''), /100 Main St/);
+  assert.match(String(pending?.payload.changes?.addressWarning || ''), /p1/);
+  assert.match(String(pending?.payload.changes?.addressWarning || ''), /p2/);
+  assert.equal(pending?.payload.changes?.jobsiteOverrideReason, 'billing is the jobsite');
 });
