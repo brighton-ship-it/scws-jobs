@@ -870,3 +870,47 @@ test('deposit confirm posts payment 39649 when unapplied is exactly 200 and refu
   assert.doesNotMatch(noFlag.error || '', /expected/);
   assert.equal(posts.length, 1);
 });
+
+test('a TxnDate-only update keeps the tax, total, and linked payment', async () => {
+  const linked = [{ TxnId: '40001', TxnType: 'Payment' }];
+  const line = { Id: '1', Amount: 100, DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '23' }, Qty: 1, UnitPrice: 100, TaxCodeRef: { value: 'TAX' } } };
+  const invoice = {
+    Id: '39170',
+    SyncToken: '4',
+    TxnDate: '2026-11-01',
+    TotalAmt: 108.75,
+    LinkedTxn: linked,
+    Line: [line],
+    TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, TotalTax: 8.75, TaxLine: [{ TaxLineDetail: { TaxRateRef: { value: '3' }, NetAmountTaxable: 100 } }] },
+  };
+  const posts: Record<string, unknown>[] = [];
+  const fetchFor = (savedTax: number, savedLinked = linked) => async (_url: unknown, init?: RequestInit) => {
+    if (!init?.body) return json({ Invoice: invoice });
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    posts.push(body);
+    return json({ Invoice: { ...invoice, SyncToken: '5', TxnDate: '2026-11-02', TotalAmt: 108.75, TxnTaxDetail: { ...invoice.TxnTaxDetail, TotalTax: savedTax }, LinkedTxn: savedLinked } });
+  };
+  const deps = { env: SANDBOX, productionRealmId: '9130349321543166', accessToken: 'tok', audit: async () => {} };
+  const call = { id: '39170', syncToken: '4', txnDate: '2026-11-02', expectedTotal: 108.75, expectedTotalTax: 8.75, confirm: true, batchId: 'date-39170' };
+  const result = await runQboWrite('qbo_invoice', call, { ...deps, fetchImpl: fetchFor(8.75) as typeof fetch });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(posts[0], { Id: '39170', SyncToken: '4', sparse: true, TxnDate: '2026-11-02' });
+  assert.equal('TxnTaxDetail' in posts[0], false);
+  const saved = result.qbo as { TotalAmt: number; TxnTaxDetail: { TotalTax: number }; LinkedTxn: unknown };
+  assert.equal(saved.TotalAmt, 108.75);
+  assert.equal(saved.TxnTaxDetail.TotalTax, 8.75);
+  assert.deepEqual(saved.LinkedTxn, linked);
+  await assert.rejects(
+    () => runQboWrite('qbo_invoice', { ...call, expectedTotal: 100 }, { ...deps, fetchImpl: fetchFor(8.75) as typeof fetch }),
+    /TotalAmt is 108.75/
+  );
+  await assert.rejects(
+    () => runQboWrite('qbo_invoice', { ...call, expectedTotalTax: 0 }, { ...deps, fetchImpl: fetchFor(8.75) as typeof fetch }),
+    /TotalTax is 8.75/
+  );
+  assert.equal(posts.length, 1);
+  const changed = await runQboWrite('qbo_invoice', call, { ...deps, fetchImpl: fetchFor(9) as typeof fetch });
+  assert.equal(changed.ok, false);
+  assert.equal(changed.wrote, true);
+  assert.match(changed.error || '', /TotalTax changed from 8.75 to 9/);
+});

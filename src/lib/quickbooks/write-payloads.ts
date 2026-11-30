@@ -80,12 +80,14 @@ export type QboPlan = {
    * items stay, the named lines have these tax codes, and TotalTax matches (0 allowed).
    */
   expectLineTax?: { totalTax: number; lines: LineTaxCodeChange[] };
-  /** Line update: saved TotalTax and TotalAmt must match. totalTax may be 0. */
+  /** Line update, or a TxnDate-only update: saved TotalTax and TotalAmt must match. totalTax may be 0. */
   expectInvoiceTotals?: {
     totalTax: number;
     totalAmt: number;
     /** Lines whose item was changed. The saved item must match, and the old income account must not remain. */
     itemChanges?: { lineId: string; itemId: string; previousAccountId: string | null }[];
+    /** TxnDate-only update: TotalAmt and TotalTax must not change, and LinkedTxn must stay as read. */
+    keepLinkedTxn?: boolean;
   };
   /** Deposit creates: entity references that must still be on the saved lines. */
   expectDepositEntities?: { value: string; type: string }[];
@@ -603,6 +605,55 @@ function liveShipFields(invoice: Record<string, unknown> | null): Record<string,
   return out;
 }
 
+const TXN_DATE_ONLY_BLOCKERS = ['customerId', 'dueDate', 'privateNote', 'customerMemo', 'docNumber', 'totalTax', 'txnTaxCodeId', 'lines', 'setLineTaxCodes', 'retaxLineIds', 'shipAddr', 'shipFromAddr', 'forceTaxableLineIds'] as const;
+
+function argPresent(value: unknown): boolean {
+  if (value === undefined || value === null || value === '' || value === false) return false;
+  if (Array.isArray(value)) return value.length > 0;
+  return true;
+}
+
+/** A date change and nothing else. Tax, lines, notes, and addresses stay off the body. */
+function txnDateOnlyUpdate(args: Record<string, unknown>): boolean {
+  if (flagTrue(args.cdtfaVerified) || flagTrue(args.reuseLiveAddress) || flagTrue(args.restoreTaxCode)) return false;
+  return TXN_DATE_ONLY_BLOCKERS.every((key) => !argPresent(args[key]));
+}
+
+/** Refuse a confirm when the invoice already differs from the totals the caller named. */
+function assertPreWriteInvoiceTotals(invoice: Record<string, unknown>, expectedTotal: unknown, expectedTotalTax: unknown): void {
+  const id = String(invoice.Id ?? '');
+  const totalRaw = Number(invoice.TotalAmt);
+  const taxRaw = Number((invoice.TxnTaxDetail as { TotalTax?: unknown } | undefined)?.TotalTax);
+  const total = Number.isFinite(totalRaw) ? Math.round(totalRaw * 100) : null;
+  const tax = Number.isFinite(taxRaw) ? Math.round(taxRaw * 100) : null;
+  const wantTotal = Math.round(Number(expectedTotal) * 100);
+  const wantTax = Math.round(Number(expectedTotalTax) * 100);
+  if (total == null || total !== wantTotal) {
+    throw new Error(`Invoice ${id} TotalAmt is ${total == null ? 'missing' : total / 100}, not expectedTotal ${String(expectedTotal)}. Nothing was posted.`);
+  }
+  if (tax == null || tax !== wantTax) {
+    throw new Error(`Invoice ${id} TotalTax is ${tax == null ? 'missing' : tax / 100}, not expectedTotalTax ${String(expectedTotalTax)}. Nothing was posted.`);
+  }
+}
+
+function buildInvoiceTxnDate(args: Record<string, unknown>, id: string, syncToken: string | undefined, txnDate: string): QboPlan {
+  if (!syncToken) throw new Error('A TxnDate update needs syncToken: the SyncToken you read.');
+  const expectedTotal = moneyAllowZero(args.expectedTotal, 'expectedTotal');
+  const expectedTotalTax = moneyAllowZero(args.expectedTotalTax, 'expectedTotalTax');
+  const live = args.liveInvoice && typeof args.liveInvoice === 'object' ? args.liveInvoice as Record<string, unknown> : null;
+  if (live) assertPreWriteInvoiceTotals(live, expectedTotal, expectedTotalTax);
+  return {
+    tool: 'qbo_invoice',
+    entity: 'Invoice',
+    action: 'update',
+    path: '/invoice',
+    body: { Id: id, SyncToken: syncToken, sparse: true, TxnDate: txnDate },
+    read: { path: `/invoice/${id}`, apply: 'syncToken' },
+    changes: { expectedSyncToken: syncToken, txnDate, expectedTotal, expectedTotalTax, txnDateOnly: true },
+    expectInvoiceTotals: { totalTax: expectedTotalTax, totalAmt: expectedTotal, keepLinkedTxn: true },
+  };
+}
+
 export function buildInvoice(args: Record<string, unknown>): QboPlan {
   if (flagTrue(args.restoreTaxCode)) return buildInvoiceRestoreTaxCode(args);
   const settingLineTax = Array.isArray(args.setLineTaxCodes);
@@ -642,6 +693,7 @@ export function buildInvoice(args: Record<string, unknown>): QboPlan {
     throw new Error('totalTax cannot be combined with lines. A full update would drop the saved addresses and tax detail.');
   }
   if (id && hasLines) return buildInvoiceLineUpdate(args, id, syncToken, suppliedNote);
+  if (id && txnDate && txnDateOnlyUpdate(args)) return buildInvoiceTxnDate(args, id, syncToken, txnDate);
   if (args.totalTax !== undefined && args.totalTax !== null && args.totalTax !== '') {
     if (!id) throw new Error('totalTax is only for an invoice update. Use taxOverride on the import for a new invoice.');
     if (hasLines) throw new Error('totalTax cannot be combined with lines. A full update would drop the saved addresses and tax detail.');
@@ -1128,6 +1180,13 @@ export function applyRead(plan: QboPlan, fetched: Record<string, unknown>): Reco
   const body = { ...(plan.body || {}) };
   body.Id = qboId(entity.Id ?? body.Id, 'Id');
   body.SyncToken = syncToken;
+  const dateOnly = plan.changes as { txnDateOnly?: boolean; expectedTotal?: number; expectedTotalTax?: number } | undefined;
+  if (dateOnly?.txnDateOnly) {
+    assertPreWriteInvoiceTotals(entity, dateOnly.expectedTotal, dateOnly.expectedTotalTax);
+    const txnDate = typeof body.TxnDate === 'string' ? body.TxnDate : '';
+    if (!DATE_RE.test(txnDate)) throw new Error('TxnDate must be YYYY-MM-DD. Nothing was posted.');
+    return { Id: body.Id, SyncToken: syncToken, sparse: true, TxnDate: txnDate };
+  }
   if ((plan.changes as { reuseLiveAddress?: boolean } | undefined)?.reuseLiveAddress) {
     const ship = addressAsRead(entity.ShipAddr);
     const shipFrom = addressAsRead(entity.ShipFromAddr);
@@ -1579,6 +1638,19 @@ export function inspectSavedInvoiceTotals(json: unknown, expected: { totalTax: n
   }
   if (savedTotalAmt == null || Math.abs(savedTotalAmt - expected.totalAmt) > 0.01) {
     amountReasons.push(`Saved total ${savedTotalAmt ?? 'missing'} does not match expected ${expected.totalAmt}.`);
+  }
+  if (expected.keepLinkedTxn) {
+    const priorTaxRaw = priorDetail.TotalTax;
+    const priorTax = priorTaxRaw == null || priorTaxRaw === '' || !Number.isFinite(Number(priorTaxRaw)) ? null : Math.round(Number(priorTaxRaw) * 100) / 100;
+    const priorAmtRaw = before?.TotalAmt;
+    const priorAmt = priorAmtRaw == null || priorAmtRaw === '' || !Number.isFinite(Number(priorAmtRaw)) ? null : Math.round(Number(priorAmtRaw) * 100) / 100;
+    if (priorTax == null || savedTotalTax == null || priorTax !== savedTotalTax) {
+      amountReasons.push(`TotalTax changed from ${priorTax ?? 'missing'} to ${savedTotalTax ?? 'missing'}.`);
+    }
+    if (priorAmt == null || savedTotalAmt == null || priorAmt !== savedTotalAmt) {
+      amountReasons.push(`TotalAmt changed from ${priorAmt ?? 'missing'} to ${savedTotalAmt ?? 'missing'}.`);
+    }
+    if (canonicalJson(before?.LinkedTxn ?? null) !== canonicalJson(saved?.LinkedTxn ?? null)) amountReasons.push('LinkedTxn changed.');
   }
   const reasons = [...codeReasons, ...lineReasons, ...amountReasons];
   const status = !reasons.length ? 'ok' : codeReasons.length || lineReasons.length ? 'tax_code_changed' : 'tax_mismatch';
