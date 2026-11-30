@@ -403,8 +403,13 @@ test('payout confirm posts payment dates and a deposit with a fee line', async (
       },
       fetchImpl: async (url, init) => {
         const body = init?.body ? JSON.parse(String(init.body)) : null;
-        bodies.push({ url: String(url), body });
         const path = String(url);
+        if ((init?.method || 'GET') === 'GET' && path.includes('/payment/')) {
+          return new Response(JSON.stringify({
+            Payment: { Id: '50', TotalAmt: 240.95, UnappliedAmt: 0, DepositToAccountRef: { value: '36', name: 'Undeposited Funds' } },
+          }), { status: 200 });
+        }
+        bodies.push({ url: path, body });
         const entity = path.includes('/deposit') ? 'Deposit' : path.includes('/payment') ? 'Payment' : 'Invoice';
         const id = entity === 'Deposit' ? '70' : entity === 'Payment' ? '50' : '99';
         const row = entity === 'Invoice' ? { Id: id, SyncToken: '0', TxnTaxDetail: taxDetail(2.95, '4') } : { Id: id, SyncToken: '0' };

@@ -16,6 +16,8 @@ import {
   savedTaxCode,
   inspectSavedInvoiceTax,
   inspectSavedInvoiceTotals,
+  inspectSavedDeposit,
+  depositPaymentProblem,
   inspectSavedLineTax,
 } from './write-payloads.ts';
 
@@ -176,6 +178,54 @@ test('a deposit fee line is negative and a sales line relinks to a payment of th
   assert.equal(next.some((line) => line.DepositLineDetail && (line.DepositLineDetail as { AccountRef: { value: string } }).AccountRef.value === '35'), false);
   assert.equal(next.find((line) => line.LinkedTxn)?.LinkedTxn?.[0].TxnId, '50');
   assert.equal(next.reduce((sum, line) => sum + line.Amount, 0), 110);
+});
+
+test('a Jobber fee line matches deposit 38538: Entity is {value, type} on account 128', () => {
+  const plan = buildDeposit({
+    depositToAccountId: '29',
+    txnDate: '2026-10-30',
+    lines: [
+      { amount: 393.4, paymentId: '38606' },
+      { amount: -106.95, accountId: '128', description: 'Payment fees', entityId: '2385', entityType: 'Customer' },
+    ],
+  });
+  const fee = (plan.body?.Line as Array<Record<string, any>>)[1];
+  assert.equal(fee.Amount, -106.95);
+  assert.equal(fee.Description, 'Payment fees');
+  assert.deepEqual(fee.DepositLineDetail, {
+    AccountRef: { value: '128' },
+    Entity: { value: '2385', type: 'CUSTOMER' },
+  });
+  assert.deepEqual(plan.expectDepositEntities, [{ value: '2385', type: 'CUSTOMER' }]);
+  const saved = inspectSavedDeposit({
+    Deposit: {
+      Id: '38538',
+      Line: [{
+        Amount: -106.95,
+        Description: 'Payment fees',
+        DetailType: 'DepositLineDetail',
+        DepositLineDetail: {
+          Entity: { value: '2385', name: 'Jobber', type: 'CUSTOMER' },
+          AccountRef: { value: '128', name: '6152 Bank & Merchant  Fees:Jobber Payment Fees' },
+        },
+      }],
+    },
+  }, plan.expectDepositEntities || []);
+  assert.equal(saved.ok, true, saved.reasons.join(' '));
+  const dropped = inspectSavedDeposit({
+    Deposit: { Line: [{ Amount: -106.95, DepositLineDetail: { AccountRef: { value: '128' } } }] },
+  }, plan.expectDepositEntities || []);
+  assert.equal(dropped.ok, false);
+  assert.match(dropped.reasons.join(' '), /2385 was dropped/);
+});
+
+test('a deposit payment is refused unless it is still the same amount in Undeposited Funds', () => {
+  const ready = { Id: '38606', TotalAmt: 393.4, UnappliedAmt: 0, DepositToAccountRef: { value: '36', name: 'Undeposited Funds' } };
+  assert.equal(depositPaymentProblem(ready, 393.4, '36'), null);
+  assert.match(depositPaymentProblem({ ...ready, DepositToAccountRef: { value: '29', name: 'Checking' } }, 393.4, '36') || '', /Undeposited Funds/);
+  assert.match(depositPaymentProblem({ ...ready, LinkedTxn: [{ TxnType: 'Deposit' }] }, 393.4, '36') || '', /already linked/);
+  assert.match(depositPaymentProblem({ ...ready, UnappliedAmt: 10 }, 393.4, '36') || '', /unapplied/);
+  assert.match(depositPaymentProblem({ ...ready, TotalAmt: 100 }, 393.4, '36') || '', /amount changed/);
 });
 
 test('qbo_invoice totalTax sparse-sets a tax override on an existing invoice only', () => {

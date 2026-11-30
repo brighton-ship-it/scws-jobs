@@ -85,6 +85,8 @@ export type QboPlan = {
     /** Lines whose item was changed. The saved item must match, and the old income account must not remain. */
     itemChanges?: { lineId: string; itemId: string; previousAccountId: string | null }[];
   };
+  /** Deposit creates: entity references that must still be on the saved lines. */
+  expectDepositEntities?: { value: string; type: string }[];
 };
 
 export type LineTaxCodeChange = { lineId: string; taxCode: 'TAX' | 'NON' };
@@ -276,6 +278,15 @@ function entityRef(row: Record<string, unknown>, index: number, field: string): 
   return { Type: entityType, EntityRef: { value: qboId(entityId, `${field}[${index}].entityId`) } };
 }
 
+/** DepositLineDetail.Entity is a reference {value, type}, not the journal-entry {Type, EntityRef} shape. */
+export function depositEntity(entityId: unknown, entityType: unknown, field: string): { value: string; type: 'CUSTOMER' | 'VENDOR' } {
+  const type = String(entityType ?? '').trim().toUpperCase();
+  if (type !== 'CUSTOMER' && type !== 'VENDOR') {
+    throw new Error(`${field} entityType must be CUSTOMER or VENDOR. Pass it, or omit it so the deposit tool can look the id up.`);
+  }
+  return { value: qboId(entityId, field), type };
+}
+
 export function buildJournalEntry(args: Record<string, unknown>): QboPlan {
   const lineRows = rows(args.lines, 'lines');
   let debit = 0;
@@ -339,8 +350,9 @@ export function buildDeposit(args: Record<string, unknown>): QboPlan {
     }
     const accountId = qboId(row.accountId, `lines[${index}].accountId`);
     const detail: Record<string, unknown> = { AccountRef: accountRef(accountId) };
-    const entity = entityRef(row, index, 'lines');
-    if (entity) detail.Entity = entity;
+    if (row.entityId !== undefined || optString(row, 'entityType')) {
+      detail.Entity = depositEntity(row.entityId, row.entityType, `lines[${index}].entityId`);
+    }
     const description = note(row.description, `lines[${index}].description`);
     return {
       Amount: amount,
@@ -357,7 +369,70 @@ export function buildDeposit(args: Record<string, unknown>): QboPlan {
   const privateNote = note(args.privateNote, 'privateNote');
   if (txnDate) body.TxnDate = txnDate;
   if (privateNote) body.PrivateNote = privateNote;
-  return { tool: 'qbo_deposit', entity: 'Deposit', action: 'create', path: '/deposit', body };
+  const expectDepositEntities = line.flatMap((row) => {
+    const entity = (row as { DepositLineDetail?: { Entity?: { value?: string; type?: string } } }).DepositLineDetail?.Entity;
+    return entity?.value ? [{ value: String(entity.value), type: String(entity.type || '') }] : [];
+  });
+  return {
+    tool: 'qbo_deposit',
+    entity: 'Deposit',
+    action: 'create',
+    path: '/deposit',
+    body,
+    ...(expectDepositEntities.length ? { expectDepositEntities } : {}),
+  };
+}
+
+export type DepositEntityRef = { value: string; type: string };
+
+/** Fail when a deposit line entity we sent is missing from the saved deposit. */
+export function inspectSavedDeposit(json: unknown, expected: DepositEntityRef[]): { ok: boolean; reasons: string[] } {
+  const root = (json && typeof json === 'object' ? json : {}) as Record<string, any>;
+  const deposit = root.Deposit || root;
+  const lines = Array.isArray(deposit?.Line) ? deposit.Line : [];
+  const saved = lines
+    .map((line: any) => line?.DepositLineDetail?.Entity)
+    .filter((entity: any) => entity && entity.value != null)
+    .map((entity: any) => ({ value: String(entity.value), type: String(entity.type || '').toUpperCase() }));
+  const reasons: string[] = [];
+  for (const want of expected) {
+    const match = saved.find((entity) => entity.value === want.value);
+    if (!match) reasons.push(`Deposit line entity ${want.value} was dropped.`);
+    else if (want.type && match.type !== want.type) reasons.push(`Deposit line entity ${want.value} type is ${match.type || 'none'}, expected ${want.type}.`);
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+/**
+ * A payment can be deposited only while it sits in Undeposited Funds, is fully
+ * applied, is not already on a deposit, and still has the amount on the deposit line.
+ */
+export function depositPaymentProblem(
+  payment: { Id?: unknown; TotalAmt?: unknown; UnappliedAmt?: unknown; DepositToAccountRef?: { value?: unknown; name?: unknown }; LinkedTxn?: Array<{ TxnType?: string }>; Line?: Array<{ LinkedTxn?: Array<{ TxnType?: string }> }> } | null,
+  expectedAmount: number,
+  undepositedFundsAccountId: string
+): string | null {
+  if (!payment) return 'Payment was not found.';
+  const id = String(payment.Id ?? '');
+  const who = `Payment ${id || '(missing id)'}`;
+  const linked = (payment.LinkedTxn || []).some((item) => item.TxnType === 'Deposit')
+    || (payment.Line || []).some((line) => (line.LinkedTxn || []).some((item) => item.TxnType === 'Deposit'));
+  if (linked) return `${who} is already linked to a deposit.`;
+  const ref = payment.DepositToAccountRef;
+  const account = ref?.value == null ? '' : String(ref.value);
+  const namedUndeposited = typeof ref?.name === 'string' && /undeposited/i.test(ref.name);
+  if (!namedUndeposited && account !== undepositedFundsAccountId) {
+    return `${who} is not in Undeposited Funds (account ${account || 'none'}).`;
+  }
+  const unapplied = Number(payment.UnappliedAmt);
+  if (!Number.isFinite(unapplied) || Math.round(unapplied * 100) !== 0) {
+    return `${who} unapplied amount is ${Number.isFinite(unapplied) ? unapplied : 'missing'}.`;
+  }
+  const total = Number(payment.TotalAmt);
+  if (!Number.isFinite(total) || Math.round(total * 100) !== Math.round(expectedAmount * 100)) {
+    return `${who} amount changed from ${expectedAmount} to ${Number.isFinite(total) ? total : 'missing'}.`;
+  }
+  return null;
 }
 
 export function buildPayment(args: Record<string, unknown>): QboPlan {

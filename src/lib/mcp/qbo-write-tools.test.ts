@@ -130,3 +130,31 @@ test('setLineTaxCodes preview refuses a missing line and shows the sparse body f
   assert.equal(out.http.body.BillAddr.Line1, '1 Bill St');
   assert.equal(out.http.body.ShipAddr.Line1, '1 Job St');
 });
+
+test('a deposit preview looks up Jobber 2385 and shows Entity value and type', async () => {
+  const { callQboWriteTool } = await import('./qbo-write-tools.ts');
+  const got = await callQboWriteTool(
+    'qbo_deposit',
+    {
+      depositToAccountId: '29',
+      txnDate: '2026-10-30',
+      lines: [
+        { amount: -106.95, accountId: '128', description: 'Payment fees', entityId: '2385' },
+      ],
+    },
+    {
+      env: {},
+      audit: async () => {},
+      qboQuery: async (sql: string) => {
+        if (sql.includes('from Customer')) return { QueryResponse: { Customer: [{ Id: '2385' }] } };
+        if (sql.includes('from Vendor')) return { QueryResponse: { Vendor: [] } };
+        return { QueryResponse: {} };
+      },
+    }
+  );
+  const out = JSON.parse(got.content[0].text as string);
+  assert.equal(out.dryRun, true);
+  assert.equal(out.wrote, false);
+  assert.deepEqual(out.http.body.Line[0].DepositLineDetail.Entity, { value: '2385', type: 'CUSTOMER' });
+  assert.equal(out.http.body.Line[0].DepositLineDetail.AccountRef.value, '128');
+});

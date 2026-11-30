@@ -75,7 +75,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
   ),
   tool(
     'qbo_deposit',
-    'Create a QuickBooks deposit into a bank account. A line is either an account amount or an existing payment (paymentId) being deposited. A negative account amount is a fee line, such as a Jobber card or ACH fee, so the deposit total can match a net payout. Preview is the default. confirm:true posts to whatever environment the env vars select. Does not delete.',
+    'Create a QuickBooks deposit into a bank account. A line is either an account amount or an existing payment (paymentId) being deposited. A negative account amount is a fee line, such as a Jobber card or ACH fee, so the deposit total can match a net payout. A fee line entity is DepositLineDetail.Entity {value, type} with type CUSTOMER or VENDOR. Omit entityType and the tool looks the id up. Preview shows that exact payload. Confirm re-reads each payment and refuses when it is not in Undeposited Funds, already linked to a deposit, has an unapplied amount, or its amount changed. After the write, a sent entity that is missing from the saved line fails the check. confirm:true posts to whatever environment the env vars select. Does not delete.',
     {
       depositToAccountId: { type: 'string' },
       txnDate: { type: 'string' },
@@ -92,8 +92,8 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
             accountId: { type: 'string', description: 'Income or expense account when not depositing a payment.' },
             paymentId: { type: 'string', description: 'Existing payment to move out of Undeposited Funds.' },
             description: { type: 'string' },
-            entityType: { type: 'string' },
-            entityId: { type: 'string' },
+            entityType: { type: 'string', description: 'CUSTOMER or VENDOR. Omit to look the entityId up.' },
+            entityId: { type: 'string', description: 'Customer or vendor on a non-payment line, such as Jobber 2385 on the fee line.' },
           },
         },
       },
@@ -417,6 +417,31 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
   ),
 ];
 
+async function resolveDepositEntities(lines: Record<string, unknown>[], deps?: QboWriteDeps): Promise<Record<string, unknown>[]> {
+  const query = deps?.qboQuery || ((sql: string) => writeRealmQuery(sql, deps || {}));
+  const next: Record<string, unknown>[] = [];
+  for (const [index, line] of lines.entries()) {
+    if (!line || typeof line !== 'object' || line.entityId === undefined || line.entityId === '' || (typeof line.entityType === 'string' && line.entityType.trim())) {
+      next.push(line);
+      continue;
+    }
+    const id = String(line.entityId).trim();
+    if (!/^\d{1,20}$/.test(id)) throw new Error(`lines[${index}].entityId must be a QuickBooks id.`);
+    const rows = (json: unknown, key: string) => {
+      const list = (json as { QueryResponse?: Record<string, unknown> })?.QueryResponse?.[key];
+      return Array.isArray(list) ? list : [];
+    };
+    const customers = rows(await query(`select Id from Customer where Id = '${id}'`), 'Customer');
+    const vendors = rows(await query(`select Id from Vendor where Id = '${id}'`), 'Vendor');
+    const isCustomer = customers.some((row) => String((row as { Id?: unknown }).Id) === id);
+    const isVendor = vendors.some((row) => String((row as { Id?: unknown }).Id) === id);
+    if (isCustomer && isVendor) throw new Error(`entityId ${id} is both a Customer and a Vendor. Pass entityType.`);
+    if (!isCustomer && !isVendor) throw new Error(`entityId ${id} is not a Customer or a Vendor.`);
+    next.push({ ...line, entityType: isCustomer ? 'CUSTOMER' : 'VENDOR' });
+  }
+  return next;
+}
+
 export async function callQboWriteTool(
   name: string,
   args: Record<string, unknown>,
@@ -428,6 +453,14 @@ export async function callQboWriteTool(
   if (name === 'qbo_revert_batch') {
     const result = await runBatchRevert(args, deps);
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: result.ok === false };
+  }
+  if (name === 'qbo_deposit' && Array.isArray(args.lines)) {
+    try {
+      args = { ...args, lines: await resolveDepositEntities(args.lines as Record<string, unknown>[], deps) };
+    } catch (error) {
+      const refused = { ok: false, dryRun: true, wrote: false, refused: true, error: error instanceof Error ? error.message : String(error) };
+      return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
+    }
   }
   if (name === 'qbo_import_jobber_invoices') {
     const result = await runJobberInvoiceImport(args, deps);
