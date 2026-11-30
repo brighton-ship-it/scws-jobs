@@ -4,6 +4,7 @@
  */
 import type { McpToolDefinition, McpToolResult } from './protocol.ts';
 import { runRelinkDeposit } from '../quickbooks/deposit-relink.ts';
+import { runDepositRetag } from '../quickbooks/deposit-retag.ts';
 import { runQboWrite, writeRealmQuery, type QboWriteDeps } from '../quickbooks/durable-write.ts';
 import { checkForceTaxableLines, checkInvoiceLineUpdate, checkInvoiceRetax, checkSetLineTax, readLiveInvoice } from '../quickbooks/invoice-retax.ts';
 import { checkItemTaxCategory } from '../quickbooks/item-tax-category.ts';
@@ -414,6 +415,18 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
     ['depositId', 'amount']
   ),
   tool(
+    'qbo_deposit_retag_line',
+    'Change the customer on one existing deposit line. Preview reads the deposit and does not post. confirm:true posts to whatever environment the env vars select and requires batchId. Only Entity changes, and only on a line with no LinkedTxn. Amount, account, TxnDate, the deposit total, and every other line stay as read. Refuses a payment link, a reconciled deposit, or an expectedOldCustomerId that is not the customer on the line. Old and new customer ids are on the preview, the audit row, and the request id. After the write, the saved deposit is checked and the call fails if anything besides that Entity changed. Deposit 39106 line of 15200 on account 25 moves from Gary Steele 16505 to William Moran 16472. qbo_revert_batch can restore the deposit. Does not email.',
+    {
+      depositId: { type: 'string' },
+      lineId: { type: 'string' },
+      expectedOldCustomerId: { type: 'string', description: 'Customer id currently on the line. The write is refused when it does not match. Gary Steele is 16505.' },
+      newCustomerId: { type: 'string', description: 'Customer id to set on Entity. William Moran is 16472.' },
+      description: { type: 'string', description: 'Optional note stored on the audit row. It is not written onto the deposit.' },
+    },
+    ['depositId', 'lineId', 'expectedOldCustomerId', 'newCustomerId']
+  ),
+  tool(
     'qbo_revert_batch',
     'Undo one batchId. Preview lists the steps. confirm:true posts those undos to whatever environment the env vars select. It restores modified entities from the audited prior state, then deletes payments this batch created, then deletes the other created entities. It uses the ok audit rows for that batch. A pending row is the pre-write intent, not a second write, and a refused row did not post. It does not delete anything the batch did not create. It skips voids and transactions on or before the books close date, and reports those in couldNot. A transaction row with no TxnDate is dated from the live entity before that check. Items and other non-transaction entities are not refused for a missing date. When two ok rows created the same QuickBooks id (a replayed response), it deletes that entity once and lists the extra row in duplicates. A row with status unknown (the post was sent, no response came back) may have posted and is reported in couldNot, never treated as failed.',
     {},
@@ -491,6 +504,10 @@ export async function callQboWriteTool(
   }
   if (name === 'qbo_relink_deposit') {
     const result = await runRelinkDeposit(args, deps);
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: result.ok === false };
+  }
+  if (name === 'qbo_deposit_retag_line') {
+    const result = await runDepositRetag(args, deps);
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: result.ok === false };
   }
   if (name === 'qbo_invoice' && (args.reuseLiveAddress === true || (typeof args.reuseLiveAddress === 'string' && args.reuseLiveAddress.trim().toLowerCase() === 'true'))) {

@@ -101,6 +101,7 @@ describe('JOBBER_MCP_TOOLS', () => {
       'qbo_void',
       'qbo_import_jobber_invoices',
       'qbo_relink_deposit',
+      'qbo_deposit_retag_line',
       'qbo_revert_batch',
     ]) {
       assert.ok(names.includes(qboWrite), qboWrite);
@@ -1680,6 +1681,7 @@ describe('handleJobberMcpRequest auth gate', () => {
       'qbo_void',
       'qbo_import_jobber_invoices',
       'qbo_relink_deposit',
+      'qbo_deposit_retag_line',
       'qbo_revert_batch',
     ]) {
       assert.ok(rpc.result.tools.some((tool) => tool.name === name), name);

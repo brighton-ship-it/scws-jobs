@@ -20,6 +20,7 @@ import {
   confirmRequested,
   idempotencyPayload,
   inspectSavedDeposit,
+  inspectRetaggedDeposit,
   inspectSavedInvoiceTax,
   inspectSavedInvoiceTotals,
   inspectSavedLineTax,
@@ -779,7 +780,13 @@ export async function runQboPlan(plan: QboPlan, args: Record<string, unknown>, d
   const depositCheck = plan.entity === 'Deposit' && plan.expectDepositEntities?.length
     ? inspectSavedDeposit(posted.json, plan.expectDepositEntities)
     : null;
-  const depositText = depositCheck && !depositCheck.ok ? depositCheck.reasons.join(' ') : '';
+  const retagCheck = plan.entity === 'Deposit' && plan.expectDepositRetag
+    ? inspectRetaggedDeposit(priorState, posted.json, plan.expectDepositRetag)
+    : null;
+  const depositText = [
+    depositCheck && !depositCheck.ok ? depositCheck.reasons.join(' ') : '',
+    retagCheck && !retagCheck.ok ? retagCheck.reasons.join(' ') : '',
+  ].filter(Boolean).join(' ');
   const taxCodeChanged = savedTax ? null : taxCodeChangeOf(plan, posted.json, body);
   const heldBad = savedTax && !savedTax.ok ? savedTax : null;
   const changedText = heldBad
