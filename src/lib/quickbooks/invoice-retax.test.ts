@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkInvoiceRetax } from './invoice-retax.ts';
+import { checkForceTaxableLines, checkInvoiceRetax } from './invoice-retax.ts';
 import { taxCodeChangeOf } from './durable-write.ts';
-import { buildInvoice } from './write-payloads.ts';
+import { applyRead, buildInvoice } from './write-payloads.ts';
 
 const invoice = {
   Id: '39144',
@@ -43,7 +43,23 @@ test('taxCodeChangeOf checks the header code, the county rate and NetAmountTaxab
   const wrongCounty = taxCodeChangeOf(plan, { Invoice: { TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, TaxLine: taxLines(['3', '25', '5'], 5181) } } });
   assert.match(wrongCounty?.reasons.join(' ') || '', /do not include county rate 4.*other county rate 25/);
   const plain = buildInvoice({ id: '39144', syncToken: '0', dueDate: '2026-12-01' });
-  assert.equal(taxCodeChangeOf(plain, { Invoice: { TxnTaxDetail: { TxnTaxCodeRef: { value: '24' } } } }), null);
+  const ship = { Line1: '420 Pile Street', City: 'Ramona', CountrySubDivisionCode: 'CA', PostalCode: '92065' };
+  const pinned = applyRead(plain, {
+    Invoice: {
+      Id: '39144',
+      SyncToken: '0',
+      ShipAddr: ship,
+      ShipFromAddr: ship,
+      TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, TaxLine: taxLines(['3', '4', '5'], 5181) },
+    },
+  });
+  assert.equal((pinned.TxnTaxDetail as { UseAutomatedSalesTax: boolean }).UseAutomatedSalesTax, false);
+  assert.equal((pinned.TxnTaxDetail as { TxnTaxCodeRef: { value: string } }).TxnTaxCodeRef.value, '3');
+  assert.equal((pinned.ShipAddr as { Line1: string }).Line1, '420 Pile Street');
+  assert.deepEqual(plain.expectTaxRateIds, ['3', '4', '5']);
+  const recoded = taxCodeChangeOf(plain, { Invoice: { TxnTaxDetail: { TxnTaxCodeRef: { value: '24' }, TaxLine: taxLines(['3', '5', '25'], 5181) } } });
+  assert.equal(recoded?.saved, '24');
+  assert.match(recoded?.reasons.join(' ') || '', /expected 3, 4, 5/);
 });
 
 test('taxCodeChangeOf on a retax compares NetAmountTaxable with the posted TAX lines', () => {
@@ -56,6 +72,20 @@ test('taxCodeChangeOf on a retax compares NetAmountTaxable with the posted TAX l
   const stillOld = taxCodeChangeOf(plan, { Invoice: { TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, TaxLine: taxLines(['3', '4', '5'], 5181) } } }, body);
   assert.match(stillOld?.reasons.join(' ') || '', /NetAmountTaxable is 5181, expected 5331/);
   assert.equal(taxCodeChangeOf(plan, { Invoice: { TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, TaxLine: taxLines(['3', '4', '5'], 5331) } } }, body), null);
+});
+
+test('forceTaxableLineIds blocks when the QuickBooks item is not found', async () => {
+  const missing = await checkForceTaxableLines(
+    { forceTaxableLineIds: ['0'], lines: [{ itemId: '88', amount: 71 }] },
+    { qboQuery: async () => ({ QueryResponse: { Item: [] } }) }
+  );
+  assert.equal(missing.ok, false);
+  assert.match(!missing.ok ? missing.error : '', /item 88 was not found/);
+  const found = await checkForceTaxableLines(
+    { forceTaxableLineIds: ['0'], lines: [{ itemId: '88', amount: 71 }] },
+    { qboQuery: async () => ({ QueryResponse: { Item: [{ Id: '88', Taxable: false }] } }) }
+  );
+  assert.equal(found.ok, true);
 });
 
 test('checkInvoiceRetax refuses an invoice with a discount, description-only or group line', async () => {

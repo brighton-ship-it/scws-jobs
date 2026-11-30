@@ -18,6 +18,7 @@ import {
   resolveJobProperties,
   assessImportTax,
   taxFromRateComponents,
+  qtyTimesUnitPriceAgrees,
   resolveInvoiceJobsite,
   runJobberInvoiceImport,
   sliceInvoiceChunk,
@@ -2491,9 +2492,18 @@ test('confirm writes the address warning and override reason on the audit row', 
   assert.equal(pending?.payload.changes?.jobsiteOverrideReason, 'billing is the jobsite');
 });
 
-test('invoice 5985 Wildomar code 33 rounds each tax rate half-up before summing', async () => {
+test('combined tax is basis points times cents, half away from zero', () => {
+  assert.equal(taxFromRateComponents(5484.4, [6.25, 1, 0.5, 1]), 479.89);
+  assert.equal(taxFromRateComponents(1221.58, [6.25, 0.5, 1]), 94.67);
+  assert.equal(taxFromRateComponents(71, [6.25, 1, 0.5]), 5.5);
+  assert.equal(taxFromRateComponents(3522.5, [6.25, 1, 0.5]), 272.99);
+  assert.equal(taxFromRateComponents(-50, [6.25, 1, 0.5]), -3.88);
   assert.equal(taxFromRateComponents(1370, [6.25, 0.5, 1, 1]), 119.88);
-  assert.equal(Math.round(1370 * 0.0875 * 100) / 100, 119.87);
+  assert.notEqual(taxFromRateComponents(1370, [6.25, 0.5, 1, 1]), Math.round(1370 * 0.0875 * 100) / 100);
+});
+
+test('invoice 5985 Wildomar code 33 uses the combined rate', async () => {
+  assert.equal(taxFromRateComponents(1370, [6.25, 0.5, 1, 1]), 119.88);
   const wildomar = { line1: '1 Inland', line2: null, city: 'Wildomar', province: 'CA', postalCode: '92595', country: 'US' };
   const result = await runJobberInvoiceImport(
     { invoiceNumbers: ['5985'], customerIds: { 'Colleen Baker': '15' }, itemIds: { '1MS': '23' }, taxCodeByCity: { Wildomar: '33' } },
@@ -2532,6 +2542,26 @@ test('invoice 5985 Wildomar code 33 rounds each tax rate half-up before summing'
   const row = (result.invoices as Array<{ status: string; reason: string | null; expectedTax: number | null }>)[0];
   assert.equal(row.status, 'create', row.reason || '');
   assert.equal(row.expectedTax, 119.88);
+});
+
+test('invoice 5973 sends the full unit price so qty times price matches the Jobber amount', () => {
+  const built = buildJobberSyncedInvoice({
+    ...invoice,
+    invoiceNumber: '5973',
+    lines: [{ name: '1MS', description: '10/3 Sub-Cable with Ground', quantity: 270, unitPrice: 4.288, taxable: true }],
+    taxAmount: 0,
+    total: 1157.76,
+    discountAmount: 0,
+    paymentsTotal: 0,
+  }, '15', { '1MS': '23' }, '3');
+  assert.equal(built.error, undefined);
+  const line = (built.body?.Line as Array<{ Amount: number; Description: string; SalesItemLineDetail: { Qty: number; UnitPrice: number } }>)[0];
+  assert.equal(line.Description, '10/3 Sub-Cable with Ground');
+  assert.equal(line.Amount, 1157.76);
+  assert.equal(line.SalesItemLineDetail.Qty, 270);
+  assert.equal(line.SalesItemLineDetail.UnitPrice, 4.288);
+  assert.equal(qtyTimesUnitPriceAgrees(270, 4.288, 1157.76), true);
+  assert.equal(qtyTimesUnitPriceAgrees(270, 4.29, 1157.76), false);
 });
 
 test('invoice 5886 forces the contactor line TAX for 5.50 of tax and keeps the 1715 absorb line', async () => {

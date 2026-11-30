@@ -143,12 +143,17 @@ export async function checkForceTaxableLines(args: Record<string, unknown>, deps
     const byLive = liveLines.find((line) => String(line?.Id ?? '') === token);
     const source = byRequest || byIndex || byLive;
     const itemId = source?.itemId || source?.SalesItemLineDetail?.ItemRef?.value;
-    if (itemId != null && String(itemId).trim()) itemIds.add(String(itemId).trim());
+    if (itemId == null || String(itemId).trim() === '') {
+      return { ok: false, error: `forceTaxableLineIds line ${token} has no QuickBooks item.` };
+    }
+    itemIds.add(String(itemId).trim());
   }
   for (const itemId of itemIds) {
-    if (!/^\d{1,20}$/.test(itemId)) continue;
+    if (!/^\d{1,20}$/.test(itemId)) {
+      return { ok: false, error: `QuickBooks item ${itemId} was not found. forceTaxableLineIds cannot tax it.` };
+    }
     const item = rows(await query(`select * from Item where Id = '${itemId}'`), 'Item').find((row) => String(row?.Id) === itemId);
-    if (!item) continue;
+    if (!item) return { ok: false, error: `QuickBooks item ${itemId} was not found. forceTaxableLineIds cannot tax it.` };
     const ref = item.TaxClassificationRef;
     const classId = ref && typeof ref === 'object' ? String((ref as { value?: unknown }).value || '') : '';
     const className = ref && typeof ref === 'object' ? String((ref as { name?: unknown }).name || '') : '';

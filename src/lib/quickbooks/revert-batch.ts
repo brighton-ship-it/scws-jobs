@@ -259,7 +259,7 @@ export async function runBatchRevert(
       action: step.action === 'delete' ? 'delete' : 'update',
       path,
       operation: step.action === 'delete' ? 'delete' : undefined,
-      body: step.action === 'delete' ? { Id: step.qboId, sparse: true } : stripMeta(row?.priorState || {}),
+      body: step.action === 'delete' ? { Id: step.qboId, sparse: true } : step.entity === 'Invoice' ? restoreInvoiceBody(row?.priorState || {}) : stripMeta(row?.priorState || {}),
       read: { path: step.action === 'delete' ? `${path}/${step.qboId}` : `${path}/${step.qboId}`, apply: 'syncToken' },
       reason: `revert ${batchId}`,
     };
@@ -268,6 +268,11 @@ export async function runBatchRevert(
     const priorCode = step.entity === 'Invoice' && step.action !== 'delete' ? (row?.priorState as any)?.TxnTaxDetail?.TxnTaxCodeRef?.value : null;
     if (typeof priorCode === 'string' && priorCode) {
       qboPlan.expectTaxCode = priorCode;
+      const priorLines = (row?.priorState as any)?.TxnTaxDetail?.TaxLine;
+      const priorRates = Array.isArray(priorLines)
+        ? [...new Set(priorLines.map((line: any) => String(line?.TaxLineDetail?.TaxRateRef?.value ?? '')).filter(Boolean))]
+        : [];
+      if (priorRates.length) qboPlan.expectTaxRateIds = priorRates as string[];
       const priorNet = (row?.priorState as any)?.TxnTaxDetail?.TaxLine?.[0]?.TaxLineDetail?.NetAmountTaxable;
       if (typeof priorNet === 'number') qboPlan.expectNetAmountTaxable = priorNet;
     }
@@ -323,6 +328,17 @@ async function fillMissingTxnDates(rows: BatchAuditRow[], deps: QboWriteDeps): P
 function stripMeta(entity: Record<string, unknown>): Record<string, unknown> {
   const body = { ...entity };
   delete body.MetaData;
+  return body;
+}
+
+/** A restored invoice resends its prior tax code with Automated Sales Tax off so the save cannot re-geocode. */
+function restoreInvoiceBody(prior: Record<string, unknown>): Record<string, unknown> {
+  const body = stripMeta(prior);
+  const detail = body.TxnTaxDetail;
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return body;
+  const code = (detail as { TxnTaxCodeRef?: { value?: unknown } }).TxnTaxCodeRef?.value;
+  if (code == null || String(code).trim() === '') return body;
+  body.TxnTaxDetail = { ...(detail as Record<string, unknown>), UseAutomatedSalesTax: false, TxnTaxCodeRef: { value: String(code) } };
   return body;
 }
 

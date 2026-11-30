@@ -98,7 +98,7 @@ test('invoice body never asks QuickBooks to email', () => {
   assert.equal(update.read?.apply, 'appendPrivateNote');
   assert.equal('PrivateNote' in (update.body || {}), false);
   const untouched = buildInvoice({ id: '44', syncToken: '2', txnDate: '2026-10-02', batchId: 'oct-2026' });
-  assert.equal(untouched.read, undefined);
+  assert.equal(untouched.read?.apply, 'syncToken');
   assert.equal('PrivateNote' in (untouched.body || {}), false);
   const appended = applyRead(update, { Invoice: { Id: '44', SyncToken: '9', PrivateNote: 'shop copy [batch:oct-2026]' } });
   assert.equal(appended.PrivateNote, 'shop copy [batch:oct-2026]\nfollow up');
@@ -180,13 +180,13 @@ test('a deposit fee line is negative and a sales line relinks to a payment of th
   assert.equal(next.reduce((sum, line) => sum + line.Amount, 0), 110);
 });
 
-test('a Jobber fee line matches deposit 38538: Entity is {value, type} on account 128', () => {
+test('a Jobber fee line matches deposit 38538: Entity is {value, name, type} on account 128', () => {
   const plan = buildDeposit({
     depositToAccountId: '29',
     txnDate: '2026-10-30',
     lines: [
       { amount: 393.4, paymentId: '38606' },
-      { amount: -106.95, accountId: '128', description: 'Payment fees', entityId: '2385', entityType: 'Customer' },
+      { amount: -106.95, accountId: '128', description: 'Payment fees', entityId: '2385', entityType: 'Customer', entityName: 'Jobber' },
     ],
   });
   const fee = (plan.body?.Line as Array<Record<string, any>>)[1];
@@ -194,9 +194,9 @@ test('a Jobber fee line matches deposit 38538: Entity is {value, type} on accoun
   assert.equal(fee.Description, 'Payment fees');
   assert.deepEqual(fee.DepositLineDetail, {
     AccountRef: { value: '128' },
-    Entity: { value: '2385', type: 'CUSTOMER' },
+    Entity: { value: '2385', name: 'Jobber', type: 'CUSTOMER' },
   });
-  assert.deepEqual(plan.expectDepositEntities, [{ value: '2385', type: 'CUSTOMER' }]);
+  assert.deepEqual(plan.expectDepositEntities, [{ value: '2385', name: 'Jobber', type: 'CUSTOMER' }]);
   const saved = inspectSavedDeposit({
     Deposit: {
       Id: '38538',
@@ -733,6 +733,7 @@ test('restoreTaxCode puts invoice 39425 back on code 3 with AST off and the live
     restoreTaxCode: true,
     txnTaxCodeId: '3',
     expectedTaxRateIds: ['3', '4', '5'],
+    expectedTotalTax: 94.67,
     liveInvoice: live,
   });
   const body = plan.body as any;
@@ -743,15 +744,23 @@ test('restoreTaxCode puts invoice 39425 back on code 3 with AST off and the live
   assert.equal(body.ShipAddr.City, 'Ramona');
   assert.equal(body.ShipFromAddr.Line1, '420 Pile Street');
   const rates = (ids: string[]) => ids.map((id) => ({ TaxLineDetail: { TaxRateRef: { value: id } } }));
+  assert.equal(plan.expectSavedTax?.totalTax, 94.67);
+  assert.throws(() => buildInvoice({ id: '39425', syncToken: '4', restoreTaxCode: true, txnTaxCodeId: '3', expectedTaxRateIds: ['3', '4', '5'], liveInvoice: live }), /expectedTotalTax/);
   const drifted = inspectSavedInvoiceTax({
-    Invoice: { Id: '39425', TxnTaxDetail: { TxnTaxCodeRef: { value: '24' }, UseAutomatedSalesTax: true, TaxLine: rates(['3', '5', '25']) } },
-  }, { taxCodeId: '3', rateIds: ['3', '4', '5'], totalTax: null }, live);
+    Invoice: { Id: '39425', TxnTaxDetail: { TxnTaxCodeRef: { value: '24' }, UseAutomatedSalesTax: true, TaxLine: rates(['3', '5', '25']), TotalTax: 94.67 } },
+  }, { taxCodeId: '3', rateIds: ['3', '4', '5'], totalTax: 94.67 }, live);
   assert.equal(drifted.ok, false);
+  assert.equal(drifted.status, 'tax_code_changed');
   assert.match(drifted.reasons.join(' '), /24/);
   assert.match(drifted.reasons.join(' '), /3, 5, 25/);
+  const wrongTotal = inspectSavedInvoiceTax({
+    Invoice: { Id: '39425', TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, UseAutomatedSalesTax: false, TaxLine: rates(['3', '4', '5']), TotalTax: 90 } },
+  }, { taxCodeId: '3', rateIds: ['3', '4', '5'], totalTax: 94.67 }, live);
+  assert.equal(wrongTotal.ok, false);
+  assert.match(wrongTotal.reasons.join(' '), /94\.67/);
   const kept = inspectSavedInvoiceTax({
-    Invoice: { Id: '39425', TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, UseAutomatedSalesTax: false, TaxLine: rates(['3', '4', '5']) } },
-  }, { taxCodeId: '3', rateIds: ['3', '4', '5'], totalTax: null }, live);
+    Invoice: { Id: '39425', TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, UseAutomatedSalesTax: false, TaxLine: rates(['3', '4', '5']), TotalTax: 94.67 } },
+  }, { taxCodeId: '3', rateIds: ['3', '4', '5'], totalTax: 94.67 }, live);
   assert.equal(kept.ok, true, kept.reasons.join(' '));
 });
 
@@ -857,4 +866,77 @@ test('a description line with no amount does not audit as undefined to undefined
   assert.match(gained.reasons.join(' '), /DescriptionOnly/);
   assert.match(gained.reasons.join(' '), /none to 5/);
   assert.doesNotMatch(gained.reasons.join(' '), /undefined/);
+});
+
+test('invoice 39425 line 1 refuses an amount that is not qty times unit price', () => {
+  const live = {
+    Id: '39425',
+    SyncToken: '1',
+    ShipAddr: { Line1: '19584 Paradise Mountain Road', City: 'Valley Center', CountrySubDivisionCode: 'CA', PostalCode: '92082' },
+    ShipFromAddr: { Line1: '19584 Paradise Mountain Road', City: 'Valley Center', CountrySubDivisionCode: 'CA', PostalCode: '92082' },
+    TxnTaxDetail: {
+      TxnTaxCodeRef: { value: '3' },
+      UseAutomatedSalesTax: false,
+      TotalTax: 0,
+      TaxLine: ['3', '4', '5'].map((id) => ({ TaxLineDetail: { TaxRateRef: { value: id } } })),
+    },
+    Line: [
+      { Id: '1', Amount: 800, Description: 'Service call', DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '1010000962' }, Qty: 4, UnitPrice: 200, TaxCodeRef: { value: 'NON' } } },
+    ],
+  };
+  const plan = buildInvoice({
+    id: '39425',
+    syncToken: '1',
+    liveInvoice: live,
+    expectedTotal: 800,
+    expectedTotalTax: 0,
+    lines: [{ lineId: '1', amount: 800, itemId: '1010000962', description: 'Service call', quantity: 4, unitPrice: 200 }],
+  });
+  const detail = (plan.body as { Line: Array<{ Amount: number; SalesItemLineDetail: { Qty: number; UnitPrice: number } }> }).Line[0];
+  assert.equal(detail.Amount, 800);
+  assert.equal(detail.SalesItemLineDetail.Qty, 4);
+  assert.equal(detail.SalesItemLineDetail.UnitPrice, 200);
+  assert.throws(
+    () => buildInvoice({
+      id: '39425',
+      syncToken: '1',
+      liveInvoice: live,
+      expectedTotal: 100,
+      expectedTotalTax: 0,
+      lines: [{ lineId: '1', amount: 100, itemId: '1010000962', quantity: 4, unitPrice: 200 }],
+    }),
+    /qty 4 times unit price 200/
+  );
+});
+
+test('a line update and setLineTax fail as tax_code_changed when the rate ids change', () => {
+  const prior = {
+    Id: '9',
+    TxnTaxDetail: {
+      TxnTaxCodeRef: { value: '3' },
+      UseAutomatedSalesTax: false,
+      TotalTax: 0,
+      TaxLine: ['3', '4', '5'].map((id) => ({ TaxLineDetail: { TaxRateRef: { value: id } } })),
+    },
+    Line: [{ Id: '1', Amount: 10, DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '23' }, TaxCodeRef: { value: 'NON' } } }],
+  };
+  const saved = {
+    Invoice: {
+      ...prior,
+      TotalAmt: 10,
+      TxnTaxDetail: {
+        TxnTaxCodeRef: { value: '3' },
+        UseAutomatedSalesTax: false,
+        TotalTax: 0,
+        TaxLine: ['3', '5', '25'].map((id) => ({ TaxLineDetail: { TaxRateRef: { value: id } } })),
+      },
+    },
+  };
+  const totals = inspectSavedInvoiceTotals(saved, { totalTax: 0, totalAmt: 10 }, prior);
+  assert.equal(totals.ok, false);
+  assert.equal(totals.status, 'tax_code_changed');
+  assert.match(totals.reasons.join(' '), /3, 5, 25/);
+  const lines = inspectSavedLineTax(saved, { totalTax: 0, lines: [] }, prior);
+  assert.equal(lines.status, 'tax_code_changed');
+  assert.match(lines.reasons.join(' '), /expected 3, 4, 5/);
 });

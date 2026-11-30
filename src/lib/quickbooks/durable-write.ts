@@ -846,6 +846,12 @@ export function taxCodeChangeOf(plan: QboPlan, json: unknown, body?: Record<stri
       if (other !== expectedCounty && savedRateIds.includes(other)) reasons.push(`Saved tax lines include the other county rate ${other}.`);
     }
   }
+  if (plan.expectTaxRateIds?.length) {
+    const expectedRates = [...new Set(plan.expectTaxRateIds.map(String))];
+    const extra = savedRateIds.filter((id) => !expectedRates.includes(id));
+    const missing = expectedRates.filter((id) => !savedRateIds.includes(id));
+    if (extra.length || missing.length) reasons.push(`Saved tax rates ${savedRateIds.join(', ') || 'none'}, expected ${expectedRates.join(', ')}.`);
+  }
   if (expectedNet !== null && (!savedNet.length || savedNet.some((n) => Math.abs(n - expectedNet) > 0.009))) {
     reasons.push(`NetAmountTaxable is ${savedNet.length ? savedNet.filter((n, i) => savedNet.indexOf(n) === i).join(', ') : 'missing'}, expected ${expectedNet}.`);
   }

@@ -323,12 +323,25 @@ function money(n: number): number {
 }
 
 /**
- * QuickBooks rounds each tax-rate component half-up, then adds them.
- * Rounding the combined rate once can be a cent low (Wildomar #5985: $119.87 vs $119.88).
+ * QuickBooks rounds the combined rate once, half away from zero, then adjusts the last component.
+ * Basis points times cents, in integers. A float multiply is a cent low: 1370 * 0.0875 is 119.87499...,
+ * which rounds to 119.87, while Wildomar #5985 is 119.88.
  * percents are TaxRate.RateValue numbers such as 6.25.
  */
 export function taxFromRateComponents(base: number, percents: number[]): number {
-  return money(percents.reduce((sum, percent) => sum + money(base * percent / 100), 0));
+  const basisPoints = percents.reduce((sum, percent) => sum + Math.round(percent * 100), 0);
+  const cents = Math.round(Math.abs(base) * 100);
+  const product = cents * basisPoints;
+  const quotient = Math.floor(product / 10000);
+  const remainder = product % 10000;
+  const rounded = remainder * 2 >= 10000 ? quotient + 1 : quotient;
+  const taxCents = base < 0 ? -rounded : rounded;
+  return Number((taxCents / 100).toFixed(2));
+}
+
+/** QuickBooks rejects code 6070 when Amount is not Qty times UnitPrice. Half a cent is the slack. */
+export function qtyTimesUnitPriceAgrees(qty: number, unitPrice: number, amount: number): boolean {
+  return Math.abs(qty * unitPrice - amount) <= 0.005;
 }
 
 export function memoReport(message: string | null | undefined): MemoReport {
@@ -927,7 +940,7 @@ export function assessImportTax(input: {
   items: Map<string, ItemTaxSnapshot | null>;
   jobberTax: number;
   rate: number | null;
-  /** TaxRate.RateValue percents. When set, tax is rounded per component and summed. */
+  /** TaxRate.RateValue percents. When set, tax is the combined rate in integer cents. */
   ratePercents?: number[] | null;
   taxOverride: boolean;
   absorbExpectedTax: number | null;
@@ -1195,7 +1208,7 @@ export function buildJobberSyncedInvoice(
       SalesItemLineDetail: {
         ItemRef: { value: itemId || '' },
         Qty: line.quantity,
-        UnitPrice: money(line.unitPrice),
+        UnitPrice: line.unitPrice,
         TaxCodeRef: { value: sendTaxable ? 'TAX' : 'NON' },
       },
     };
@@ -1242,6 +1255,24 @@ export function buildJobberSyncedInvoice(
           TaxCodeRef: { value: 'NON' },
         },
       });
+    }
+  }
+  for (const line of lines) {
+    const qty = Number(line.SalesItemLineDetail.Qty);
+    const unit = Number(line.SalesItemLineDetail.UnitPrice);
+    const amount = Number(line.Amount);
+    if (!qtyTimesUnitPriceAgrees(qty, unit, amount)) {
+      const label = line.Description || 'line';
+      return {
+        body: null,
+        missingItems: [],
+        negativeTaxableLines,
+        discountAmount,
+        memo,
+        discountTax,
+        negativeLineTax,
+        error: `Line "${label}" amount ${amount} is not qty ${qty} times unit price ${unit}. QuickBooks would reject it (6070).`,
+      };
     }
   }
   const txnDate = pacificDate(invoice.issuedDate);
@@ -1757,7 +1788,14 @@ export async function runJobberInvoiceImport(
         for (const line of previewLines) if (line.itemId) ids.add(line.itemId);
         for (const line of bodyLines) if (line.itemId) ids.add(line.itemId);
         await loadItemTaxSnapshots([...ids], qbo, itemTaxCache);
-        const expenseProblem = await expenseAccountLineProblem(bodyLines, itemTaxCache, qbo);
+        const missingForced = (forceTaxableLineIndexes || [])
+          .map((index) => previewLines[index]?.itemId)
+          .filter((id): id is string => Boolean(id))
+          .filter((id) => !itemTaxCache.get(id));
+        const missingItemProblem = missingForced.length
+          ? `QuickBooks item ${missingForced[0]} was not found. forceTaxableLineIds cannot tax it.`
+          : null;
+        const expenseProblem = missingItemProblem || await expenseAccountLineProblem(bodyLines, itemTaxCache, qbo);
         const assessed = assessImportTax({
           invoiceLines: previewLines,
           bodyLines,

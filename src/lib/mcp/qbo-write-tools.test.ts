@@ -146,7 +146,7 @@ test('a deposit preview looks up Jobber 2385 and shows Entity value and type', a
       env: {},
       audit: async () => {},
       qboQuery: async (sql: string) => {
-        if (sql.includes('from Customer')) return { QueryResponse: { Customer: [{ Id: '2385' }] } };
+        if (sql.includes('from Customer')) return { QueryResponse: { Customer: [{ Id: '2385', DisplayName: 'Jobber' }] } };
         if (sql.includes('from Vendor')) return { QueryResponse: { Vendor: [] } };
         return { QueryResponse: {} };
       },
@@ -155,6 +155,6 @@ test('a deposit preview looks up Jobber 2385 and shows Entity value and type', a
   const out = JSON.parse(got.content[0].text as string);
   assert.equal(out.dryRun, true);
   assert.equal(out.wrote, false);
-  assert.deepEqual(out.http.body.Line[0].DepositLineDetail.Entity, { value: '2385', type: 'CUSTOMER' });
+  assert.deepEqual(out.http.body.Line[0].DepositLineDetail.Entity, { value: '2385', name: 'Jobber', type: 'CUSTOMER' });
   assert.equal(out.http.body.Line[0].DepositLineDetail.AccountRef.value, '128');
 });
