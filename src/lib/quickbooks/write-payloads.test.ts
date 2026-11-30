@@ -180,7 +180,7 @@ test('a deposit fee line is negative and a sales line relinks to a payment of th
 
 test('qbo_invoice totalTax sparse-sets a tax override on an existing invoice only', () => {
   const plan = buildInvoice({ id: '39144', syncToken: '0', totalTax: 413.15, txnTaxCodeId: '3' });
-  assert.deepEqual(plan.body, { TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, TotalTax: 413.15 }, Id: '39144', sparse: true, SyncToken: '0' });
+  assert.deepEqual(plan.body, { TxnTaxDetail: { UseAutomatedSalesTax: false, TxnTaxCodeRef: { value: '3' }, TotalTax: 413.15 }, Id: '39144', sparse: true, SyncToken: '0' });
   assert.deepEqual(plan.read, { path: '/invoice/39144', apply: 'syncToken' }, 'a tax override always reads the invoice first so prior_state is audited for revert');
   assert.deepEqual(plan.changes, { expectedSyncToken: '0', totalTax: 413.15, txnTaxCodeId: '3' });
   assert.equal(plan.expectTaxCode, '3', 'the saved code is compared after the write');
@@ -196,7 +196,7 @@ test('qbo_invoice totalTax confirm refuses when the live SyncToken is not the on
   assert.throws(() => applyRead(plan, { Invoice: { Id: '39144', SyncToken: '1' } }), /SyncToken 1 in QuickBooks, not 0/);
   const body = applyRead(plan, { Invoice: { Id: '39144', SyncToken: '0' } });
   assert.equal(body.SyncToken, '0');
-  assert.deepEqual(body.TxnTaxDetail, { TxnTaxCodeRef: { value: '3' }, TotalTax: 413.15 });
+  assert.deepEqual(body.TxnTaxDetail, { UseAutomatedSalesTax: false, TxnTaxCodeRef: { value: '3' }, TotalTax: 413.15 });
 });
 
 test('qbo_item_tax_category is a sparse Item update that reads prior state first', () => {
@@ -245,7 +245,7 @@ test('qbo_invoice retaxLineIds plans a no-override re-save that is rebuilt from 
   assert.throws(() => applyRead(plan, { Invoice: { ...live39144, SyncToken: '2' } }), /SyncToken 2 in QuickBooks, not 1/);
   const body = applyRead(plan, { Invoice: live39144 });
   assert.equal(body.SyncToken, '1');
-  assert.deepEqual(body.TxnTaxDetail, { TxnTaxCodeRef: { value: '3' } }, 'no TotalTax, so QuickBooks computes the tax');
+  assert.deepEqual(body.TxnTaxDetail, { UseAutomatedSalesTax: false, TxnTaxCodeRef: { value: '3' } }, 'no TotalTax, so QuickBooks computes the tax');
   for (const bad of [
     { id: '39144', txnTaxCodeId: '3', retaxLineIds: ['3'] },
     { id: '39144', syncToken: '1', retaxLineIds: ['3'] },
@@ -666,6 +666,120 @@ test('a create or update whose total or taxable subtotal is negative is refused,
   const lines = kept.body?.Line as Array<{ Amount: number; SalesItemLineDetail: { TaxCodeRef: { value: string } } }>;
   assert.equal(lines[0].Amount + lines[1].Amount, 150);
   assert.equal(lines[1].SalesItemLineDetail.TaxCodeRef.value, 'TAX');
+});
+
+test('restoreTaxCode puts invoice 39425 back on code 3 with AST off and the live ship address', () => {
+  const ship = { Line1: '420 Pile Street', City: 'Ramona', CountrySubDivisionCode: 'CA', PostalCode: '92065' };
+  const live = {
+    Id: '39425',
+    SyncToken: '4',
+    ShipAddr: ship,
+    ShipFromAddr: ship,
+    TxnTaxDetail: { TxnTaxCodeRef: { value: '24' } },
+  };
+  const plan = buildInvoice({
+    id: '39425',
+    syncToken: '4',
+    restoreTaxCode: true,
+    txnTaxCodeId: '3',
+    expectedTaxRateIds: ['3', '4', '5'],
+    liveInvoice: live,
+  });
+  const body = plan.body as any;
+  assert.equal(body.sparse, true);
+  assert.equal('Line' in body, false);
+  assert.equal('TotalTax' in body.TxnTaxDetail, false);
+  assert.deepEqual(body.TxnTaxDetail, { UseAutomatedSalesTax: false, TxnTaxCodeRef: { value: '3' } });
+  assert.equal(body.ShipAddr.City, 'Ramona');
+  assert.equal(body.ShipFromAddr.Line1, '420 Pile Street');
+  const rates = (ids: string[]) => ids.map((id) => ({ TaxLineDetail: { TaxRateRef: { value: id } } }));
+  const drifted = inspectSavedInvoiceTax({
+    Invoice: { Id: '39425', TxnTaxDetail: { TxnTaxCodeRef: { value: '24' }, UseAutomatedSalesTax: true, TaxLine: rates(['3', '5', '25']) } },
+  }, { taxCodeId: '3', rateIds: ['3', '4', '5'], totalTax: null }, live);
+  assert.equal(drifted.ok, false);
+  assert.match(drifted.reasons.join(' '), /24/);
+  assert.match(drifted.reasons.join(' '), /3, 5, 25/);
+  const kept = inspectSavedInvoiceTax({
+    Invoice: { Id: '39425', TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, UseAutomatedSalesTax: false, TaxLine: rates(['3', '4', '5']) } },
+  }, { taxCodeId: '3', rateIds: ['3', '4', '5'], totalTax: null }, live);
+  assert.equal(kept.ok, true, kept.reasons.join(' '));
+});
+
+test('forceTaxableLineIds marks the 5886 contactor TAX and leaves the 1715 absorb line NON', () => {
+  const created = buildInvoice({
+    customerId: '15',
+    forceTaxableLineIds: ['0'],
+    lines: [
+      { amount: 71, itemId: '88', description: 'Contactor', taxCode: 'NON' },
+      { amount: -5.5, itemId: '1715', description: 'Sales tax absorbed by SCWS', taxCode: 'NON' },
+    ],
+  });
+  const lines = created.body?.Line as Array<{ Amount: number; SalesItemLineDetail: { ItemRef: { value: string }; TaxCodeRef: { value: string } } }>;
+  assert.equal(lines[0].Amount, 71);
+  assert.equal(lines[0].SalesItemLineDetail.TaxCodeRef.value, 'TAX');
+  assert.equal(lines[1].Amount, -5.5);
+  assert.equal(lines[1].SalesItemLineDetail.ItemRef.value, '1715');
+  assert.equal(lines[1].SalesItemLineDetail.TaxCodeRef.value, 'NON');
+  const live = {
+    Id: '5886',
+    SyncToken: '1',
+    ShipAddr: { Line1: '420 Pile Street', City: 'Ramona', PostalCode: '92065' },
+    ShipFromAddr: { Line1: '420 Pile Street', City: 'Ramona', PostalCode: '92065' },
+    TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, UseAutomatedSalesTax: false, TotalTax: 0 },
+    Line: [
+      { Id: '1', Amount: 71, Description: 'Contactor', DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '88' }, Qty: 1, UnitPrice: 71, TaxCodeRef: { value: 'NON' } } },
+    ],
+  };
+  const updated = buildInvoice({
+    id: '5886',
+    syncToken: '1',
+    liveInvoice: live,
+    expectedTotal: 71,
+    expectedTotalTax: 0,
+    forceTaxableLineIds: ['1'],
+    lines: [{ lineId: '1', amount: 71, itemId: '88', description: 'Contactor', taxCode: 'NON' }],
+  });
+  const updatedLine = (updated.body as any).Line[0];
+  assert.equal(updatedLine.SalesItemLineDetail.TaxCodeRef.value, 'TAX');
+  assert.equal((updated.body as any).TxnTaxDetail.UseAutomatedSalesTax, false);
+  assert.equal((updated.body as any).ShipAddr.City, 'Ramona');
+  assert.equal((updated.body as any).ShipFromAddr.PostalCode, '92065');
+});
+
+test('changing a line item drops ItemAccountRef and the post-save check requires the new item and account', () => {
+  const live = {
+    Id: '70',
+    SyncToken: '1',
+    TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, UseAutomatedSalesTax: false, TotalTax: 0 },
+    Line: [
+      { Id: '1', Amount: 100, Description: 'Contactor', DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '30' }, ItemAccountRef: { value: '16' }, Qty: 1, UnitPrice: 100, TaxCodeRef: { value: 'NON' } } },
+    ],
+  };
+  const plan = buildInvoice({
+    id: '70',
+    syncToken: '1',
+    liveInvoice: live,
+    expectedTotal: 100,
+    expectedTotalTax: 0,
+    lines: [{ lineId: '1', amount: 100, itemId: '23', description: 'Contactor' }],
+  });
+  const detail = (plan.body as any).Line[0].SalesItemLineDetail;
+  assert.equal(detail.ItemRef.value, '23');
+  assert.equal('ItemAccountRef' in detail, false);
+  assert.deepEqual(plan.expectInvoiceTotals?.itemChanges, [{ lineId: '1', itemId: '23', previousAccountId: '16' }]);
+  const savedLine = (account: string) => ({
+    Invoice: {
+      ...live,
+      TotalAmt: 100,
+      Line: [{ Id: '1', Amount: 100, DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '23' }, ItemAccountRef: { value: account }, TaxCodeRef: { value: 'NON' } } }],
+      TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, UseAutomatedSalesTax: false, TotalTax: 0 },
+    },
+  });
+  const kept = inspectSavedInvoiceTotals(savedLine('35'), plan.expectInvoiceTotals!, live);
+  assert.equal(kept.ok, true, kept.reasons.join(' '));
+  const stuck = inspectSavedInvoiceTotals(savedLine('16'), plan.expectInvoiceTotals!, live);
+  assert.equal(stuck.ok, false);
+  assert.match(stuck.reasons.join(' '), /account 16/);
 });
 
 test('a description line with no amount does not audit as undefined to undefined', () => {

@@ -17,6 +17,7 @@ import {
   qboItemIdForLineName,
   resolveJobProperties,
   assessImportTax,
+  taxFromRateComponents,
   resolveInvoiceJobsite,
   runJobberInvoiceImport,
   sliceInvoiceChunk,
@@ -2483,4 +2484,96 @@ test('confirm writes the address warning and override reason on the audit row', 
   assert.match(String(pending?.payload.changes?.addressWarning || ''), /p1/);
   assert.match(String(pending?.payload.changes?.addressWarning || ''), /p2/);
   assert.equal(pending?.payload.changes?.jobsiteOverrideReason, 'billing is the jobsite');
+});
+
+test('invoice 5985 Wildomar code 33 rounds each tax rate half-up before summing', async () => {
+  assert.equal(taxFromRateComponents(1370, [6.25, 0.5, 1, 1]), 119.88);
+  assert.equal(Math.round(1370 * 0.0875 * 100) / 100, 119.87);
+  const wildomar = { line1: '1 Inland', line2: null, city: 'Wildomar', province: 'CA', postalCode: '92595', country: 'US' };
+  const result = await runJobberInvoiceImport(
+    { invoiceNumbers: ['5985'], customerIds: { 'Colleen Baker': '15' }, itemIds: { '1MS': '23' }, taxCodeByCity: { Wildomar: '33' } },
+    {
+      qboQuery: async (sql: string) => {
+        if (sql.includes("Id = '33'") && sql.includes('SalesTaxRateList')) {
+          return { QueryResponse: { TaxCode: [{ Id: '33', SalesTaxRateList: { TaxRateDetail: ['3', '9', '23', '25'].map((id) => ({ TaxRateRef: { value: id } })) } }] } };
+        }
+        if (sql.includes('SalesTaxRateList')) return countyCodes;
+        if (sql.includes('DocNumber')) return { QueryResponse: {} };
+        if (sql.includes("Id = '33'")) return { QueryResponse: { TaxCode: [{ Id: '33' }] } };
+        if (sql.includes('TaxRate')) {
+          return { QueryResponse: { TaxRate: [
+            { Id: '3', RateValue: 6.25 },
+            { Id: '9', RateValue: 0.5 },
+            { Id: '23', RateValue: 1 },
+            { Id: '25', RateValue: 1 },
+          ] } };
+        }
+        if (/Item where Id/.test(sql)) return { QueryResponse: { Item: [{ Id: '23', Name: '1MS', Taxable: true, TaxClassificationRef: { value: 'EUC-99990202-V1-00020000' } }] } };
+        return { QueryResponse: {} };
+      },
+      loadJobberInvoices: async () => [{
+        ...invoice,
+        invoiceNumber: '5985',
+        city: 'Wildomar',
+        address: wildomar,
+        lines: [{ name: '1MS', description: 'work', quantity: 1, unitPrice: 1370, taxable: true }],
+        taxAmount: 119.88,
+        total: 1489.88,
+        paymentsTotal: 0,
+      }],
+      fetchImpl: async () => { throw new Error('preview posted'); },
+    }
+  );
+  const row = (result.invoices as Array<{ status: string; reason: string | null; expectedTax: number | null }>)[0];
+  assert.equal(row.status, 'create', row.reason || '');
+  assert.equal(row.expectedTax, 119.88);
+});
+
+test('invoice 5886 forces the contactor line TAX for 5.50 of tax and keeps the 1715 absorb line', async () => {
+  const job: JobberInvoiceForQbo = {
+    ...invoice,
+    invoiceNumber: '5886',
+    lines: [{ name: 'Contactor', description: 'contactor', quantity: 1, unitPrice: 71, taxable: false }],
+    taxAmount: 0,
+    total: 71,
+    paymentsTotal: 0,
+  };
+  const absorb = { expectedQboTax: 5.5, jobberTax: 0, expenseAccountId: '18', itemId: '1715' };
+  const qboQuery = (category: string) => async (sql: string) => {
+    if (sql.includes('SalesTaxRateList')) return countyCodes;
+    if (sql.includes('DocNumber')) return { QueryResponse: {} };
+    if (/Item where Id = '88'/.test(sql) || sql.includes('Contactor')) {
+      return { QueryResponse: { Item: [{ Id: '88', Name: 'Contactor', Active: true, Taxable: false, TaxClassificationRef: { value: category, name: 'Goods' } }] } };
+    }
+    if (/Item where Id = '1715'/.test(sql)) {
+      return { QueryResponse: { Item: [{ Id: '1715', Name: 'Sales tax absorbed by SCWS', Active: true, Taxable: false, IncomeAccountRef: { value: '18', name: 'Taxes' } }] } };
+    }
+    return { QueryResponse: {} };
+  };
+  const blocked = await runJobberInvoiceImport(
+    { invoiceNumbers: ['5886'], taxRate: 0.0775, customerIds: { 'Colleen Baker': '15' }, itemIds: { Contactor: '88' }, absorbTaxShortfall: absorb },
+    { qboQuery: qboQuery('EUC-09020802-V1-00120000'), loadJobberInvoices: async () => [job], fetchImpl: async () => { throw new Error('posted'); } }
+  );
+  const blockedRow = (blocked.invoices as Array<{ status: string; reason: string | null }>)[0];
+  assert.equal(blockedRow.status, 'blocked');
+  assert.match(blockedRow.reason || '', /5\.5/);
+  const forced = await runJobberInvoiceImport(
+    { invoiceNumbers: ['5886'], taxRate: 0.0775, customerIds: { 'Colleen Baker': '15' }, itemIds: { Contactor: '88' }, absorbTaxShortfall: absorb, forceTaxableLineIds: ['0'] },
+    { qboQuery: qboQuery('EUC-09020802-V1-00120000'), loadJobberInvoices: async () => [job], fetchImpl: async () => { throw new Error('posted'); } }
+  );
+  const row = (forced.invoices as Array<{ status: string; reason: string | null; expectedTax: number | null; body: { Line: Array<{ Amount: number; Description?: string; SalesItemLineDetail: { ItemRef: { value: string }; TaxCodeRef: { value: string } } }> } }>)[0];
+  assert.equal(row.status, 'create', row.reason || '');
+  assert.equal(row.expectedTax, 5.5);
+  assert.equal(row.body.Line[0].SalesItemLineDetail.TaxCodeRef.value, 'TAX');
+  assert.equal(row.body.Line[0].Amount, 71);
+  const absorbed = row.body.Line.find((line) => line.SalesItemLineDetail.ItemRef.value === '1715');
+  assert.equal(absorbed?.Amount, -5.5);
+  assert.equal(absorbed?.SalesItemLineDetail.TaxCodeRef.value, 'NON');
+  const exempt = await runJobberInvoiceImport(
+    { invoiceNumbers: ['5886'], taxRate: 0.0775, customerIds: { 'Colleen Baker': '15' }, itemIds: { Contactor: '88' }, absorbTaxShortfall: absorb, forceTaxableLineIds: ['0'] },
+    { qboQuery: qboQuery('EUC-99990101-V1-00020000'), loadJobberInvoices: async () => [job], fetchImpl: async () => { throw new Error('posted'); } }
+  );
+  const exemptRow = (exempt.invoices as Array<{ status: string; reason: string | null }>)[0];
+  assert.equal(exemptRow.status, 'blocked');
+  assert.match(exemptRow.reason || '', /EUC-99990101/);
 });

@@ -5,7 +5,7 @@
 import type { McpToolDefinition, McpToolResult } from './protocol.ts';
 import { runRelinkDeposit } from '../quickbooks/deposit-relink.ts';
 import { runQboWrite, writeRealmQuery, type QboWriteDeps } from '../quickbooks/durable-write.ts';
-import { checkInvoiceLineUpdate, checkInvoiceRetax, checkSetLineTax } from '../quickbooks/invoice-retax.ts';
+import { checkForceTaxableLines, checkInvoiceLineUpdate, checkInvoiceRetax, checkSetLineTax, readLiveInvoice } from '../quickbooks/invoice-retax.ts';
 import { checkItemTaxCategory } from '../quickbooks/item-tax-category.ts';
 import { runJobberInvoiceImport } from '../quickbooks/jobber-invoice-import.ts';
 import { runBatchRevert } from '../quickbooks/revert-batch.ts';
@@ -155,7 +155,9 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
         description: 'Update only, with syncToken and txnTaxCodeId, without lines, totalTax or other fields. Re-saves the invoice so QuickBooks computes the tax itself (no override): resends the live Line array sparse with these line ids set TAX (their TaxClassificationRef is dropped, a harmless defensive step since QuickBooks takes the class from the item), plus the live ShipAddr/ShipFromAddr and TxnTaxCodeRef. Refused when a listed line item is not Taxable, the SyncToken changed, the invoice has no ShipFromAddr, or it has any line other than sales and subtotal lines (a sparse Line array would delete discount, description-only or group lines). If the saved code, county rate or NetAmountTaxable is not what was asked, the result is ok:false with status tax_code_changed.',
       },
       totalTax: { type: 'number', description: 'Under Automated Sales Tax QuickBooks prorates this over the code it assigns and may replace TxnTaxCodeRef (saved code is checked and flagged as taxCodeChanged); prefer retaxLineIds. Update only, without lines or privateNote, and requires syncToken. Sparse-sets TxnTaxDetail.TotalTax (a tax override) so the saved tax matches the billed tax. Confirm refuses when the live SyncToken differs. Lines and addresses stay as saved. On a cdtfaVerified ship-address update this is optional: it sets TotalTax on the partner tax code. Omit it so QuickBooks applies that code\'s rates. A TotalTax-only payload leaves AST_TAX_OVERRIDE and fails the ship-address post-check.' },
-      txnTaxCodeId: { type: 'string', description: 'Required with totalTax: the TaxCode id to keep on TxnTaxDetail, for example 3.' },
+      txnTaxCodeId: { type: 'string', description: 'Required with totalTax or restoreTaxCode: the TaxCode id to keep on TxnTaxDetail, for example 3.' },
+      restoreTaxCode: { type: 'boolean', description: 'Tax-only update. Sends UseAutomatedSalesTax false, TxnTaxCodeRef, and the live ShipAddr and ShipFromAddr. Does not send lines or TotalTax. Requires syncToken, txnTaxCodeId, and expectedTaxRateIds. Confirm fails when the saved code or TaxRateRef list differs from what was sent. Use this to put invoice 39425 back on code 3 with rates 3, 4 and 5.' },
+      forceTaxableLineIds: { type: 'array', items: { type: 'string' }, description: 'On create, 0-based indexes of lines to send as TAX. On update, those indexes or line ids. Marks the line TAX even when the QuickBooks item is Taxable false. An exempt tax category still refuses the write. Invoice 5886 uses index 0 for a $71 contactor plus an absorb line on item 1715.' },
       cdtfaVerified: { type: 'boolean', description: 'Required to pin expectedTaxCodeId with UseAutomatedSalesTax false. The caller has checked CDTFA that this jobsite is unincorporated even though the mailing city is a city QuickBooks geocodes inside city limits (Temecula). Pass shipAddr and/or shipFromAddr, or reuseLiveAddress.' },
       reuseLiveAddress: { type: 'boolean', description: 'With cdtfaVerified, resend ShipAddr and ShipFromAddr exactly as they were read. Do not pass shipAddr or shipFromAddr. The customer-visible address stays as it is; only the tax hold is applied.' },
       shipAddr: {
@@ -349,6 +351,11 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
       itemIds: { type: 'object', additionalProperties: { type: 'string' }, description: 'Jobber line name to QuickBooks item id. Matching ignores case and skips the name lookup. Service Call maps to 1010000962 unless this map sets it. Fallback rules (hoist 1519, parts 391, labor 30) run only when this map and an exact QuickBooks name both miss. The preview line fallbackItemUsed is true when a fallback id was used.' },
       discountTaxable: { type: 'boolean', description: 'Force the Jobber discount line to TAX (true) or NON (false). One invoice only. When omitted, the import computes tax both ways and keeps the closer side within $0.01 of the Jobber tax. A tie stays NON. If neither fits, that invoice is refused. The preview discountTax reports the side, the tax both ways, and bothMatch.' },
       negativeLinesNonTaxable: { type: 'boolean', description: 'Force every negative Jobber line item to NON. One invoice only. When omitted, a negative line Jobber marked taxable stays TAX when that matches Jobber tax within $0.01 (a warranty credit) and is sent NON when taxable would not match, including a negative taxable sum or a Jobber tax of $0.' },
+      forceTaxableLineIds: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Jobber line ids, or 0-based line indexes, to send as TAX even when Jobber marks the line non-taxable or the QuickBooks item is Taxable false. One invoice only. An exempt tax category still refuses the invoice. Invoice 5886 forces the $71 contactor line TAX so the tax is $5.50, with an absorb line on item 1715.',
+      },
       forceNonTaxableLineIds: {
         type: 'array',
         items: { type: 'string' },
@@ -446,6 +453,22 @@ export async function callQboWriteTool(
       return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
     }
     args = { ...args, liveInvoice: invoice };
+  }
+  const restoreTaxCode = args.restoreTaxCode === true || (typeof args.restoreTaxCode === 'string' && args.restoreTaxCode.trim().toLowerCase() === 'true');
+  if (name === 'qbo_invoice' && args.id && (restoreTaxCode || (args.totalTax !== undefined && args.totalTax !== null && args.totalTax !== ''))) {
+    const loaded = await readLiveInvoice(String(args.id), deps);
+    if (!loaded.ok) {
+      const refused = { ok: false, dryRun: true, wrote: false, refused: true, error: loaded.error };
+      return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
+    }
+    args = { ...args, liveInvoice: loaded.invoice };
+  }
+  if (name === 'qbo_invoice' && Array.isArray(args.forceTaxableLineIds) && args.forceTaxableLineIds.length) {
+    const checked = await checkForceTaxableLines(args, deps);
+    if (!checked.ok) {
+      const refused = { ok: false, dryRun: true, wrote: false, refused: true, error: checked.error };
+      return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
+    }
   }
   if (name === 'qbo_invoice' && args.id && Array.isArray(args.lines) && args.lines.length && !Array.isArray(args.setLineTaxCodes) && !Array.isArray(args.retaxLineIds)) {
     const checked = await checkInvoiceLineUpdate(args, deps);

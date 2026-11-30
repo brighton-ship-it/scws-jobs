@@ -62,7 +62,7 @@ test('qbo_invoice retaxLineIds preview shows the body built from the live invoic
   const got = await callQboWriteTool('qbo_invoice', { id: '39144', syncToken: '1', txnTaxCodeId: '3', retaxLineIds: ['3'] }, { qboQuery, env: {}, audit: async () => {} });
   const out = JSON.parse(got.content[0].text as string);
   assert.equal(out.wrote, false);
-  assert.deepEqual(out.http.body.TxnTaxDetail, { TxnTaxCodeRef: { value: '3' } });
+  assert.deepEqual(out.http.body.TxnTaxDetail, { UseAutomatedSalesTax: false, TxnTaxCodeRef: { value: '3' } });
   assert.equal(out.http.body.SyncToken, '1');
   assert.equal(out.http.body.ShipFromAddr.Id, '46097');
   assert.equal('TaxClassificationRef' in out.http.body.Line[0].SalesItemLineDetail, false);
