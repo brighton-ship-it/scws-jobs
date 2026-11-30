@@ -49,6 +49,9 @@ import {
 } from './tech-assignment.ts';
 import { jobberClientProperties, type JobberProperties } from '../jobber/quotes.ts';
 import { decideBookingArea, type ServiceAreaResult } from './service-area.ts';
+import { jobCreatedThisCall, updateBookedPropertyAddress } from './address-correction.ts';
+import { LATE_TECH_INSTRUCTION, LATE_TECH_SPOKEN, arrivalWindowHasPassed, callerSaysTechNotHere } from './late-tech.ts';
+import { parseServiceStreet } from './service-street.ts';
 
 const FORBIDDEN_SARAH_JOB = /\b(drill|drilling|pump|quote|estimate|rehab|rehabilitation|crew)\b/i;
 
@@ -102,6 +105,8 @@ export type BookServiceCallInput = WeekendNeedInput & {
   differentProblem?: boolean | string | null;
   /** Recent work. Prefixes the title and zeros the service-call line. No invoice. */
   repeatVisit?: boolean | string | null;
+  /** Caller lines from this call. Used when the tech is already late. */
+  callerSaid?: string | null;
 };
 
 export type BookedVisit = {
@@ -129,6 +134,10 @@ export type BookServiceCallResult = {
   assignedTechName?: string;
   clientId?: string;
   clientCreated?: boolean;
+  /** Jobber property the visit was created on, or the one a correction updated. */
+  propertyId?: string;
+  /** True when a same-call street correction updated the existing property. No second job. */
+  addressUpdated?: boolean;
   error?: string;
   alreadyBooked?: boolean;
   recentBooking?: ScheduleVisit;
@@ -152,6 +161,13 @@ export type OfficeFlag = {
 
 export type BookServiceCallDeps = OpenSlotsDeps & {
   notifyOffice?: (flag: OfficeFlag) => Promise<void> | void;
+  /** Test double. Production calls Jobber propertyEdit. */
+  correctPropertyAddress?: (input: {
+    propertyId: string;
+    street1: string;
+    city?: string | null;
+    postalCode?: string | null;
+  }) => Promise<{ street1: string }>;
 };
 
 export type BookServiceCallResponse = {
@@ -705,11 +721,38 @@ async function findOrCreateProperty(
   return propertyId;
 }
 
+async function correctBookedProperty(
+  plan: { propertyId: string; street1: string; city?: string | null; postalCode?: string | null },
+  deps: BookServiceCallDeps,
+): Promise<{ street1: string }> {
+  const resolved = await resolveReceptionistJobberToken(deps.accessToken);
+  if (!resolved.ok) throw new Error(resolved.error);
+  return updateBookedPropertyAddress(
+    {
+      propertyId: plan.propertyId,
+      street1: plan.street1,
+      ...(plan.city ? { city: plan.city } : {}),
+      ...(plan.postalCode ? { postalCode: plan.postalCode } : {}),
+    },
+    { token: resolved.token, fetchImpl: deps.fetchFn },
+  );
+}
+
 export async function bookServiceCall(
   input: BookServiceCallInput,
   deps: BookServiceCallDeps = {}
 ): Promise<BookServiceCallResult> {
   const now = deps.now ?? new Date();
+  if (!parseServiceStreet(input.address)) {
+    const heard = (input.address || '').trim().slice(0, 80);
+    return blockedResult(
+      'invalid_address',
+      heard
+        ? `NOT BOOKED. "${heard}" has no house number and street name. Ask the caller for both. Spell the street name back and wait until they confirm it, then call book_job again with the house number and the street. Do not book this address.`
+        : 'NOT BOOKED. Ask the caller for the house number and the street name. Spell the street name back and wait until they confirm it, then call book_job again. Do not book without both.',
+      'Do not confirm a visit. The address has no house number and street name.',
+    );
+  }
   const booking = decideSarahBooking(now, input);
 
   if (!booking.mayBook) {
@@ -760,12 +803,56 @@ export async function bookServiceCall(
     try {
       const existing = await lookupUpcomingVisits(input.phone, deps);
       const recent = existing.lookupStatus === 'ok' ? findRecentBooking(existing.visits || [], now) : undefined;
-      if (recent && !isDifferentAddress(input.address, recent.address)) {
-        return blockedResult('already_booked', alreadyBookedMessage(recent), VISIT_CONFIRMATION_RULE, {
-          canConfirm: true,
-          alreadyBooked: true,
-          recentBooking: recent,
-        });
+      if (recent && !secondJobOk) {
+        const different = isDifferentAddress(input.address, recent.address);
+        const corrected = parseServiceStreet(input.address);
+        if (different && corrected && recent.propertyId && jobCreatedThisCall(recent.jobCreatedAt, now)) {
+          try {
+            const plan = {
+              propertyId: recent.propertyId,
+              street1: corrected.streetLine,
+              city: input.city,
+              postalCode: input.zip || input.postalCode,
+            };
+            const updated = await (deps.correctPropertyAddress
+              ? deps.correctPropertyAddress(plan)
+              : correctBookedProperty(plan, deps));
+            return {
+              booked: true,
+              addressUpdated: true,
+              canConfirm: true,
+              mayBook: false,
+              lookupStatus: 'ok',
+              weekendEmergency: false,
+              propertyId: recent.propertyId,
+              message: `I've updated the service address to ${updated.street1}${input.city ? ` in ${input.city}` : ''}. The visit time stays the same.`,
+              confirmationRule: 'Confirm only this corrected street. Do not book a second visit and do not invent a new time.',
+            };
+          } catch (error) {
+            const message = error instanceof Error ? error.message : 'property update failed';
+            console.error('[Receptionist] address correction failed:', message);
+            return blockedResult(
+              'address_update_failed',
+              `NOT BOOKED a second visit. The corrected street is ${corrected.streetLine}. Call createCallback once and put that street in the reason.`,
+              'Do not confirm a new visit and do not invent a time.',
+              { error: message },
+            );
+          }
+        }
+        if (!different) {
+          const late = arrivalWindowHasPassed(recent, now) || callerSaysTechNotHere(`${input.callerSaid || ''}\n${input.notes || ''}`);
+          if (late) {
+            return blockedResult('tech_running_late', LATE_TECH_SPOKEN, LATE_TECH_INSTRUCTION, {
+              alreadyBooked: true,
+              recentBooking: recent,
+            });
+          }
+          return blockedResult('already_booked', alreadyBookedMessage(recent), VISIT_CONFIRMATION_RULE, {
+            canConfirm: true,
+            alreadyBooked: true,
+            recentBooking: recent,
+          });
+        }
       }
     } catch (error) {
       console.error('[Receptionist] Duplicate-booking guard lookup failed (continuing):', error);
@@ -1046,6 +1133,7 @@ export async function bookServiceCall(
       assignedTechName: chosen.technician || tech.name,
       clientId: client.id,
       clientCreated: created,
+      propertyId,
       ...(differs ? { addressMatchReview: differs.review } : {}),
     };
   } catch (error: unknown) {

@@ -1,0 +1,144 @@
+/**
+ * A service address Mike may book: a house number plus a street name.
+ * "Vienna Vienna Ortata" and "Out In" are not enough. "42253 Via Nortada" is.
+ */
+
+const SUFFIX = new Set([
+  'st', 'street', 'ave', 'avenue', 'rd', 'road', 'dr', 'drive', 'ln', 'lane',
+  'ct', 'court', 'blvd', 'boulevard', 'pl', 'place', 'way', 'cir', 'circle',
+  'trl', 'trail', 'hwy', 'highway', 'pkwy', 'parkway', 'ter', 'terrace',
+  'via', 'route', 'rte',
+]);
+
+const DIRECTION = new Set([
+  'n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw',
+  'north', 'south', 'east', 'west',
+]);
+
+const CLIP = new Set([
+  'in', 'at', 'on', 'the', 'and', 'for', 'to', 'a', 'an', 'is', 'was', 'please',
+  'its', 'that', 'thats', 'during', 'with', 'near', 'by', 'but', 'from', 'of',
+  'my', 'our', 'your', 'well', 'city', 'zip', 'california', 'ca',
+]);
+
+export type ServiceStreet = {
+  houseNumber: string;
+  streetName: string;
+  /** House number plus the street words, without a trailing city. */
+  streetLine: string;
+  /** House number plus the distinctive street words. Hwy and Highway match. */
+  streetKey: string;
+};
+
+function cleanToken(token: string): string {
+  return token.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9/-]+$/g, '');
+}
+
+function tokens(raw: string): string[] {
+  return raw
+    .replace(/[#.,]/g, ' ')
+    .split(/\s+/)
+    .map(cleanToken)
+    .filter(Boolean);
+}
+
+function isHouseNumber(token: string): boolean {
+  return /^\d{1,6}[a-z]?$/i.test(token);
+}
+
+function low(token: string): string {
+  return token.toLowerCase().replace(/\./g, '');
+}
+
+function nameTokens(rest: string[]): string[] {
+  return rest.filter((token) => {
+    const word = low(token);
+    return !SUFFIX.has(word) && !DIRECTION.has(word);
+  });
+}
+
+function streetKey(houseNumber: string, rest: string[]): string {
+  const names = nameTokens(rest).map(low);
+  return [houseNumber.toLowerCase(), ...names].join(' ');
+}
+
+/** House number plus a street name, or null. A suffix alone ("123 St") is not a street name. */
+export function parseServiceStreet(raw: string | null | undefined): ServiceStreet | null {
+  const parts = tokens(String(raw || ''));
+  if (parts.length < 2) return null;
+  let index = 0;
+  if (DIRECTION.has(low(parts[0])) && parts[1] && isHouseNumber(parts[1])) index = 1;
+  const house = parts[index];
+  if (!house || !isHouseNumber(house)) return null;
+  const rest = parts.slice(index + 1);
+  if (!rest.length) return null;
+  const names = nameTokens(rest);
+  const route = rest.some((token) => /^(hwy|highway|route|rte|via)$/i.test(token));
+  if (!names.length && !route) return null;
+  if (names.length && !names.some((token) => /[a-z]/i.test(token)) && !route) return null;
+  const streetName = (names.length ? names : rest.filter((token) => /^\d/.test(token))).join(' ');
+  if (!streetName) return null;
+  return {
+    houseNumber: house,
+    streetName,
+    streetLine: [house, ...rest].join(' '),
+    streetKey: streetKey(house, rest),
+  };
+}
+
+export function sameServiceStreet(a: string | null | undefined, b: string | null | undefined): boolean {
+  const left = parseServiceStreet(a);
+  const right = parseServiceStreet(b);
+  if (!left || !right) return false;
+  return left.streetKey === right.streetKey;
+}
+
+/** Street addresses mentioned in a sentence. The house number has to come first. */
+export function streetsInText(text: string | null | undefined): ServiceStreet[] {
+  const parts = tokens(String(text || ''));
+  const found: ServiceStreet[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < parts.length; i++) {
+    if (!isHouseNumber(parts[i])) continue;
+    const kept = [parts[i]];
+    let parsed: ServiceStreet | null = null;
+    for (let j = i + 1; j < parts.length && kept.length < 7; j++) {
+      if (CLIP.has(low(parts[j]))) break;
+      if (/^\d{5}(?:-\d{4})?$/.test(parts[j]) && parts[j] !== parts[i]) break;
+      kept.push(parts[j]);
+      const next = parseServiceStreet(kept.join(' '));
+      if (next) {
+        parsed = next;
+        break;
+      }
+    }
+    if (!parsed || seen.has(parsed.streetKey)) continue;
+    seen.add(parsed.streetKey);
+    found.push(parsed);
+  }
+  return found;
+}
+
+/** "42253 Via Nortada in Temecula" → Temecula. Null when no city was said. */
+export function cityNearStreet(text: string | null | undefined, street: ServiceStreet): string | null {
+  const source = String(text || '');
+  const at = source.toLowerCase().indexOf(street.houseNumber.toLowerCase());
+  if (at < 0) return null;
+  const match = source.slice(at).match(/\bin\s+([A-Za-z][A-Za-z]+(?:\s+[A-Za-z][A-Za-z]+)?)/);
+  if (!match) return null;
+  const city = match[1].trim();
+  if (CLIP.has(city.toLowerCase())) return null;
+  if (SUFFIX.has(city.toLowerCase())) return null;
+  return city;
+}
+
+/** A 5-digit ZIP that is not the house number. */
+export function postalNear(text: string | null | undefined, houseNumber: string): string | null {
+  const house = houseNumber.replace(/\D/g, '');
+  const matches = String(text || '').match(/\b\d{5}(?:-\d{4})?\b/g) || [];
+  for (const match of matches) {
+    const zip = match.slice(0, 5);
+    if (zip !== house) return zip;
+  }
+  return null;
+}

@@ -1216,6 +1216,54 @@ describe('duplicate-booking guard', () => {
     assert.notEqual(result.bookingBlockReason, 'already_booked');
   });
 
+  it('updates the Jobber property when the caller corrects the street on a job booked this call', async () => {
+    const calls: string[] = [];
+    const updates: Array<{ propertyId: string; street1: string; city?: string | null }> = [];
+    const createdAt = new Date(NOW.getTime() - 10 * 60_000).toISOString();
+    const job = recentJob(createdAt, '100 Wrong Rd') as {
+      property: { id?: string; address: { street1: string; city: string } };
+    };
+    job.property = { id: 'prop-david', address: { street1: '100 Wrong Rd', city: 'Temecula' } };
+    const { result } = await handleBookServiceCall(
+      { phone: '6198791062', name: 'David', address: '42253 Via Nortada', city: 'Temecula', startAt: slot().startAt },
+      {
+        now: NOW,
+        accessToken: 't',
+        fetchFn: jobberWith([job], calls),
+        correctPropertyAddress: async (plan) => {
+          updates.push(plan);
+          return { street1: plan.street1 };
+        },
+      },
+    );
+    assert.equal(result.addressUpdated, true);
+    assert.equal(result.booked, true);
+    assert.equal(updates[0]?.propertyId, 'prop-david');
+    assert.equal(updates[0]?.street1, '42253 Via Nortada');
+    assert.match(result.message, /42253 Via Nortada/);
+    assert.match(result.message, /time stays the same/i);
+    assert.equal(calls.some((query) => query.includes('JobCreate') || query.includes('VisitCreate')), false);
+  });
+
+  it('rejects Vienna Vienna Ortata and Out In before calling Jobber', async () => {
+    let called = false;
+    const fetchFn: typeof fetch = async () => {
+      called = true;
+      return new Response('{}');
+    };
+    for (const address of ['Vienna Vienna Ortata', 'Out In']) {
+      const { result } = await handleBookServiceCall(
+        { phone: '4157358236', name: 'David', address, city: address === 'Out In' ? 'Wildomar' : 'Temecula', startAt: slot().startAt },
+        { now: NOW, accessToken: 't', fetchFn },
+      );
+      assert.equal(result.booked, false, address);
+      assert.equal(result.bookingBlockReason, 'invalid_address');
+      assert.match(result.message, /house number/i);
+      assert.match(result.message, /spell the street/i);
+    }
+    assert.equal(called, false);
+  });
+
   it('checkSchedule returns the existing booking and no open slots', async () => {
     const calls: string[] = [];
     const { result } = await handleCheckSchedule(
