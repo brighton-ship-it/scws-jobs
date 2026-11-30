@@ -188,7 +188,7 @@ export function alertSubject(request: OfficeRequest): string {
     return `🚨 Mike EMERGENCY: ${who} – ${issue}`;
   }
   if (/tech running late/i.test(request.reason)) {
-    return `URGENT Mike callback: ${who} – tech running late, need an ETA`;
+    return `URGENT Mike callback: ${who} – tech running late, needs ETA`;
   }
   return `📞 Mike callback: ${who}`;
 }

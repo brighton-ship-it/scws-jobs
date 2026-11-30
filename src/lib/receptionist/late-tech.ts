@@ -9,7 +9,9 @@ import type { ScheduleLookupResult } from './check-schedule.ts';
 
 export const LATE_TECH_HEADING = '## Tech running late (HARD RULE)';
 
-export const LATE_TECH_REASON = 'URGENT: tech running late, office needs to give an ETA';
+/** Exact phrase the hourly ops job looks for in an urgent Mike callback. */
+export const LATE_TECH_ETA_PHRASE = 'tech running late, needs ETA';
+export const LATE_TECH_REASON = `URGENT: ${LATE_TECH_ETA_PHRASE}`;
 
 export const LATE_TECH_SPOKEN =
   "I'm sorry, the technician is running late. I don't have an arrival time. I'll have the office call you back with an ETA.";
@@ -144,8 +146,11 @@ export function taskAssigneeEmail(input: { workText?: string | null }): string {
 }
 
 /**
- * App task for a Mike call. Email match, then name match. If neither user
- * exists, the task stays unassigned and the title names Brian or Damian.
+ * Log-only app task for a Mike call (the ETA task and the ordinary end-of-call
+ * task). Email match, then name match. If neither user exists, the task stays
+ * unassigned and the title names Brian or Damian. This is not the follow-up.
+ * The follow-up is the Mike callback alert email. An hourly ops job turns that
+ * email into a Jobber task for Brian Schroeder or Damian Famania.
  */
 export function mikeCallTaskPlan(input: {
   owner: { name: string; email: string };
@@ -194,4 +199,21 @@ export function withLateTechCallback(params: Record<string, unknown>, workText?:
 
 export function isLateTechReason(reason: string | null | undefined): boolean {
   return /tech running late/i.test(String(reason || ''));
+}
+
+/**
+ * A late-tech ETA uses the same urgent callback email as any other urgent
+ * callback. The reason includes "tech running late, needs ETA" so the hourly
+ * ops job can turn that email into the Jobber task.
+ */
+export function lateTechCallbackAlert(input: {
+  late: boolean;
+  issue: string;
+  callback: boolean;
+}): { urgent: boolean; issue: string; callback: boolean } {
+  if (!input.late) return { urgent: false, issue: input.issue, callback: input.callback };
+  const issue = input.issue.includes(LATE_TECH_ETA_PHRASE)
+    ? input.issue
+    : [LATE_TECH_REASON, input.issue].filter((part) => part.trim()).join('. ');
+  return { urgent: true, issue, callback: true };
 }

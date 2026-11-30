@@ -3,18 +3,21 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { handleCheckSchedule, type ScheduleLookupResult } from './check-schedule.ts';
 import {
+  LATE_TECH_ETA_PHRASE,
   LATE_TECH_REASON,
   LATE_TECH_SPOKEN,
   applyLateArrival,
   callerSaysTechNotHere,
   etaCallbackOwner,
   etaTaskPlan,
+  lateTechCallbackAlert,
   mikeCallIsDamianWork,
   mikeCallTaskPlan,
   taskAssigneeEmail,
   withLateTechCallback,
 } from './late-tech.ts';
 import { alertSubject, bookingRowForOfficeRequest, isSafeSarahMessage, officeRequestFromTool } from './office-callback.ts';
+import { buildCallEmail } from './call-email.ts';
 
 const JUDY_NOW = new Date('2026-11-29T23:37:00.000Z'); // Sunday 3:37 PM PT
 const WINDOW_START = '2026-11-29T21:00:00.000Z'; // 1:00 PM PT
@@ -104,6 +107,7 @@ describe('late tech', () => {
     const callback = officeRequestFromTool('createCallback', params, '7604642824');
     assert.equal(callback.kind, 'callback');
     assert.match(callback.reason, new RegExp(LATE_TECH_REASON));
+    assert.match(callback.reason, new RegExp(LATE_TECH_ETA_PHRASE));
     assert.match(callback.reason, /eta_owner: brian/);
     assert.equal(params.etaOwnerEmail, 'bschroeder@scwellservice.com');
     assert.doesNotMatch(callback.reason, /travis@/);
@@ -111,6 +115,31 @@ describe('late tech', () => {
     const row = bookingRowForOfficeRequest(callback);
     assert.equal(row.service_type, 'Callback');
     assert.match(alertSubject(callback), /^URGENT Mike callback:/);
+    assert.match(alertSubject(callback), /tech running late, needs ETA/);
+    const alert = lateTechCallbackAlert({ late: true, issue: callback.reason, callback: true });
+    const mail = buildCallEmail({
+      outcome: {
+        kind: 'callback',
+        emergency: false,
+        callback: alert.callback,
+        booked: false,
+        name: 'Judy Moon',
+        phone: '7604642824',
+        email: '',
+        address: '',
+        city: 'Desert Hot Springs',
+        issue: alert.issue,
+        window: '',
+        windowShort: '',
+        technician: '',
+        jobberUrl: '',
+        jobId: '',
+      },
+      urgent: alert.urgent,
+    });
+    assert.match(mail.subject, /URGENT/);
+    assert.match(mail.text, /tech running late, needs ETA/);
+    assert.equal(mail.subject.includes('EMERGENCY'), false);
 
     const emergency = officeRequestFromTool('flagEmergency', params, '7604642824');
     assert.equal(emergency.kind, 'emergency');
@@ -289,7 +318,10 @@ describe('late-tech wiring', () => {
     assert.match(route, /withLateTechCallback\(params, late\.service\)/);
     assert.doesNotMatch(route, /callerSaysTechNotHere\(callerText\)/);
     assert.match(route, /mikeCallTaskPlan/);
+    assert.match(route, /lateTechCallbackAlert/);
+    assert.match(route, /Log only/);
     assert.match(route, /eq\('name', owner\.name\)/);
     assert.doesNotMatch(route, /travis@scwellservice\.com/);
+    assert.doesNotMatch(route, /taskCreate\(|runJobberCallback|jobber-callback-task/);
   });
 });

@@ -43,8 +43,7 @@ import {
 } from '@/lib/receptionist/office-callback';
 import { bookingRowForBookedJob, endOfCallLeadAction, shouldRecordBookedJob } from '@/lib/receptionist/booked-job-record';
 import { decideAddressCorrection, updateBookedPropertyAddress, type AddressAudit } from '@/lib/receptionist/address-correction';
-import { etaCallbackOwner, mikeCallTaskPlan, withLateTechCallback } from '@/lib/receptionist/late-tech';
-import { jobberIdsFromMessages, runJobberCallback, searchCallerJobberLink } from '@/lib/receptionist/jobber-callback-task';
+import { etaCallbackOwner, lateTechCallbackAlert, mikeCallTaskPlan, withLateTechCallback } from '@/lib/receptionist/late-tech';
 import { BOOK_TOOL_NAMES, checkBookingConsent, consentTurnsFromVapiBody } from '@/lib/receptionist/booking-consent';
 import { buildMissedServiceFlag, isMissingNeedsCallbackColumn } from '@/lib/receptionist/missed-service-flag';
 import { callerTownContext, rememberLookupCaller, withTownGuard } from '@/lib/receptionist/town-guard';
@@ -434,7 +433,11 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Office task. New drilling, deepening, or abandoning a well goes to Damian. Everything else goes to Brian.
+    // Log only. This app task (ETA and ordinary end-of-call) is not the follow-up.
+    // The real follow-up is the Mike callback alert email. An hourly ops job turns
+    // that email into a Jobber task for Brian Schroeder or Damian Famania.
+    // New drilling, deepening, or abandoning a well is labeled for Damian. Everything else is labeled for Brian.
+    // Nothing here writes to Jobber.
     let taskCreated = false;
     const lateWindow = await lateWindowForCall(call.id);
     try {
@@ -534,6 +537,16 @@ export async function POST(request: NextRequest) {
       outcome.emergency = true;
       outcome.kind = outcome.booked ? 'booked' : 'emergency';
     }
+    const lateAlert = lateTechCallbackAlert({
+      late: Boolean(lateWindow),
+      issue: outcome.issue,
+      callback: outcome.callback,
+    });
+    outcome.issue = lateAlert.issue;
+    if (lateAlert.callback && !outcome.emergency) {
+      outcome.callback = true;
+      if (!outcome.booked) outcome.kind = 'callback';
+    }
     // Where the lead came from: the dialed number (SIP Diversion) plus any Twilio
     // tracking-line recording for this caller just before Mike answered.
     let leadLine: string | null = null;
@@ -567,7 +580,7 @@ export async function POST(request: NextRequest) {
       fallbackPhone: phone,
       fallbackAddress: address,
       fallbackIssue: serviceNeeded,
-      urgent: isUrgent,
+      urgent: isUrgent || lateAlert.urgent,
       autoFlagged: missedService.flag,
       summary,
       transcript,
@@ -630,53 +643,7 @@ export async function POST(request: NextRequest) {
       false,
     );
 
-    let jobberTask: 'created' | 'skipped' | 'failed' = 'skipped';
-    try {
-      const { data: noteRow } = await supabase.from('receptionist_calls').select('notes').eq('id', callRecordId).maybeSingle();
-      const link = jobberIdsFromMessages(rawMessages);
-      const result = await runJobberCallback({
-        vapiCallId: call.id || '',
-        phone,
-        name: customerName || outcome.name || '',
-        city: city || outcome.city || '',
-        reason: lateWindow
-          ? 'tech running late, need an ETA'
-          : (outcome.issue || serviceNeeded || summary || 'callback'),
-        summary: summary || outcome.issue || '',
-        workText: lateWindow?.service || serviceNeeded || summary || outcome.issue || '',
-        emergency: outcome.emergency,
-        lateTech: Boolean(lateWindow),
-        needsFollowUp: Boolean(lateWindow) || outcome.callback || outcome.emergency || missedService.flag,
-        booked: outcome.booked,
-        testCall: isReceptionistTestCaller(phone),
-        now: new Date(),
-        clientId: link.clientId,
-        propertyId: link.propertyId,
-        notes: typeof noteRow?.notes === 'string' ? noteRow.notes : null,
-      }, {
-        findLink: link.clientId
-          ? undefined
-          : () => searchCallerJobberLink(phone, address || outcome.address || ''),
-      });
-      jobberTask = result.status === 'created' ? 'created' : result.status === 'failed' ? 'failed' : 'skipped';
-      if (result.status === 'failed') {
-        console.error('[Receptionist] Jobber callback task failed:', result.error);
-      } else if (result.status === 'created') {
-        const { error: noteError } = await supabase
-          .from('receptionist_calls')
-          .update({ notes: result.notes })
-          .eq('id', callRecordId);
-        if (noteError) console.error('[Receptionist] Jobber callback task note failed:', noteError.message);
-      }
-    } catch (jobberTaskErr) {
-      jobberTask = 'failed';
-      console.error(
-        '[Receptionist] Jobber callback task failed:',
-        jobberTaskErr instanceof Error ? jobberTaskErr.message : jobberTaskErr,
-      );
-    }
-
-    console.log(`[Receptionist] Call processed: ${call.id} - ${customerName || phone} - Task: ${taskCreated} - Jobber: ${jobberTask}`);
+    console.log(`[Receptionist] Call processed: ${call.id} - ${customerName || phone} - Task: ${taskCreated}`);
 
     if (callbackAttempt) {
       try {
@@ -699,7 +666,6 @@ export async function POST(request: NextRequest) {
       is_new_customer: isNewCustomer,
       is_urgent: isUrgent,
       task_created: taskCreated,
-      jobber_task: jobberTask,
       email_sent: emailResult?.success || false,
       email_error: emailResult?.error || null,
     });
