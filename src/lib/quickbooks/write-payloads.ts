@@ -378,6 +378,12 @@ export function buildDeposit(args: Record<string, unknown>): QboPlan {
   const privateNote = note(args.privateNote, 'privateNote');
   if (txnDate) body.TxnDate = txnDate;
   if (privateNote) body.PrivateNote = privateNote;
+  const paymentIds = line.flatMap((row) => {
+    const linked = (row as { LinkedTxn?: Array<{ TxnId?: string; TxnType?: string }> }).LinkedTxn || [];
+    return linked.filter((item) => item.TxnType === 'Payment' && item.TxnId).map((item) => String(item.TxnId));
+  });
+  const duplicatePayment = paymentIds.find((id, index) => paymentIds.indexOf(id) !== index);
+  if (duplicatePayment) throw new Error(`Payment ${duplicatePayment} is on more than one deposit line.`);
   const expectDepositEntities = line.flatMap((row) => {
     const entity = (row as { DepositLineDetail?: { Entity?: { value?: string; name?: string; type?: string } } }).DepositLineDetail?.Entity;
     return entity?.value ? [{ value: String(entity.value), name: String(entity.name || ''), type: String(entity.type || '') }] : [];
@@ -434,8 +440,7 @@ export function depositPaymentProblem(
   if (linked) return `${who} is already linked to a deposit.`;
   const ref = payment.DepositToAccountRef;
   const account = ref?.value == null ? '' : String(ref.value);
-  const namedUndeposited = typeof ref?.name === 'string' && /undeposited/i.test(ref.name);
-  if (!namedUndeposited && account !== undepositedFundsAccountId) {
+  if (account !== undepositedFundsAccountId) {
     return `${who} is not in Undeposited Funds (account ${account || 'none'}).`;
   }
   const unapplied = Number(payment.UnappliedAmt);
@@ -476,17 +481,26 @@ export function buildPayment(args: Record<string, unknown>): QboPlan {
   return { tool: 'qbo_payment', entity: 'Payment', action: 'create', path: '/payment', body };
 }
 
-type ParsedSalesLine = { lineId: string | null; line: Record<string, unknown>; amount: number };
+type ParsedSalesLine = {
+  lineId: string | null;
+  line: Record<string, unknown>;
+  amount: number;
+  quantityProvided: boolean;
+  unitPriceProvided: boolean;
+};
 
 /** Invoice sales lines may be negative (a discount or credit). Zero is still refused. */
 function parsedSalesLines(args: Record<string, unknown>): ParsedSalesLine[] {
   return rows(args.lines, 'lines').map((row, index) => {
     const amount = signedMoney(row.amount, `lines[${index}].amount`);
     const itemId = qboId(row.itemId, `lines[${index}].itemId`);
-    const quantity = row.quantity === undefined ? 1 : Number(row.quantity);
+    const quantityProvided = row.quantity !== undefined && row.quantity !== null && row.quantity !== '';
+    const unitPriceProvided = row.unitPrice !== undefined && row.unitPrice !== null && row.unitPrice !== '';
+    const quantity = quantityProvided ? Number(row.quantity) : 1;
     if (!Number.isFinite(quantity) || quantity <= 0) throw new Error(`lines[${index}].quantity must be greater than 0`);
-    const unitPrice = row.unitPrice === undefined ? amount / quantity : Number(row.unitPrice);
+    const unitPrice = unitPriceProvided ? Number(row.unitPrice) : amount / quantity;
     if (!Number.isFinite(unitPrice)) throw new Error(`lines[${index}].unitPrice must be a number`);
+    assertQtyTimesPrice(quantity, unitPrice, amount, String(index));
     const description = note(row.description, `lines[${index}].description`);
     const rawTax = row.taxCode === undefined || row.taxCode === null || row.taxCode === '' ? '' : String(row.taxCode).trim().toUpperCase();
     if (rawTax && rawTax !== 'TAX' && rawTax !== 'NON') throw new Error(`lines[${index}].taxCode must be TAX or NON.`);
@@ -501,10 +515,12 @@ function parsedSalesLines(args: Record<string, unknown>): ParsedSalesLine[] {
         SalesItemLineDetail: {
           ItemRef: { value: itemId },
           Qty: quantity,
-          UnitPrice: Math.round(unitPrice * 100) / 100,
+          UnitPrice: unitPrice,
           ...(rawTax ? { TaxCodeRef: { value: rawTax } } : {}),
         },
       },
+      quantityProvided,
+      unitPriceProvided,
     };
   });
 }
@@ -824,7 +840,14 @@ export function buildAttachNote(args: Record<string, unknown>): QboPlan {
     path: `/${pathName}`,
     body,
   };
-  if (!syncToken) plan.read = { path: `/${pathName}/${entityId}`, apply: modeRaw === 'customer_memo' ? 'customerMemo' : 'privateNote' };
+  if (entityType === 'Invoice') {
+    plan.read = { path: `/invoice/${entityId}`, apply: modeRaw === 'customer_memo' ? 'customerMemo' : 'privateNote' };
+    if (syncToken) plan.changes = { expectedSyncToken: syncToken };
+    const live = args.liveInvoice && typeof args.liveInvoice === 'object' ? args.liveInvoice as Record<string, unknown> : null;
+    if (live) holdLiveInvoiceTax(plan, body, live);
+  } else if (!syncToken) {
+    plan.read = { path: `/${pathName}/${entityId}`, apply: 'privateNote' };
+  }
   return plan;
 }
 
@@ -1662,8 +1685,9 @@ export function invoiceLineUpdateBody(args: Record<string, unknown>): Record<str
       const previousItem = detail.ItemRef?.value;
       const nextItem = builtDetail.ItemRef?.value;
       detail.ItemRef = builtDetail.ItemRef;
-      detail.Qty = builtDetail.Qty;
-      detail.UnitPrice = builtDetail.UnitPrice;
+      if (edit.quantityProvided) detail.Qty = builtDetail.Qty;
+      if (edit.unitPriceProvided) detail.UnitPrice = builtDetail.UnitPrice;
+      else if (Number(detail.Qty)) detail.UnitPrice = edit.amount / Number(detail.Qty);
       if (previousItem != null && String(previousItem) !== String(nextItem ?? '')) delete detail.ItemAccountRef;
       if (builtDetail.TaxCodeRef) detail.TaxCodeRef = builtDetail.TaxCodeRef;
       if (forceTax) detail.TaxCodeRef = { value: 'TAX' };

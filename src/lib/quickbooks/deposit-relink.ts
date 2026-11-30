@@ -86,7 +86,6 @@ function alreadyDeposited(payment: QboPaymentRow, undepositedFundsAccountId: str
   const account = ref?.value == null ? '' : String(ref.value);
   if (!account) return false;
   if (account === undepositedFundsAccountId) return false;
-  if (typeof ref?.name === 'string' && /undeposited/i.test(ref.name)) return false;
   return true;
 }
 
@@ -344,6 +343,33 @@ export async function runRelinkDeposit(args: Record<string, unknown>, deps: QboW
  * Swap the account line for a payment that already exists. Nothing is created,
  * so a later revert restores the deposit and does not delete that payment.
  */
+function textHasToken(text: string, token: string): boolean {
+  const value = token.trim();
+  if (!value) return false;
+  const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^0-9A-Za-z])${escaped}(?:[^0-9A-Za-z]|$)`).test(text);
+}
+
+async function paymentInvoiceDocNumbers(
+  payment: { Line?: Array<{ LinkedTxn?: Array<{ TxnId?: unknown; TxnType?: string }> }> },
+  deps: QboWriteDeps
+): Promise<string[]> {
+  const ids = new Set<string>();
+  for (const line of payment.Line || []) {
+    for (const link of line.LinkedTxn || []) {
+      if (link.TxnType === 'Invoice' && link.TxnId != null && String(link.TxnId).trim()) ids.add(String(link.TxnId).trim());
+    }
+  }
+  const docs: string[] = [];
+  for (const id of ids) {
+    const json = await withQboBackoff(() => readWriteRealm(`/invoice/${id}`, deps), { sleep: deps.sleep });
+    const invoice = ((json as { Invoice?: { DocNumber?: unknown } }).Invoice || json) as { DocNumber?: unknown };
+    const doc = invoice.DocNumber == null ? '' : String(invoice.DocNumber).trim();
+    if (doc) docs.push(doc);
+  }
+  return docs;
+}
+
 async function linkExistingPayment(
   args: Record<string, unknown>,
   existingPaymentId: string,
@@ -355,6 +381,7 @@ async function linkExistingPayment(
   if (!/^\d{1,20}$/.test(depositId)) throw new Error('depositId must be a QuickBooks id');
   const lineId = typeof args.lineId === 'string' && args.lineId.trim() ? args.lineId.trim() : null;
   const salesAccountId = typeof args.salesAccountId === 'string' && args.salesAccountId.trim() ? args.salesAccountId.trim() : null;
+  if (!salesAccountId) throw new Error('salesAccountId is required when linking an existing payment.');
   const amount = Number(args.amount);
   const aliases = customerAliasIds(args.customerAliasIds);
   const keyParts: RelinkKeyParts = {
@@ -367,6 +394,29 @@ async function linkExistingPayment(
     amountCents: cents(args.amount),
     existingPaymentId,
   };
+  const loaded = await withQboBackoff(() => readWriteRealm(`/deposit/${depositId}`, deps), { sleep: deps.sleep });
+  const deposit = ((loaded as { Deposit?: Record<string, unknown> })?.Deposit || loaded) as Record<string, unknown>;
+  const line = findDepositSalesLine(deposit, { lineId, amount, salesAccountId });
+  const lineCustomer = depositLineCustomerId(line);
+  const lineDescription = typeof line.Description === 'string' ? line.Description : '';
+  if (!lineCustomer) {
+    throw new Error(`Deposit ${depositId} line ${String(line.Id ?? lineId ?? '')} has no customer. Nothing was posted.`);
+  }
+  const paymentJson = await withQboBackoff(() => readWriteRealm(`/payment/${existingPaymentId}`, deps), { sleep: deps.sleep });
+  const payment = ((paymentJson as { Payment?: Record<string, unknown> })?.Payment || paymentJson) as {
+    Id?: unknown;
+    TotalAmt?: unknown;
+    UnappliedAmt?: unknown;
+    PaymentRefNum?: unknown;
+    CustomerRef?: { value?: unknown };
+    DepositToAccountRef?: { value?: unknown; name?: unknown };
+    LinkedTxn?: Array<{ TxnType?: string }>;
+    Line?: Array<{ LinkedTxn?: Array<{ TxnId?: unknown; TxnType?: string }> }>;
+  };
+  const payCustomer = String(payment?.CustomerRef?.value ?? '');
+  const invoiceDocNumbers = await paymentInvoiceDocNumbers(payment, deps);
+  const invoiceDocNumber = invoiceDocNumbers.join(', ');
+  const paymentRefNum = payment.PaymentRefNum == null ? '' : String(payment.PaymentRefNum).trim();
   const preview = {
     ok: true,
     dryRun: true,
@@ -377,6 +427,10 @@ async function linkExistingPayment(
     payment: null,
     existingPaymentId,
     createdPayment: false,
+    lineCustomer,
+    paymentCustomer: payCustomer,
+    invoiceDocNumber,
+    lineDescription,
     deposit: {
       depositId,
       remove: { lineId, amount, salesAccountId },
@@ -386,36 +440,30 @@ async function linkExistingPayment(
     requestIds: { deposit: relinkRequestId('reldep', keyParts) },
     note: 'The deposit total stays the same. The account line is replaced with the existing payment. No payment is created.',
   };
-  if (!confirm) return preview;
-  const gate = describeQboWriteGate(deps.env || process.env);
-  if (!gate.enabled) return { ...preview, ok: false, refused: true, error: gate.blockedReason };
-  const loaded = await withQboBackoff(() => readWriteRealm(`/deposit/${depositId}`, deps), { sleep: deps.sleep });
-  const deposit = ((loaded as { Deposit?: Record<string, unknown> })?.Deposit || loaded) as Record<string, unknown>;
-  const line = findDepositSalesLine(deposit, { lineId, amount, salesAccountId });
-  const lineCustomer = depositLineCustomerId(line);
-  if (!lineCustomer) {
-    throw new Error(`Deposit ${depositId} line ${String(line.Id ?? lineId ?? '')} has no customer. Nothing was posted.`);
-  }
-  const paymentJson = await withQboBackoff(() => readWriteRealm(`/payment/${existingPaymentId}`, deps), { sleep: deps.sleep });
-  const payment = ((paymentJson as { Payment?: Record<string, unknown> })?.Payment || paymentJson) as {
-    Id?: unknown;
-    TotalAmt?: unknown;
-    UnappliedAmt?: unknown;
-    CustomerRef?: { value?: unknown };
-    DepositToAccountRef?: { value?: unknown; name?: unknown };
-    LinkedTxn?: Array<{ TxnType?: string }>;
-    Line?: Array<{ LinkedTxn?: Array<{ TxnType?: string }> }>;
-  };
   const undepositedFundsAccountId = String((deps.env || process.env).QBO_UNDEPOSITED_FUNDS_ACCOUNT_ID || DEFAULT_UNDEPOSITED_FUNDS_ACCOUNT_ID).trim();
   const problem = depositPaymentProblem(payment, amount, undepositedFundsAccountId);
   if (problem) throw new Error(`${problem} Nothing was posted.`);
-  const payCustomer = String(payment?.CustomerRef?.value ?? '');
-  if (payCustomer !== lineCustomer && !aliases.includes(payCustomer)) {
+  const aliasUsed = payCustomer !== lineCustomer;
+  if (aliasUsed && !aliases.includes(payCustomer)) {
     throw new Error(
       `Payment ${existingPaymentId} customer ${payCustomer || 'none'} is not deposit line ${String(line.Id ?? '')} customer ${lineCustomer}. ` +
         'Pass customerAliasIds when that customer is the same person. Nothing was posted.'
     );
   }
+  if (aliasUsed) {
+    const tokens = [...invoiceDocNumbers, paymentRefNum].filter(Boolean);
+    const matched = tokens.some((token) => textHasToken(lineDescription, token));
+    if (!matched) {
+      throw new Error(
+        `Payment ${existingPaymentId} customer ${payCustomer} is an alias of line customer ${lineCustomer}, ` +
+          `but neither invoice DocNumber ${invoiceDocNumber || 'none'} nor PaymentRefNum ${paymentRefNum || 'none'} ` +
+          `appears on the line "${lineDescription || '(no description)'}". Nothing was posted.`
+      );
+    }
+  }
+  if (!confirm) return preview;
+  const gate = describeQboWriteGate(deps.env || process.env);
+  if (!gate.enabled) return { ...preview, ok: false, refused: true, error: gate.blockedReason };
   const update: QboPlan = {
     tool: 'qbo_relink_deposit',
     entity: 'Deposit',

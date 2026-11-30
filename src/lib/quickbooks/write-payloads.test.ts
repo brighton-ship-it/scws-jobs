@@ -19,6 +19,7 @@ import {
   inspectSavedDeposit,
   depositPaymentProblem,
   inspectSavedLineTax,
+  buildAttachNote,
 } from './write-payloads.ts';
 
 const lines = [
@@ -223,6 +224,11 @@ test('a deposit payment is refused unless it is still the same amount in Undepos
   const ready = { Id: '38606', TotalAmt: 393.4, UnappliedAmt: 0, DepositToAccountRef: { value: '36', name: 'Undeposited Funds' } };
   assert.equal(depositPaymentProblem(ready, 393.4, '36'), null);
   assert.match(depositPaymentProblem({ ...ready, DepositToAccountRef: { value: '29', name: 'Checking' } }, 393.4, '36') || '', /Undeposited Funds/);
+  assert.match(depositPaymentProblem({ ...ready, DepositToAccountRef: { value: '99', name: 'Undeposited Funds' } }, 393.4, '36') || '', /account 99/);
+  assert.throws(
+    () => buildDeposit({ depositToAccountId: '29', lines: [{ amount: 5, paymentId: '39515' }, { amount: 5, paymentId: '39515' }] }),
+    /39515 is on more than one deposit line/
+  );
   assert.match(depositPaymentProblem({ ...ready, LinkedTxn: [{ TxnType: 'Deposit' }] }, 393.4, '36') || '', /already linked/);
   assert.match(depositPaymentProblem({ ...ready, UnappliedAmt: 10 }, 393.4, '36') || '', /unapplied/);
   assert.match(depositPaymentProblem({ ...ready, TotalAmt: 100 }, 393.4, '36') || '', /amount changed/);
@@ -896,6 +902,17 @@ test('invoice 39425 line 1 refuses an amount that is not qty times unit price', 
   assert.equal(detail.Amount, 800);
   assert.equal(detail.SalesItemLineDetail.Qty, 4);
   assert.equal(detail.SalesItemLineDetail.UnitPrice, 200);
+  const kept = buildInvoice({
+    id: '39425',
+    syncToken: '1',
+    liveInvoice: live,
+    expectedTotal: 800,
+    expectedTotalTax: 0,
+    lines: [{ lineId: '1', amount: 800, itemId: '1010000962', description: 'Service call' }],
+  });
+  const keptDetail = (kept.body as { Line: Array<{ SalesItemLineDetail: { Qty: number; UnitPrice: number } }> }).Line[0].SalesItemLineDetail;
+  assert.equal(keptDetail.Qty, 4);
+  assert.equal(keptDetail.UnitPrice, 200);
   assert.throws(
     () => buildInvoice({
       id: '39425',
@@ -939,4 +956,50 @@ test('a line update and setLineTax fail as tax_code_changed when the rate ids ch
   const lines = inspectSavedLineTax(saved, { totalTax: 0, lines: [] }, prior);
   assert.equal(lines.status, 'tax_code_changed');
   assert.match(lines.reasons.join(' '), /expected 3, 4, 5/);
+});
+
+test('an invoice create keeps a unit price of 4.288 so QuickBooks can multiply it', () => {
+  const plan = buildInvoice({
+    customerId: '15',
+    lines: [{ amount: 1157.76, itemId: '23', description: '10/3 Sub-Cable with Ground', quantity: 270, unitPrice: 4.288 }],
+  });
+  const line = (plan.body?.Line as Array<{ Amount: number; SalesItemLineDetail: { Qty: number; UnitPrice: number } }>)[0];
+  assert.equal(line.Amount, 1157.76);
+  assert.equal(line.SalesItemLineDetail.Qty, 270);
+  assert.equal(line.SalesItemLineDetail.UnitPrice, 4.288);
+  assert.throws(
+    () => buildInvoice({
+      customerId: '15',
+      lines: [{ amount: 1157.76, itemId: '23', quantity: 270, unitPrice: 4.29 }],
+    }),
+    /qty 270 times unit price 4.29/
+  );
+});
+
+test('an invoice note with a syncToken resends the held tax code and ship addresses', () => {
+  const ship = { Line1: '420 Pile Street', City: 'Ramona', CountrySubDivisionCode: 'CA', PostalCode: '92065' };
+  const live = {
+    Id: '44',
+    SyncToken: '2',
+    PrivateNote: 'old',
+    ShipAddr: ship,
+    ShipFromAddr: ship,
+    TxnTaxDetail: {
+      TxnTaxCodeRef: { value: '3' },
+      TaxLine: ['3', '4', '5'].map((id) => ({ TaxLineDetail: { TaxRateRef: { value: id } } })),
+    },
+  };
+  for (const mode of ['private_note', 'customer_memo'] as const) {
+    const plan = buildAttachNote({ entityType: 'Invoice', entityId: '44', syncToken: '2', note: 'shop copy', mode, liveInvoice: live });
+    const body = plan.body as { TxnTaxDetail: { UseAutomatedSalesTax: boolean; TxnTaxCodeRef: { value: string } }; ShipAddr: { Line1: string }; PrivateNote?: string; CustomerMemo?: { value: string } };
+    assert.equal(body.TxnTaxDetail.UseAutomatedSalesTax, false);
+    assert.equal(body.TxnTaxDetail.TxnTaxCodeRef.value, '3');
+    assert.equal(body.ShipAddr.Line1, '420 Pile Street');
+    assert.deepEqual(plan.expectTaxRateIds, ['3', '4', '5']);
+    const posted = applyRead(plan, { Invoice: { ...live, SyncToken: '2' } });
+    assert.equal((posted.TxnTaxDetail as { TxnTaxCodeRef: { value: string } }).TxnTaxCodeRef.value, '3');
+    assert.equal((posted.ShipFromAddr as { City: string }).City, 'Ramona');
+    if (mode === 'private_note') assert.equal(posted.PrivateNote, 'shop copy');
+    else assert.equal((posted.CustomerMemo as { value: string }).value, 'shop copy');
+  }
 });

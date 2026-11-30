@@ -18,6 +18,7 @@ import {
   resolveJobProperties,
   assessImportTax,
   taxFromRateComponents,
+  taxFromDecimalRate,
   qtyTimesUnitPriceAgrees,
   resolveInvoiceJobsite,
   runJobberInvoiceImport,
@@ -2499,6 +2500,9 @@ test('combined tax is basis points times cents, half away from zero', () => {
   assert.equal(taxFromRateComponents(3522.5, [6.25, 1, 0.5]), 272.99);
   assert.equal(taxFromRateComponents(-50, [6.25, 1, 0.5]), -3.88);
   assert.equal(taxFromRateComponents(1370, [6.25, 0.5, 1, 1]), 119.88);
+  assert.equal(taxFromRateComponents(100, [0.125]), 0.13);
+  assert.equal(taxFromDecimalRate(71, 0.0775), 5.5);
+  assert.equal(taxFromDecimalRate(-50, 0.0775), -3.88);
   assert.notEqual(taxFromRateComponents(1370, [6.25, 0.5, 1, 1]), Math.round(1370 * 0.0875 * 100) / 100);
 });
 

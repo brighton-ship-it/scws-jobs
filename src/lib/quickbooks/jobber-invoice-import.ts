@@ -322,21 +322,50 @@ function money(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+function decimalPlaces(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const text = value.toString();
+  if (/e/i.test(text)) {
+    const fixed = value.toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
+    const dot = fixed.indexOf('.');
+    return dot < 0 ? 0 : Math.min(8, fixed.length - dot - 1);
+  }
+  const dot = text.indexOf('.');
+  return dot < 0 ? 0 : text.length - dot - 1;
+}
+
+function halfAway(product: number, divisor: number): number {
+  const quotient = Math.floor(product / divisor);
+  const remainder = product % divisor;
+  return remainder * 2 >= divisor ? quotient + 1 : quotient;
+}
+
+function taxFromUnits(base: number, units: number, divisor: number): number {
+  const cents = Math.round(Math.abs(base) * 100);
+  const rounded = halfAway(cents * units, divisor);
+  const taxCents = base < 0 ? -rounded : rounded;
+  return Number((taxCents / 100).toFixed(2));
+}
+
 /**
  * QuickBooks rounds the combined rate once, half away from zero, then adjusts the last component.
- * Basis points times cents, in integers. A float multiply is a cent low: 1370 * 0.0875 is 119.87499...,
- * which rounds to 119.87, while Wildomar #5985 is 119.88.
+ * Basis points times cents, in integers. A rate with more than two decimals uses a finer scale.
+ * A float multiply is a cent low: 1370 * 0.0875 is 119.87499..., which rounds to 119.87, while Wildomar #5985 is 119.88.
  * percents are TaxRate.RateValue numbers such as 6.25.
  */
 export function taxFromRateComponents(base: number, percents: number[]): number {
-  const basisPoints = percents.reduce((sum, percent) => sum + Math.round(percent * 100), 0);
-  const cents = Math.round(Math.abs(base) * 100);
-  const product = cents * basisPoints;
-  const quotient = Math.floor(product / 10000);
-  const remainder = product % 10000;
-  const rounded = remainder * 2 >= 10000 ? quotient + 1 : quotient;
-  const taxCents = base < 0 ? -rounded : rounded;
-  return Number((taxCents / 100).toFixed(2));
+  const places = Math.max(2, ...percents.map((percent) => decimalPlaces(percent)));
+  const scale = 10 ** places;
+  const units = percents.reduce((sum, percent) => sum + Math.round(percent * scale), 0);
+  return taxFromUnits(base, units, 100 * scale);
+}
+
+/** A decimal rate such as 0.0775, in the same integer cents math. */
+export function taxFromDecimalRate(base: number, rate: number): number {
+  const places = decimalPlaces(rate);
+  const scale = 10 ** places;
+  const units = Math.round(Math.abs(rate) * scale);
+  return taxFromUnits(base, units, scale || 1);
 }
 
 /** QuickBooks rejects code 6070 when Amount is not Qty times UnitPrice. Half a cent is the slack. */
@@ -817,8 +846,8 @@ export function isExpenseTypeAccount(account: { AccountType?: unknown; Classific
  * rate is a decimal such as 0.0775. Neither match within $0.01 is an error.
  */
 export function chooseDiscountTaxable(input: { taxableBase: number; discount: number; jobberTax: number; rate: number }): { taxable: boolean; taxIfNon: number; taxIfTaxable: number; bothMatch: boolean } | { error: string; taxIfNon: number; taxIfTaxable: number; bothMatch: false } {
-  const taxIfNon = money(input.taxableBase * input.rate);
-  const taxIfTaxable = money((input.taxableBase - input.discount) * input.rate);
+  const taxIfNon = taxFromDecimalRate(input.taxableBase, input.rate);
+  const taxIfTaxable = taxFromDecimalRate(input.taxableBase - input.discount, input.rate);
   const nonFits = Math.abs(taxIfNon - input.jobberTax) <= 0.01 + 1e-9;
   const yesFits = Math.abs(taxIfTaxable - input.jobberTax) <= 0.01 + 1e-9;
   if (yesFits && nonFits) {
@@ -871,7 +900,7 @@ export function chooseNegativeLineTaxable(input: {
     if (jobber <= 0 && base > 0.009) return { taxable: false, forced: false, taxIfTaxable: null, taxIfNon: null };
     return { taxable: true, forced: false, taxIfTaxable: null, taxIfNon: null };
   }
-  const taxOn = (base: number) => money(base * rate);
+  const taxOn = (base: number) => taxFromDecimalRate(base, rate);
   const taxIfTaxable = taxOn(money(positive + negative));
   const taxIfNon = taxOn(positive);
   const discountSides: boolean[] = input.discountTaxable === true
@@ -1006,7 +1035,7 @@ export function assessImportTax(input: {
   const taxOnBase = (amount: number): number | null => {
     if (input.ratePercents?.length) return taxFromRateComponents(amount, input.ratePercents);
     if (input.rate == null) return null;
-    return money(amount * input.rate);
+    return taxFromDecimalRate(amount, input.rate);
   };
   let expectedTax: number | null = null;
   if (base < -0.009) {

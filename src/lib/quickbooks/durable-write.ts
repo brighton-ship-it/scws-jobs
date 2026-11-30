@@ -562,6 +562,11 @@ async function depositLinesProblem(
     return payment ? [{ id: String(payment.TxnId), amount: Number(line.Amount) }] : [];
   });
   if (!payments.length) return null;
+  const seen = new Set<string>();
+  for (const payment of payments) {
+    if (seen.has(payment.id)) return `Payment ${payment.id} is on more than one deposit line. Nothing was posted.`;
+    seen.add(payment.id);
+  }
   const undeposited = String((deps.env || env).QBO_UNDEPOSITED_FUNDS_ACCOUNT_ID || '36').trim();
   const gate = describeQboWriteGate(deps.env || env);
   for (const payment of payments) {

@@ -293,7 +293,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
   ),
   tool(
     'qbo_attach_note',
-    'Attach a memo or note to a QuickBooks transaction. mode private_note (default) sets PrivateNote. mode customer_memo sets Invoice CustomerMemo and does not email. mode attachable creates an Attachable note with IncludeOnSend false. Preview is the default. confirm:true posts to whatever environment the env vars select.',
+    'Attach a memo or note to a QuickBooks transaction. mode private_note (default) sets PrivateNote. mode customer_memo sets Invoice CustomerMemo and does not email. On an Invoice, both modes read the invoice and resend UseAutomatedSalesTax false, the held TxnTaxCodeRef, and the ship addresses. Confirm fails when the saved code or rate ids differ, and writes that on the audit row. mode attachable creates an Attachable note with IncludeOnSend false. Preview is the default. confirm:true posts to whatever environment the env vars select.',
     {
       entityType: { type: 'string' },
       entityId: { type: 'string' },
@@ -407,8 +407,8 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
       txnDate: { type: 'string', description: 'YYYY-MM-DD payment date.' },
       paymentRefNum: { type: 'string' },
       privateNote: { type: 'string' },
-      existingPaymentId: { type: 'string', description: 'Link this existing payment instead of creating one. It must be in Undeposited Funds, with no deposit link and unapplied 0. Deposit 38114 line 5 ($5, customer 6894) uses payment 39515.' },
-      customerAliasIds: { type: 'array', items: { type: 'string' }, description: 'Customer ids that count as the deposit line customer. Payment 39515 is customer 10498, an alias of line customer 6894.' },
+      existingPaymentId: { type: 'string', description: 'Link this existing payment instead of creating one. salesAccountId is required. The payment must be in Undeposited Funds (account id, not the account name), with no deposit link and unapplied 0. Preview reads the deposit and payment and shows the line customer, payment customer, invoice DocNumber, and line description. An alias is accepted only when that DocNumber or PaymentRefNum appears on the line, such as Invoice #5977 for DocNumber 5977.' },
+      customerAliasIds: { type: 'array', items: { type: 'string' }, description: 'Other customer ids for the same person as the deposit line. Used only when the payment customer differs, and only if the line text contains the payment invoice DocNumber or PaymentRefNum.' },
     },
     ['depositId', 'amount']
   ),
@@ -557,6 +557,15 @@ export async function callQboWriteTool(
       return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
     }
     args = { ...args, liveInvoice: checked.invoice };
+  }
+  const attachMode = typeof args.mode === 'string' ? args.mode.trim() : 'private_note';
+  if (name === 'qbo_attach_note' && args.entityType === 'Invoice' && (attachMode === 'private_note' || attachMode === 'customer_memo') && !args.liveInvoice) {
+    const loaded = await readLiveInvoice(String(args.entityId ?? ''), deps);
+    if (!loaded.ok) {
+      const refused = { ok: false, dryRun: true, wrote: false, refused: true, error: loaded.error };
+      return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
+    }
+    args = { ...args, liveInvoice: loaded.invoice };
   }
   if (name === 'qbo_item_tax_category') {
     // Checked against the live TaxClassification list and item Type on preview and confirm.
