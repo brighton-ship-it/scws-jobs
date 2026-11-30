@@ -234,6 +234,26 @@ test('a deposit payment is refused unless it is still the same amount in Undepos
   assert.match(depositPaymentProblem({ ...ready, TotalAmt: 100 }, 393.4, '36') || '', /amount changed/);
 });
 
+test('allowUnapplied matches payment 39649 only to the cent', () => {
+  const freville = { Id: '39649', TotalAmt: 2835.81, UnappliedAmt: 200, DepositToAccountRef: { value: '36' } };
+  assert.equal(depositPaymentProblem(freville, 2835.81, '36', 200), null);
+  assert.match(depositPaymentProblem(freville, 2835.81, '36', 199) || '', /unapplied amount is 200, expected 199/);
+  assert.match(depositPaymentProblem(freville, 2835.81, '36', 200.01) || '', /expected 200.01/);
+  assert.match(depositPaymentProblem(freville, 2835.81, '36') || '', /unapplied amount is 200/);
+  assert.doesNotMatch(depositPaymentProblem(freville, 2835.81, '36') || '', /expected/);
+  assert.throws(
+    () => buildDeposit({ depositToAccountId: '29', lines: [{ amount: -10, accountId: '128', allowUnapplied: 200 }] }),
+    /allowUnapplied is only for a payment line/
+  );
+  const plan = buildDeposit({
+    depositToAccountId: '29',
+    txnDate: '2026-11-23',
+    lines: [{ amount: 2835.81, paymentId: '39649', allowUnapplied: 200 }],
+  });
+  assert.equal('allowUnapplied' in ((plan.body?.Line as object[])[0] as object), false);
+  assert.deepEqual(plan.expectDepositUnapplied, [{ paymentId: '39649', amount: 200 }]);
+});
+
 test('qbo_invoice totalTax sparse-sets a tax override on an existing invoice only', () => {
   const plan = buildInvoice({ id: '39144', syncToken: '0', totalTax: 413.15, txnTaxCodeId: '3' });
   assert.deepEqual(plan.body, { TxnTaxDetail: { UseAutomatedSalesTax: false, TxnTaxCodeRef: { value: '3' }, TotalTax: 413.15 }, Id: '39144', sparse: true, SyncToken: '0' });

@@ -89,6 +89,8 @@ export type QboPlan = {
   };
   /** Deposit creates: entity references that must still be on the saved lines. */
   expectDepositEntities?: { value: string; type: string }[];
+  /** Payment lines whose live UnappliedAmt must equal this amount to the cent. Omitted payments must be fully applied. */
+  expectDepositUnapplied?: { paymentId: string; amount: number }[];
 };
 
 export type LineTaxCodeChange = { lineId: string; taxCode: 'TAX' | 'NON' };
@@ -351,6 +353,12 @@ export function buildDeposit(args: Record<string, unknown>): QboPlan {
     if (paymentId && row.accountId !== undefined && row.accountId !== '') {
       throw new Error(`lines[${index}] sets both paymentId and accountId. Use one.`);
     }
+    const allowUnapplied = row.allowUnapplied;
+    if (allowUnapplied !== undefined && allowUnapplied !== null && allowUnapplied !== '') {
+      if (!paymentId) throw new Error(`lines[${index}].allowUnapplied is only for a payment line.`);
+      const allowed = Number(allowUnapplied);
+      if (!Number.isFinite(allowed) || allowed < 0) throw new Error(`lines[${index}].allowUnapplied must be 0 or greater.`);
+    }
     if (paymentId) {
       return {
         Amount: amount,
@@ -384,6 +392,11 @@ export function buildDeposit(args: Record<string, unknown>): QboPlan {
   });
   const duplicatePayment = paymentIds.find((id, index) => paymentIds.indexOf(id) !== index);
   if (duplicatePayment) throw new Error(`Payment ${duplicatePayment} is on more than one deposit line.`);
+  const expectDepositUnapplied = lineRows.flatMap((row) => {
+    if (row.allowUnapplied === undefined || row.allowUnapplied === null || row.allowUnapplied === '') return [];
+    const paymentId = row.paymentId === undefined || row.paymentId === '' ? '' : String(row.paymentId).trim();
+    return [{ paymentId, amount: Math.round(Number(row.allowUnapplied) * 100) / 100 }];
+  });
   const expectDepositEntities = line.flatMap((row) => {
     const entity = (row as { DepositLineDetail?: { Entity?: { value?: string; name?: string; type?: string } } }).DepositLineDetail?.Entity;
     return entity?.value ? [{ value: String(entity.value), name: String(entity.name || ''), type: String(entity.type || '') }] : [];
@@ -395,6 +408,7 @@ export function buildDeposit(args: Record<string, unknown>): QboPlan {
     path: '/deposit',
     body,
     ...(expectDepositEntities.length ? { expectDepositEntities } : {}),
+    ...(expectDepositUnapplied.length ? { expectDepositUnapplied } : {}),
   };
 }
 
@@ -430,7 +444,8 @@ export function inspectSavedDeposit(json: unknown, expected: DepositEntityRef[])
 export function depositPaymentProblem(
   payment: { Id?: unknown; TotalAmt?: unknown; UnappliedAmt?: unknown; DepositToAccountRef?: { value?: unknown; name?: unknown }; LinkedTxn?: Array<{ TxnType?: string }>; Line?: Array<{ LinkedTxn?: Array<{ TxnType?: string }> }> } | null,
   expectedAmount: number,
-  undepositedFundsAccountId: string
+  undepositedFundsAccountId: string,
+  allowUnapplied?: number | null
 ): string | null {
   if (!payment) return 'Payment was not found.';
   const id = String(payment.Id ?? '');
@@ -444,8 +459,12 @@ export function depositPaymentProblem(
     return `${who} is not in Undeposited Funds (account ${account || 'none'}).`;
   }
   const unapplied = Number(payment.UnappliedAmt);
-  if (!Number.isFinite(unapplied) || Math.round(unapplied * 100) !== 0) {
-    return `${who} unapplied amount is ${Number.isFinite(unapplied) ? unapplied : 'missing'}.`;
+  const unappliedCents = Number.isFinite(unapplied) ? Math.round(unapplied * 100) : null;
+  const allowedCents = allowUnapplied == null ? 0 : Math.round(allowUnapplied * 100);
+  if (unappliedCents == null || unappliedCents !== allowedCents) {
+    const shown = unappliedCents == null ? 'missing' : unappliedCents / 100;
+    if (allowedCents === 0) return `${who} unapplied amount is ${shown}.`;
+    return `${who} unapplied amount is ${shown}, expected ${allowedCents / 100}.`;
   }
   const total = Number(payment.TotalAmt);
   if (!Number.isFinite(total) || Math.round(total * 100) !== Math.round(expectedAmount * 100)) {

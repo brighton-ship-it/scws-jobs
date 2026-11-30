@@ -75,7 +75,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
   ),
   tool(
     'qbo_deposit',
-    'Create a QuickBooks deposit into a bank account. A line is either an account amount or an existing payment (paymentId) being deposited. A negative account amount is a fee line, such as a Jobber card or ACH fee, so the deposit total can match a net payout. A fee line entity is DepositLineDetail.Entity {value, name, type} with type CUSTOMER or VENDOR, matching deposit 38538. Omit entityType or entityName and the tool looks the id up. Preview shows that exact payload. Confirm re-reads each payment and refuses when it is not in Undeposited Funds, already linked to a deposit, has an unapplied amount, or its amount changed. After the write, a sent entity that is missing from the saved line fails the check. confirm:true posts to whatever environment the env vars select. Does not delete.',
+    'Create a QuickBooks deposit into a bank account. A line is either an account amount or an existing payment (paymentId) being deposited. A negative account amount is a fee line, such as a Jobber card or ACH fee, so the deposit total can match a net payout. A fee line entity is DepositLineDetail.Entity {value, name, type} with type CUSTOMER or VENDOR, matching deposit 38538. Omit entityType or entityName and the tool looks the id up. Preview shows that exact payload. Confirm re-reads each payment and refuses when it is not in Undeposited Funds, already linked to a deposit, its amount changed, or its unapplied amount is not the line allowUnapplied (0 when that is omitted). allowUnapplied is only on a payment line and must match UnappliedAmt to the cent. Payment 39649 uses 200. After the write, a sent entity that is missing from the saved line fails the check. confirm:true posts to whatever environment the env vars select. Does not delete.',
     {
       depositToAccountId: { type: 'string' },
       txnDate: { type: 'string' },
@@ -91,6 +91,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
             amount: { type: 'number' },
             accountId: { type: 'string', description: 'Income or expense account when not depositing a payment.' },
             paymentId: { type: 'string', description: 'Existing payment to move out of Undeposited Funds.' },
+            allowUnapplied: { type: 'number', description: 'Payment lines only. The live UnappliedAmt must equal this amount to the cent. Omit it and any unapplied amount is refused. Payment 39649 (Freville, 2835.81) uses 200.' },
             description: { type: 'string' },
             entityType: { type: 'string', description: 'CUSTOMER or VENDOR. Omit to look the entityId up.' },
             entityId: { type: 'string', description: 'Customer or vendor on a non-payment line, such as Jobber 2385 on the fee line.' },
