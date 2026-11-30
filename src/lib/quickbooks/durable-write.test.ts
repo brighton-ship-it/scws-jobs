@@ -855,6 +855,7 @@ test('deposit confirm posts payment 39649 when unapplied is exactly 200 and refu
   };
   const posted = await runQboWrite('qbo_deposit', withAllowance, { ...deps, fetchImpl: fetchFor(200) });
   assert.equal(posted.wrote, true, posted.error);
+  assert.deepEqual(posted.changes, { expectDepositUnapplied: { '39649': 200 } });
   assert.equal(posts.length, 1);
   const mismatch = await runQboWrite('qbo_deposit', withAllowance, { ...deps, fetchImpl: fetchFor(199) });
   assert.equal(mismatch.wrote, false);

@@ -554,7 +554,7 @@ async function depositLinesProblem(
   fetchImpl: typeof fetch,
   deps: QboWriteDeps,
   env: Env,
-  allowUnapplied: { paymentId: string; amount: number }[] = []
+  allowUnapplied: Record<string, number> = {}
 ): Promise<string | null> {
   const lines = Array.isArray(body.Line) ? body.Line as Array<Record<string, any>> : [];
   const payments = lines.flatMap((line) => {
@@ -574,8 +574,8 @@ async function depositLinesProblem(
     const got = await qboFetch(writeUrl(gate.baseUrl, realmId, `/payment/${payment.id}`, { minorversion: MINOR_VERSION }), token, fetchImpl);
     if (got.status < 200 || got.status >= 300) return `Payment ${payment.id} could not be read (${got.status}). Nothing was posted.`;
     const row = got.json?.Payment || got.json;
-    const allowed = allowUnapplied.find((item) => item.paymentId === payment.id);
-    const problem = depositPaymentProblem(row, payment.amount, undeposited, allowed ? allowed.amount : null);
+    const allowed = Object.prototype.hasOwnProperty.call(allowUnapplied, payment.id) ? allowUnapplied[payment.id] : null;
+    const problem = depositPaymentProblem(row, payment.amount, undeposited, allowed);
     if (problem) return `${problem} Nothing was posted.`;
   }
   return null;
@@ -715,7 +715,7 @@ export async function runQboPlan(plan: QboPlan, args: Record<string, unknown>, d
   }
   if (!body) throw new Error('QuickBooks write had no body to post.');
   if (plan.entity === 'Deposit' && plan.action === 'create') {
-    const problem = await depositLinesProblem(body, realmId, token, fetchImpl, deps, env, plan.expectDepositUnapplied);
+    const problem = await depositLinesProblem(body, realmId, token, fetchImpl, deps, env, plan.expectDepositUnapplied || {});
     if (problem) {
       await remember(
         logged('failed', {

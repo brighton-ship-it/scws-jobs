@@ -91,7 +91,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
             amount: { type: 'number' },
             accountId: { type: 'string', description: 'Income or expense account when not depositing a payment.' },
             paymentId: { type: 'string', description: 'Existing payment to move out of Undeposited Funds.' },
-            allowUnapplied: { type: 'number', description: 'Payment lines only. The live UnappliedAmt must equal this amount to the cent. Omit it and any unapplied amount is refused. Payment 39649 (Freville, 2835.81) uses 200.' },
+            allowUnapplied: { type: 'number', description: 'Payment lines only. A money amount greater than 0, less than the line amount, with at most 2 decimal places. The live UnappliedAmt must equal it to the cent. Omit it and any unapplied amount is refused. Payment 39649 (Freville, 2835.81) uses 200. It is part of the request id.' },
             description: { type: 'string' },
             entityType: { type: 'string', description: 'CUSTOMER or VENDOR. Omit to look the entityId up.' },
             entityId: { type: 'string', description: 'Customer or vendor on a non-payment line, such as Jobber 2385 on the fee line.' },

@@ -12,6 +12,7 @@ import {
   preferencesCloseDateBody,
   replaceDepositSalesLine,
   resolveRequestId,
+  idempotencyPayload,
   retaxInvoiceBody,
   savedTaxCode,
   inspectSavedInvoiceTax,
@@ -251,7 +252,28 @@ test('allowUnapplied matches payment 39649 only to the cent', () => {
     lines: [{ amount: 2835.81, paymentId: '39649', allowUnapplied: 200 }],
   });
   assert.equal('allowUnapplied' in ((plan.body?.Line as object[])[0] as object), false);
-  assert.deepEqual(plan.expectDepositUnapplied, [{ paymentId: '39649', amount: 200 }]);
+  assert.deepEqual(plan.expectDepositUnapplied, { '39649': 200 });
+  assert.deepEqual(plan.changes, { expectDepositUnapplied: { '39649': 200 } });
+  const requestId = (allow?: number) => {
+    const built = buildDeposit({
+      depositToAccountId: '29',
+      txnDate: '2026-11-23',
+      lines: [{ amount: 2835.81, paymentId: '39649', ...(allow === undefined ? {} : { allowUnapplied: allow }) }],
+    });
+    return resolveRequestId('qbo_deposit', idempotencyPayload(built));
+  };
+  const none = requestId();
+  const twoHundred = requestId(200);
+  const oneFifty = requestId(150);
+  assert.notEqual(none, twoHundred);
+  assert.notEqual(twoHundred, oneFifty);
+  assert.notEqual(none, oneFifty);
+  assert.throws(() => buildDeposit({ depositToAccountId: '29', lines: [{ amount: 2835.81, paymentId: '39649', allowUnapplied: true }] }), /must be a money amount/);
+  assert.throws(() => buildDeposit({ depositToAccountId: '29', lines: [{ amount: 2835.81, paymentId: '39649', allowUnapplied: [200] }] }), /must be a money amount/);
+  assert.throws(() => buildDeposit({ depositToAccountId: '29', lines: [{ amount: 2835.81, paymentId: '39649', allowUnapplied: '200 dollars' }] }), /must be a money amount/);
+  assert.throws(() => buildDeposit({ depositToAccountId: '29', lines: [{ amount: 2835.81, paymentId: '39649', allowUnapplied: 200.004 }] }), /at most 2 decimal places/);
+  assert.throws(() => buildDeposit({ depositToAccountId: '29', lines: [{ amount: 2835.81, paymentId: '39649', allowUnapplied: 0 }] }), /greater than 0/);
+  assert.throws(() => buildDeposit({ depositToAccountId: '29', lines: [{ amount: 2835.81, paymentId: '39649', allowUnapplied: 2835.81 }] }), /less than the line amount/);
 });
 
 test('qbo_invoice totalTax sparse-sets a tax override on an existing invoice only', () => {
