@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { bookedJobRefFromNotes, bookingRowForBookedJob, shouldRecordBookedJob } from './booked-job-record.ts';
+import { bookedJobRefFromNotes, bookingRowForBookedJob, endOfCallLeadAction, shouldRecordBookedJob } from './booked-job-record.ts';
 import { isRealBookingServiceType, mikeCallFinished, decideText, textConfig, type TextContext } from './missed-call-text.ts';
 
 const FULL = { MISSED_CALL_TEXT_ENABLED: 'true' } as NodeJS.ProcessEnv;
@@ -66,6 +66,8 @@ describe('booked job row', () => {
     const ref = bookedJobRefFromNotes(row.notes);
     assert.equal(ref.jobId, 'job-3908');
     assert.equal(ref.propertyId, 'prop-judy');
+    assert.equal(endOfCallLeadAction(true), 'update');
+    assert.equal(endOfCallLeadAction(false), 'insert');
 
     const config = textConfig(FULL);
     const skipped = decideText(
@@ -117,5 +119,6 @@ describe('booked-job wiring', () => {
     assert.match(route, /recordSuccessfulBook\(/);
     assert.match(route, /shouldRecordBookedJob/);
     assert.match(route, /service_type', 'Job'/);
+    assert.match(route, /endOfCallLeadAction/);
   });
 });

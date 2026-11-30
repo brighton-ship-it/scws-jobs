@@ -7,6 +7,8 @@ import {
   LATE_TECH_SPOKEN,
   applyLateArrival,
   callerSaysTechNotHere,
+  etaCallbackOwner,
+  taskAssigneeEmail,
   withLateTechCallback,
 } from './late-tech.ts';
 import { alertSubject, bookingRowForOfficeRequest, isSafeSarahMessage, officeRequestFromTool } from './office-callback.ts';
@@ -45,9 +47,14 @@ function visitResult(over: Partial<ScheduleLookupResult> = {}): ScheduleLookupRe
 }
 
 describe('late tech', () => {
-  it('hears that the tech has not shown', () => {
+  it('does not treat ordinary speech as the tech being late', () => {
     assert.equal(callerSaysTechNotHere('Jeremiah has not arrived'), true);
-    assert.equal(callerSaysTechNotHere('the tech never showed up'), true);
+    assert.equal(callerSaysTechNotHere('the tech has not arrived'), true);
+    assert.equal(callerSaysTechNotHere('still waiting on a quote'), false);
+    assert.equal(callerSaysTechNotHere('im still waiting on a quote'), false);
+    assert.equal(callerSaysTechNotHere('he showed up early'), false);
+    assert.equal(callerSaysTechNotHere('the guy showed up and fixed it last month'), false);
+    assert.equal(callerSaysTechNotHere('I was still waiting for the water to come back'), false);
     assert.equal(callerSaysTechNotHere('we still have no water'), false);
   });
 
@@ -66,27 +73,44 @@ describe('late tech', () => {
     assert.match(late.message, /running late/i);
     assert.equal(isSafeSarahMessage(late.message), true);
 
-    const during = applyLateArrival(visitResult(), new Date('2026-11-29T22:00:00.000Z'), 'we have no water');
+    const during = applyLateArrival(visitResult(), new Date('2026-11-29T22:00:00.000Z'), 'Jeremiah has not arrived');
     assert.equal(during.techRunningLate, undefined);
     assert.match(during.message, /1:00 PM/);
 
-    const saidDuring = applyLateArrival(visitResult(), new Date('2026-11-29T22:00:00.000Z'), 'he has not shown up');
-    assert.equal(saidDuring.techRunningLate, true);
-    assert.doesNotMatch(saidDuring.message, /1:00 PM/);
+    const quote = applyLateArrival(visitResult(), JUDY_NOW, 'im still waiting on a quote');
+    assert.equal(quote.techRunningLate, true);
+    assert.equal(quote.mayBook, undefined);
+
+    const tomorrow = visitResult();
+    tomorrow.visits[0].startAt = '2026-11-30T21:00:00.000Z';
+    tomorrow.visits[0].endAt = '2026-11-30T23:00:00.000Z';
+    const later = applyLateArrival(tomorrow, JUDY_NOW, 'the tech has not arrived');
+    assert.equal(later.techRunningLate, undefined);
   });
 
-  it('logs an urgent callback for an ETA and does not turn it into an emergency', () => {
-    const params = withLateTechCallback({ name: 'Judy Moon', phone: '7604642824', reason: 'Jeremiah has not arrived' });
-    const request = officeRequestFromTool('flagEmergency', params, '7604642824');
-    assert.equal(request.kind, 'callback');
-    assert.match(request.reason, new RegExp(LATE_TECH_REASON));
-    assert.doesNotMatch(request.reason, /\d{1,2}:\d{2}|\b(?:AM|PM)\b|\bin \d+ (?:minutes|hours)/i);
-    const row = bookingRowForOfficeRequest(request);
+  it('logs an urgent callback for an ETA and does not turn an emergency into a callback', () => {
+    const params = withLateTechCallback({ name: 'Judy Moon', phone: '7604642824', reason: 'no water' }, 'Service Call');
+    const callback = officeRequestFromTool('createCallback', params, '7604642824');
+    assert.equal(callback.kind, 'callback');
+    assert.match(callback.reason, new RegExp(LATE_TECH_REASON));
+    assert.match(callback.reason, /eta_owner: brian/);
+    assert.equal(params.etaOwnerEmail, 'bschroeder@scwellservice.com');
+    assert.doesNotMatch(callback.reason, /travis@/);
+    assert.doesNotMatch(callback.reason, /\d{1,2}:\d{2}|\b(?:AM|PM)\b|\bin \d+ (?:minutes|hours)/i);
+    const row = bookingRowForOfficeRequest(callback);
     assert.equal(row.service_type, 'Callback');
-    assert.match(row.notes, /URGENT: tech running late/);
-    assert.match(row.notes, /ETA/);
-    assert.match(alertSubject(request), /^URGENT Mike callback:/);
-    assert.match(alertSubject(request), /need an ETA/);
+    assert.match(alertSubject(callback), /^URGENT Mike callback:/);
+
+    const emergency = officeRequestFromTool('flagEmergency', params, '7604642824');
+    assert.equal(emergency.kind, 'emergency');
+    assert.match(emergency.reason, /tech running late/);
+    assert.match(alertSubject(emergency), /EMERGENCY/);
+    assert.equal(bookingRowForOfficeRequest(emergency).service_type, 'Emergency');
+
+    const drilling = withLateTechCallback({ reason: 'no water' }, 'New Well Drilling');
+    assert.match(String(drilling.reason), /eta_owner: damian/);
+    assert.equal(drilling.etaOwnerEmail, 'damian@scwellservice.com');
+    assert.doesNotMatch(String(drilling.reason), /travis@|bschroeder@/);
   });
 });
 
@@ -141,11 +165,25 @@ describe('checkSchedule late window', () => {
   });
 });
 
+describe('late-tech routing', () => {
+  it('sends pump and service work to Brian Schroeder and drilling to Damian, never Travis', () => {
+    assert.equal(etaCallbackOwner('Service Call').email, 'bschroeder@scwellservice.com');
+    assert.equal(etaCallbackOwner('Replace pump').name, 'Brian Schroeder');
+    assert.equal(etaCallbackOwner('New Well Drilling').email, 'damian@scwellservice.com');
+    assert.equal(taskAssigneeEmail({ late: true, workText: 'Service Call' }), 'bschroeder@scwellservice.com');
+    assert.equal(taskAssigneeEmail({ late: true, workText: 'Well Destruction' }), 'damian@scwellservice.com');
+    assert.notEqual(taskAssigneeEmail({ late: true, workText: 'Service Call' }), 'travis@scwellservice.com');
+    assert.equal(taskAssigneeEmail({ late: false }), 'travis@scwellservice.com');
+  });
+});
+
 describe('late-tech wiring', () => {
-  it('the receptionist webhook passes the caller line into the office callback', () => {
+  it('applies the ETA note only after this call recorded a passed window', () => {
     const route = readFileSync(new URL('../../app/api/receptionist/webhook/route.ts', import.meta.url), 'utf8');
-    assert.match(route, /callerSaysTechNotHere\(callerText\)/);
-    assert.match(route, /withLateTechCallback\(params\)/);
-    assert.match(route, /callerSaid/);
+    assert.match(route, /lateWindowForCall\(callId\)/);
+    assert.match(route, /withLateTechCallback\(params, late\.service\)/);
+    assert.doesNotMatch(route, /callerSaysTechNotHere\(callerText\)/);
+    assert.match(route, /taskAssigneeEmail\(\{\s*late: Boolean\(lateWindow\)/);
+    assert.match(route, /etaCallbackOwner|taskAssigneeEmail/);
   });
 });

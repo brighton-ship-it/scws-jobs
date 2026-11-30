@@ -6,89 +6,120 @@
 import { editProperty } from '../jobber/mcp-property-edit.ts';
 import type { JobberDeps } from '../jobber/quotes.ts';
 import { bookedJobRefFromNotes } from './booked-job-record.ts';
-import {
-  cityNearStreet,
-  postalNear,
-  sameServiceStreet,
-  streetsInText,
-  type ServiceStreet,
-} from './service-street.ts';
-
-/** A job created during this call. Older jobs with a different street stay a second job. */
-export const SAME_CALL_ADDRESS_MS = 6 * 60 * 60 * 1000;
-
-export function jobCreatedThisCall(createdAt: string | null | undefined, now: Date): boolean {
-  const created = Date.parse(createdAt || '');
-  return Number.isFinite(created) && created <= now.getTime() && now.getTime() - created <= SAME_CALL_ADDRESS_MS;
-}
+import { parseServiceStreet, sameServiceStreet } from './service-street.ts';
 
 export type AddressUpdate = {
   propertyId: string;
+  clientId: string;
   street1: string;
   city?: string;
   postalCode?: string;
+  jobId: string | null;
+  vapiCallId: string;
 };
 
-export type BookedJobAddressRow = {
+export type BookedJobForCorrection = {
+  vapiCallId: string | null;
   notes?: string | null;
   address?: string | null;
   city?: string | null;
 };
 
-/** A new house-number street that is not the one already on the job. */
-export function addressCorrectionPlan(input: {
-  propertyId?: string | null;
-  bookedStreet?: string | null;
-  texts: Array<string | null | undefined>;
+export type AddressCorrectionDecision =
+  | { action: 'none' }
+  | { action: 'read_back'; street: string; message: string }
+  | { action: 'update'; plan: AddressUpdate }
+  | { action: 'refuse'; reason: 'invalid_street' | 'multiple_properties' | 'missing_ids' | 'wrong_call'; message: string };
+
+const YES = /^(?:yes|yeah|yep|yup|correct|that'?s right|that is right|that'?s the one)$/i;
+
+function isYes(value: string | null | undefined): boolean {
+  return YES.test(String(value || '').trim());
+}
+
+/**
+ * A correction is only the street Mike put in correctedAddress (or a later
+ * book_job address) for the Job row of this Vapi call. Caller lines are ignored.
+ * The street is not written until addressConfirmed is a yes, so Mike reads it back first.
+ */
+export function decideAddressCorrection(input: {
+  vapiCallId: string | null;
+  row: BookedJobForCorrection | null;
+  correctedAddress: string | null;
+  addressConfirmed?: string | null;
   city?: string | null;
-}): AddressUpdate | null {
-  if (!input.propertyId) return null;
-  const blob = input.texts.filter((text) => typeof text === 'string' && text.trim()).join('\n');
-  const streets = streetsInText(blob);
-  const next = [...streets].reverse().find((street) => !sameServiceStreet(street.streetLine, input.bookedStreet || ''));
-  if (!next) return null;
-  const heardCity = cityNearStreet(blob, next);
-  const city = heardCity || usableCity(input.city, next);
-  const postalCode = postalNear(blob, next.houseNumber);
+  postalCode?: string | null;
+}): AddressCorrectionDecision {
+  const streetRaw = (input.correctedAddress || '').trim();
+  if (!streetRaw) return { action: 'none' };
+  if (!input.vapiCallId || !input.row || input.row.vapiCallId !== input.vapiCallId) {
+    return {
+      action: 'refuse',
+      reason: 'wrong_call',
+      message: 'NOT UPDATED. There is no job from this call to correct. Do not change another job.',
+    };
+  }
+  const parsed = parseServiceStreet(streetRaw);
+  if (!parsed) {
+    return {
+      action: 'refuse',
+      reason: 'invalid_street',
+      message: 'NOT UPDATED. That is not a house number and a street. Ask again and spell the street name back.',
+    };
+  }
+  if (sameServiceStreet(parsed.streetLine, input.row.address || '')) return { action: 'none' };
+  const ref = bookedJobRefFromNotes(input.row.notes);
+  if (!ref.propertyId || !ref.clientId || ref.propertyCount !== 1) {
+    const reason = ref.propertyCount != null && ref.propertyCount !== 1 ? 'multiple_properties' : 'missing_ids';
+    return {
+      action: 'refuse',
+      reason,
+      message: reason === 'multiple_properties'
+        ? 'NOT UPDATED. This client has more than one property. Call createCallback with the corrected street and let the office change it.'
+        : 'NOT UPDATED. This call does not have one property to correct. Call createCallback with the corrected street.',
+    };
+  }
+  if (!isYes(input.addressConfirmed)) {
+    return {
+      action: 'read_back',
+      street: parsed.streetLine,
+      message: `NOT UPDATED. Read this back and wait for a yes: "Just to confirm, the well is at ${parsed.streetLine}?" Then call again with correctedAddress set to that street and addressConfirmed set to their yes.`,
+    };
+  }
+  const city = (input.city || '').trim() || (input.row.city || '').trim() || undefined;
   return {
-    propertyId: input.propertyId,
-    street1: next.streetLine,
-    ...(city ? { city } : {}),
-    ...(postalCode ? { postalCode } : {}),
+    action: 'update',
+    plan: {
+      propertyId: ref.propertyId,
+      clientId: ref.clientId,
+      jobId: ref.jobId,
+      vapiCallId: input.vapiCallId,
+      street1: parsed.streetLine,
+      ...(city ? { city } : {}),
+      ...(input.postalCode ? { postalCode: input.postalCode } : {}),
+    },
   };
 }
 
-function usableCity(city: string | null | undefined, street: ServiceStreet): string | undefined {
-  const trimmed = (city || '').trim();
-  if (!trimmed) return undefined;
-  if (sameServiceStreet(trimmed, street.streetLine)) return undefined;
-  if (/^\d/.test(trimmed)) return undefined;
-  return trimmed;
-}
+export type AddressAudit = {
+  action: 'mike_address_correction';
+  vapiCallId: string;
+  jobId: string | null;
+  propertyId: string;
+  clientId: string;
+  before: { street1: string | null; city: string | null; postalCode: string | null };
+  after: { street1: string | null; city: string | null; postalCode: string | null };
+};
 
-export function correctionPlanFromBookedRow(
-  row: BookedJobAddressRow | null | undefined,
-  texts: Array<string | null | undefined>,
-): AddressUpdate | null {
-  if (!row) return null;
-  const ref = bookedJobRefFromNotes(row.notes);
-  return addressCorrectionPlan({
-    propertyId: ref.propertyId,
-    bookedStreet: row.address,
-    texts,
-    city: row.city,
-  });
-}
-
-/** Writes the street onto the existing Jobber property. Does not email or text. */
+/** Writes the street onto that client's one property. A client mismatch throws and does not write. */
 export async function updateBookedPropertyAddress(
   plan: AddressUpdate,
   deps?: JobberDeps,
-): Promise<{ street1: string; city: string | null; postalCode: string | null }> {
+): Promise<AddressAudit> {
   const result = await editProperty(
     {
       propertyId: plan.propertyId,
-      clientId: null,
+      clientId: plan.clientId,
       dryRun: false,
       address: {
         street1: plan.street1,
@@ -99,8 +130,20 @@ export async function updateBookedPropertyAddress(
     deps,
   );
   return {
-    street1: result.after.street1 || plan.street1,
-    city: result.after.city,
-    postalCode: result.after.postalCode,
+    action: 'mike_address_correction',
+    vapiCallId: plan.vapiCallId,
+    jobId: plan.jobId,
+    propertyId: result.propertyId,
+    clientId: plan.clientId,
+    before: {
+      street1: result.before.street1,
+      city: result.before.city,
+      postalCode: result.before.postalCode,
+    },
+    after: {
+      street1: result.after.street1,
+      city: result.after.city,
+      postalCode: result.after.postalCode,
+    },
   };
 }

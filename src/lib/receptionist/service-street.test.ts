@@ -11,7 +11,7 @@ import {
 
 describe('parseServiceStreet', () => {
   it('accepts a house number and a street name', () => {
-    for (const raw of ['42253 Via Nortada', '20382 Circle B Dr', '14000 Highway 78', '14000 Hwy 78', '10 CA-371', '100 Well Rd', '200 E Main St', '12 Main Street']) {
+    for (const raw of ['42253 Via Nortada', '20382 Circle B Dr', '14000 Highway 78', '14000 Hwy 78', '10 CA-371', '100 Well Rd', '200 E Main St', '12 Main Street', '1234-A Main St', '0 Winding Canyon Rd', '12345 1/2 Oak Ln', '31666 Calle Ensenada', '4500 County Road 12', '123 Main St Apt 4']) {
       const parsed = parseServiceStreet(raw);
       assert.ok(parsed, raw);
       assert.match(parsed.houseNumber, /^\d/);
@@ -23,7 +23,7 @@ describe('parseServiceStreet', () => {
   });
 
   it('rejects a garbled street with no house number', () => {
-    for (const raw of ['Vienna Vienna Ortata', 'Out In', 'S Citrus Ave', 'Temecula', '123 St', '', '   ']) {
+    for (const raw of ['Vienna Vienna Ortata', 'Out In', 'S Citrus Ave', 'Temecula', '123 St', '2 days', '300 feet', '1 Mile Marker', '2 dogs', 'Hwy 79', 'PO Box 123', 'Star Route 2 Box 5', '', '   ']) {
       assert.equal(parseServiceStreet(raw), null, raw);
     }
   });

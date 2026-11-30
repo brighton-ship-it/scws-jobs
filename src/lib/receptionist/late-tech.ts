@@ -1,10 +1,12 @@
 /**
- * A caller whose arrival window has already ended, or who says the tech
- * has not shown up. Mike apologizes, does not repeat the window, does not
- * invent an ETA, and logs an urgent office callback.
+ * A caller whose booked arrival window for today has already ended.
+ * Mike apologizes, does not repeat the window, does not invent an ETA,
+ * and logs an urgent office callback. A phrase alone is not enough, and
+ * flagEmergency is never turned into that callback.
  */
 
-import type { ScheduleLookupResult, ScheduleVisit } from './check-schedule.ts';
+import type { ScheduleLookupResult } from './check-schedule.ts';
+import { workCategory } from '../ads/work-category.ts';
 
 export const LATE_TECH_HEADING = '## Tech running late (HARD RULE)';
 
@@ -18,17 +20,22 @@ export const LATE_TECH_INSTRUCTION =
   `Call createCallback once. The reason must start with "${LATE_TECH_REASON}".`;
 
 export const MIKE_LATE_TECH_RULE = `${LATE_TECH_HEADING}
-When checkSchedule says the arrival window has already passed, or the caller says the technician has not arrived or has not shown up:
+Only when checkSchedule or book_job says the caller's booked arrival window for today has already passed (techRunningLate):
 - Say the technician is running late and apologize.
 - Do not repeat the arrival window.
 - Do not guess or invent an ETA.
-- Call createCallback once. The reason must start with "${LATE_TECH_REASON}".`;
+- Call createCallback once. The reason must start with "${LATE_TECH_REASON}".
+Words like "still waiting" or "showed up" are not enough. If the window has not passed, do not use this rule. flagEmergency stays an emergency.`;
 
 /** Same length as a shop arrival window (8–10, 10–12, 1–3, 4–6). */
 const WINDOW_MS = 120 * 60_000;
 
+/**
+ * Tied to the technician. "Still waiting on a quote" and "he showed up last
+ * month" do not match. This phrase never turns on late-tech handling by itself.
+ */
 const NOT_HERE =
-  /\b(?:has not arrived|hasnt arrived|not arrived|never arrived|has not shown|hasnt shown|not shown|never showed|showed up|did not show|didnt show|no one (?:showed|came|is here)|nobody (?:showed|came|is here)|still waiting|not here yet|still not here|where is (?:the |my |our )?(?:tech|technician|guy)|running late|has not come|hasnt come|has not made it|hasnt made it)\b/;
+  /\b(?:(?:tech|technician|he|she|they|guy)\s+(?:has not arrived|hasnt arrived|never arrived|has not shown|hasnt shown|did not show|didnt show|never showed|has not come|hasnt come)|has not arrived|hasnt arrived|never arrived|where is (?:the |my |our )?(?:tech|technician))\b/;
 
 export function callerSaysTechNotHere(text: string | null | undefined): boolean {
   const t = String(text || '').toLowerCase().replace(/['’]/g, '');
@@ -54,22 +61,33 @@ export function arrivalWindowHasPassed(
   return end != null && now.getTime() > end;
 }
 
-function windowStillOpen(visit: ScheduleVisit, now: Date): boolean {
-  if (visit.allDay) return true;
-  const end = windowEndMs(visit);
-  return end != null && now.getTime() <= end;
+function ptDay(date: Date): string {
+  return date.toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' });
+}
+
+/** A non-all-day visit scheduled today whose arrival window has already ended, and no later window still open today. */
+export function bookedWindowPassedToday(
+  visits: Array<{ startAt: string; endAt?: string | null; allDay?: boolean }>,
+  now: Date,
+): boolean {
+  const today = ptDay(now);
+  const todays = visits.filter((visit) => {
+    const start = Date.parse(visit.startAt);
+    return Number.isFinite(start) && ptDay(new Date(start)) === today;
+  });
+  if (!todays.length) return false;
+  const passed = todays.filter((visit) => arrivalWindowHasPassed(visit, now));
+  const stillAhead = todays.filter((visit) => !arrivalWindowHasPassed(visit, now));
+  return passed.length > 0 && stillAhead.length === 0;
 }
 
 export function applyLateArrival<T extends ScheduleLookupResult>(
   result: T,
   now: Date,
-  callerText = '',
+  _callerText = '',
 ): T {
   if (result.lookupStatus !== 'ok' || !result.hasAppointments || !result.visits?.length) return result;
-  const said = callerSaysTechNotHere(callerText);
-  const stillOpen = result.visits.some((visit) => windowStillOpen(visit, now));
-  const passed = result.visits.some((visit) => arrivalWindowHasPassed(visit, now));
-  if (!said && (stillOpen || !passed)) return result;
+  if (!bookedWindowPassedToday(result.visits, now)) return result;
   return {
     ...result,
     canConfirm: false,
@@ -84,14 +102,35 @@ export function applyLateArrival<T extends ScheduleLookupResult>(
   };
 }
 
-/** Office callback reason. Does not turn the row into an emergency and does not name a clock time. */
-export function withLateTechCallback(params: Record<string, unknown>): Record<string, unknown> {
+/** Brian Schroeder owns pump and service ETA callbacks. Damian owns drilling. Never Travis. */
+export const ETA_OWNER_BRIAN = { name: 'Brian Schroeder', email: 'bschroeder@scwellservice.com' } as const;
+export const ETA_OWNER_DAMIAN = { name: 'Damian Famania', email: 'damian@scwellservice.com' } as const;
+
+export function etaCallbackOwner(workText: string | null | undefined): { name: string; email: string } {
+  return workCategory(workText) === 'drilling' ? ETA_OWNER_DAMIAN : ETA_OWNER_BRIAN;
+}
+
+/**
+ * App-task assignee for the end-of-call task. A late-tech ETA callback goes to
+ * Brian or Damian. Every other call keeps the existing assignee email.
+ */
+export function taskAssigneeEmail(input: { late: boolean; workText?: string | null; ordinaryEmail?: string }): string {
+  if (!input.late) return input.ordinaryEmail || 'travis@scwellservice.com';
+  return etaCallbackOwner(input.workText).email;
+}
+
+/** Office callback reason. Does not name a clock time and does not set an emergency flag. */
+export function withLateTechCallback(params: Record<string, unknown>, workText?: string | null): Record<string, unknown> {
+  const owner = etaCallbackOwner(workText);
   const current = [params.reason, params.notes, params.message, params.details, params.description]
     .filter((value) => typeof value === 'string' && value.trim())
     .map((value) => String(value).trim())
     .join('. ');
-  const reason = /tech running late/i.test(current) ? current : `${LATE_TECH_REASON}${current ? `. ${current}` : ''}`;
-  return { ...params, lateTech: true, reason };
+  const ownerKey = owner.email === ETA_OWNER_DAMIAN.email ? 'damian' : 'brian';
+  const reason = /tech running late/i.test(current)
+    ? current
+    : `${LATE_TECH_REASON}. eta_owner: ${ownerKey}. ${current}`.replace(/\s+/g, ' ').trim();
+  return { ...params, reason, etaOwnerEmail: owner.email, etaOwnerName: owner.name };
 }
 
 export function isLateTechReason(reason: string | null | undefined): boolean {

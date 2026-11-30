@@ -158,12 +158,9 @@ export function officeRequestFromTool(
     textParam(params, ['message']),
     textParam(params, ['details']),
   ]);
-  // A late-tech callback stays a callback even if Mike also hit flagEmergency.
-  const lateTech = flagParam(params, ['lateTech']) === true || /tech running late/i.test(reason);
-  const flagged = !lateTech && (
-    toolName === 'flagEmergency'
-    || flagParam(params, ['isEmergency', 'emergency', 'urgent']) === true
-  );
+  // flagEmergency stays an emergency even when the reason also asks for an ETA.
+  const flagged = toolName === 'flagEmergency'
+    || flagParam(params, ['isEmergency', 'emergency', 'urgent']) === true;
   return {
     kind: flagged ? 'emergency' : 'callback',
     name: textParam(params, ['name', 'callerName', 'customerName', 'customer_name', 'fullName']),

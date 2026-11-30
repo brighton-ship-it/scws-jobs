@@ -28,11 +28,15 @@ export function bookingRowForBookedJob(input: {
   toolCallId?: string | null;
   jobId?: string | null;
   propertyId?: string | null;
+  clientId?: string | null;
+  propertyCount?: number | null;
 }): BookingRequestInsert {
   const notes = [
     'Mike booked a service call.',
     input.jobId ? `jobber_job_id: ${input.jobId}` : '',
     input.propertyId ? `jobber_property_id: ${input.propertyId}` : '',
+    input.clientId ? `jobber_client_id: ${input.clientId}` : '',
+    input.propertyCount != null ? `jobber_property_count: ${input.propertyCount}` : '',
   ].filter(Boolean).join('\n');
   const row: BookingRequestInsert = {
     service_type: BOOKED_JOB_SERVICE_TYPE,
@@ -50,9 +54,21 @@ export function bookingRowForBookedJob(input: {
   return row;
 }
 
-export function bookedJobRefFromNotes(notes: string | null | undefined): { jobId: string | null; propertyId: string | null } {
+export function bookedJobRefFromNotes(notes: string | null | undefined): {
+  jobId: string | null;
+  propertyId: string | null;
+  clientId: string | null;
+  propertyCount: number | null;
+} {
   const text = String(notes || '');
   const jobId = text.match(/jobber_job_id:\s*(\S+)/)?.[1] ?? null;
   const propertyId = text.match(/jobber_property_id:\s*(\S+)/)?.[1] ?? null;
-  return { jobId, propertyId };
+  const clientId = text.match(/jobber_client_id:\s*(\S+)/)?.[1] ?? null;
+  const count = text.match(/jobber_property_count:\s*(\d+)/)?.[1];
+  return { jobId, propertyId, clientId, propertyCount: count == null ? null : Number(count) };
+}
+
+/** A booked call already has its Job row. Do not insert a second lead row. */
+export function endOfCallLeadAction(hasJobRowForThisCall: boolean): 'update' | 'insert' {
+  return hasJobRowForThisCall ? 'update' : 'insert';
 }

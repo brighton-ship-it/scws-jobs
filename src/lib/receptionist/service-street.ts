@@ -7,7 +7,7 @@ const SUFFIX = new Set([
   'st', 'street', 'ave', 'avenue', 'rd', 'road', 'dr', 'drive', 'ln', 'lane',
   'ct', 'court', 'blvd', 'boulevard', 'pl', 'place', 'way', 'cir', 'circle',
   'trl', 'trail', 'hwy', 'highway', 'pkwy', 'parkway', 'ter', 'terrace',
-  'via', 'route', 'rte',
+  'via', 'calle', 'route', 'rte',
 ]);
 
 const DIRECTION = new Set([
@@ -43,7 +43,22 @@ function tokens(raw: string): string[] {
 }
 
 function isHouseNumber(token: string): boolean {
-  return /^\d{1,6}[a-z]?$/i.test(token);
+  return /^\d{1,6}(?:-?[a-z])?$/i.test(token);
+}
+
+function isFraction(token: string): boolean {
+  return /^\d{1,2}\/\d{1,2}$/.test(token);
+}
+
+/** CA-371, CR12. A unit word like "days" or "feet" is not a route. */
+function isRouteToken(token: string): boolean {
+  return /^(?:[a-z]{1,4}-?\d{1,5}|\d{1,5}[a-z])$/i.test(token);
+}
+
+const UNIT = /^(?:apt|apartment|unit|ste|suite|#|bldg|building|fl|floor)$/i;
+
+function isStreetType(token: string): boolean {
+  return SUFFIX.has(low(token));
 }
 
 function low(token: string): string {
@@ -62,16 +77,28 @@ function streetKey(houseNumber: string, rest: string[]): string {
   return [houseNumber.toLowerCase(), ...names].join(' ');
 }
 
-/** House number plus a street name, or null. A suffix alone ("123 St") is not a street name. */
+const NOT_A_STREET = /\b(?:p\.?\s*o\.?\s*box|po box|star route)\b/i;
+
+/**
+ * House number plus a real street (a suffix such as St/Rd/Via/Calle, or a route
+ * like CA-371). "2 days", "300 feet", and "1 Mile Marker" are not streets.
+ * A suffix alone ("123 St") is not a street name.
+ */
 export function parseServiceStreet(raw: string | null | undefined): ServiceStreet | null {
-  const parts = tokens(String(raw || ''));
+  const source = String(raw || '');
+  if (NOT_A_STREET.test(source)) return null;
+  const parts = tokens(source);
   if (parts.length < 2) return null;
   let index = 0;
   if (DIRECTION.has(low(parts[0])) && parts[1] && isHouseNumber(parts[1])) index = 1;
   const house = parts[index];
   if (!house || !isHouseNumber(house)) return null;
-  const rest = parts.slice(index + 1);
+  let rest = parts.slice(index + 1);
+  if (rest[0] && isFraction(rest[0])) rest = rest.slice(1);
+  const unitAt = rest.findIndex((token) => UNIT.test(token));
+  if (unitAt >= 0) rest = rest.slice(0, unitAt);
   if (!rest.length) return null;
+  if (!rest.some((token) => isStreetType(token) || isRouteToken(token))) return null;
   const names = nameTokens(rest);
   const route = rest.some((token) => /^(hwy|highway|route|rte|via)$/i.test(token));
   if (!names.length && !route) return null;
