@@ -828,3 +828,45 @@ test('sandbox token storage never updates a production connection', async () => 
   assert.equal(auditDb.store[0].status, 'ok');
   assert.equal(auditDb.store[0].environment, 'sandbox');
 });
+
+test('deposit confirm posts payment 39649 when unapplied is exactly 200 and refuses any other amount', async () => {
+  const posts: string[] = [];
+  const fetchFor = (unapplied: number): typeof fetch => async (_url, init) => {
+    if (!init?.body) {
+      return json({ Payment: { Id: '39649', TotalAmt: 2835.81, UnappliedAmt: unapplied, DepositToAccountRef: { value: '36' } } });
+    }
+    posts.push('post');
+    const body = JSON.parse(String(init.body)) as { Line: Array<{ allowUnapplied?: unknown }> };
+    assert.equal('allowUnapplied' in body.Line[0], false);
+    return json({ Deposit: { Id: '9', SyncToken: '0', TotalAmt: 2835.81, Line: body.Line } });
+  };
+  const deps = {
+    env: SANDBOX,
+    productionRealmId: '9130349321543166',
+    accessToken: 'tok',
+    audit: async () => {},
+  };
+  const withAllowance = {
+    confirm: true,
+    batchId: 'bank-1123',
+    depositToAccountId: '29',
+    txnDate: '2026-11-23',
+    lines: [{ amount: 2835.81, paymentId: '39649', allowUnapplied: 200 }],
+  };
+  const posted = await runQboWrite('qbo_deposit', withAllowance, { ...deps, fetchImpl: fetchFor(200) });
+  assert.equal(posted.wrote, true, posted.error);
+  assert.deepEqual(posted.changes, { expectDepositUnapplied: { '39649': 200 } });
+  assert.equal(posts.length, 1);
+  const mismatch = await runQboWrite('qbo_deposit', withAllowance, { ...deps, fetchImpl: fetchFor(199) });
+  assert.equal(mismatch.wrote, false);
+  assert.match(mismatch.error || '', /Payment 39649 unapplied amount is 199, expected 200/);
+  assert.equal(posts.length, 1);
+  const noFlag = await runQboWrite('qbo_deposit', {
+    ...withAllowance,
+    lines: [{ amount: 2835.81, paymentId: '39649' }],
+  }, { ...deps, fetchImpl: fetchFor(200) });
+  assert.equal(noFlag.wrote, false);
+  assert.match(noFlag.error || '', /Payment 39649 unapplied amount is 200/);
+  assert.doesNotMatch(noFlag.error || '', /expected/);
+  assert.equal(posts.length, 1);
+});

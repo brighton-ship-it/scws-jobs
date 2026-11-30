@@ -89,6 +89,8 @@ export type QboPlan = {
   };
   /** Deposit creates: entity references that must still be on the saved lines. */
   expectDepositEntities?: { value: string; type: string }[];
+  /** Payment lines whose live UnappliedAmt must equal this amount to the cent, keyed by payment id. Omitted payments must be fully applied. */
+  expectDepositUnapplied?: Record<string, number>;
 };
 
 export type LineTaxCodeChange = { lineId: string; taxCode: 'TAX' | 'NON' };
@@ -351,6 +353,7 @@ export function buildDeposit(args: Record<string, unknown>): QboPlan {
     if (paymentId && row.accountId !== undefined && row.accountId !== '') {
       throw new Error(`lines[${index}] sets both paymentId and accountId. Use one.`);
     }
+    allowUnappliedAmount(row.allowUnapplied, `lines[${index}].allowUnapplied`, paymentId ? amount : null);
     if (paymentId) {
       return {
         Amount: amount,
@@ -384,6 +387,14 @@ export function buildDeposit(args: Record<string, unknown>): QboPlan {
   });
   const duplicatePayment = paymentIds.find((id, index) => paymentIds.indexOf(id) !== index);
   if (duplicatePayment) throw new Error(`Payment ${duplicatePayment} is on more than one deposit line.`);
+  const expectDepositUnapplied: Record<string, number> = {};
+  lineRows.forEach((row, index) => {
+    const paymentId = row.paymentId === undefined || row.paymentId === '' ? '' : String(row.paymentId).trim();
+    if (!paymentId) return;
+    const amount = money(row.amount, `lines[${index}].amount`);
+    const allowed = allowUnappliedAmount(row.allowUnapplied, `lines[${index}].allowUnapplied`, amount);
+    if (allowed != null) expectDepositUnapplied[paymentId] = allowed;
+  });
   const expectDepositEntities = line.flatMap((row) => {
     const entity = (row as { DepositLineDetail?: { Entity?: { value?: string; name?: string; type?: string } } }).DepositLineDetail?.Entity;
     return entity?.value ? [{ value: String(entity.value), name: String(entity.name || ''), type: String(entity.type || '') }] : [];
@@ -395,7 +406,28 @@ export function buildDeposit(args: Record<string, unknown>): QboPlan {
     path: '/deposit',
     body,
     ...(expectDepositEntities.length ? { expectDepositEntities } : {}),
+    ...(Object.keys(expectDepositUnapplied).length ? { expectDepositUnapplied, changes: { expectDepositUnapplied } } : {}),
   };
+}
+
+/** Payment-line allowUnapplied. Null when omitted. Strict 2-decimal money, greater than 0 and less than the line amount. */
+function allowUnappliedAmount(value: unknown, field: string, lineAmount: number | null): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  if (lineAmount == null) throw new Error(`${field} is only for a payment line.`);
+  if (typeof value === 'boolean' || Array.isArray(value) || typeof value === 'object') {
+    throw new Error(`${field} must be a money amount.`);
+  }
+  if (typeof value === 'string' && !/^\d+(\.\d{1,2})?$/.test(value.trim())) {
+    throw new Error(`${field} must be a money amount.`);
+  }
+  if (typeof value !== 'number' && typeof value !== 'string') throw new Error(`${field} must be a money amount.`);
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) throw new Error(`${field} must be a money amount.`);
+  const cents = Math.round(n * 100);
+  if (Math.abs(n * 100 - cents) > 1e-6) throw new Error(`${field} must have at most 2 decimal places.`);
+  if (cents <= 0) throw new Error(`${field} must be greater than 0.`);
+  if (cents >= Math.round(lineAmount * 100)) throw new Error(`${field} must be less than the line amount ${lineAmount}.`);
+  return cents / 100;
 }
 
 export type DepositEntityRef = { value: string; type: string; name?: string };
@@ -430,7 +462,8 @@ export function inspectSavedDeposit(json: unknown, expected: DepositEntityRef[])
 export function depositPaymentProblem(
   payment: { Id?: unknown; TotalAmt?: unknown; UnappliedAmt?: unknown; DepositToAccountRef?: { value?: unknown; name?: unknown }; LinkedTxn?: Array<{ TxnType?: string }>; Line?: Array<{ LinkedTxn?: Array<{ TxnType?: string }> }> } | null,
   expectedAmount: number,
-  undepositedFundsAccountId: string
+  undepositedFundsAccountId: string,
+  allowUnapplied?: number | null
 ): string | null {
   if (!payment) return 'Payment was not found.';
   const id = String(payment.Id ?? '');
@@ -444,8 +477,12 @@ export function depositPaymentProblem(
     return `${who} is not in Undeposited Funds (account ${account || 'none'}).`;
   }
   const unapplied = Number(payment.UnappliedAmt);
-  if (!Number.isFinite(unapplied) || Math.round(unapplied * 100) !== 0) {
-    return `${who} unapplied amount is ${Number.isFinite(unapplied) ? unapplied : 'missing'}.`;
+  const unappliedCents = Number.isFinite(unapplied) ? Math.round(unapplied * 100) : null;
+  const allowedCents = allowUnapplied == null ? 0 : Math.round(allowUnapplied * 100);
+  if (unappliedCents == null || unappliedCents !== allowedCents) {
+    const shown = unappliedCents == null ? 'missing' : unappliedCents / 100;
+    if (allowedCents === 0) return `${who} unapplied amount is ${shown}.`;
+    return `${who} unapplied amount is ${shown}, expected ${allowedCents / 100}.`;
   }
   const total = Number(payment.TotalAmt);
   if (!Number.isFinite(total) || Math.round(total * 100) !== Math.round(expectedAmount * 100)) {
