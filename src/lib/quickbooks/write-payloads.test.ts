@@ -491,7 +491,7 @@ const invoice35543 = {
   SyncToken: '1',
   TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, UseAutomatedSalesTax: false, TotalTax: 0 },
   Line: [
-    { Id: '1', LineNum: 1, Description: 'Service', Amount: 1315.06, DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '23' }, Qty: 1, UnitPrice: 1315.06, TaxCodeRef: { value: 'NON' } } },
+    { Id: '1', LineNum: 1, Description: 'Service', Amount: 1315.06, DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '23' }, Qty: 1, UnitPrice: 1315.06, TaxCodeRef: { value: 'TAX' } } },
   ],
 };
 
@@ -542,7 +542,7 @@ test('invoice 35543 adds a taxable MISC credit and a Sales Discount, totaling 68
   assert.equal(body.TxnTaxDetail.TxnTaxCodeRef.value, '3');
   assert.equal(body.TxnTaxDetail.UseAutomatedSalesTax, false);
   assert.deepEqual(body.Line.map((line: any) => [line.Description, line.Amount, line.SalesItemLineDetail?.TaxCodeRef?.value]), [
-    ['Service', 1315.06, 'NON'],
+    ['Service', 1315.06, 'TAX'],
     ['MISC', -433, 'TAX'],
     ['Sales Discount', -200, 'NON'],
   ]);
@@ -553,4 +553,117 @@ test('invoice 35543 adds a taxable MISC credit and a Sales Discount, totaling 68
   assert.equal(missed.ok, false);
   assert.equal(missed.status, 'tax_mismatch');
   assert.match(missed.reasons.join(' '), /682\.06/);
+});
+
+test('a sparse line update keeps description, discount, and group lines, and a dropped line fails the post-save check', () => {
+  const live = {
+    Id: '5923',
+    SyncToken: '4',
+    TxnTaxDetail: { TxnTaxCodeRef: { value: '23' }, UseAutomatedSalesTax: false, TotalTax: 0 },
+    Line: [
+      { Id: '1', LineNum: 1, Description: 'Splice', Amount: 200, DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '30' }, Qty: 1, UnitPrice: 200, TaxCodeRef: { value: 'NON' } } },
+      { Id: '2', LineNum: 2, Description: 'Crew note', DetailType: 'DescriptionOnly' },
+      { Id: '3', LineNum: 3, Description: 'Prior discount', Amount: -20, DetailType: 'DiscountLineDetail', DiscountLineDetail: { PercentBased: false } },
+      { Id: '4', LineNum: 4, Description: 'Group', Amount: 50, DetailType: 'GroupLineDetail', GroupLineDetail: { GroupItemRef: { value: '9' } } },
+      { Id: '5', LineNum: 5, Amount: 180, DetailType: 'SubTotalLineDetail', SubTotalLineDetail: {} },
+    ],
+  };
+  const plan = buildInvoice({
+    id: '5923',
+    syncToken: '4',
+    liveInvoice: live,
+    expectedTotal: 130,
+    expectedTotalTax: 0,
+    lines: [{ lineId: '1', amount: 150, itemId: '30', description: 'Splice' }],
+  });
+  const body = plan.body as any;
+  assert.deepEqual(body.Line.map((line: { DetailType: string }) => line.DetailType), [
+    'SalesItemLineDetail',
+    'DescriptionOnly',
+    'DiscountLineDetail',
+    'GroupLineDetail',
+    'SubTotalLineDetail',
+  ]);
+  assert.equal(body.Line[0].Amount, 150);
+  assert.equal(body.Line[1].Description, 'Crew note');
+  assert.equal(body.Line[1].Id, '2');
+  assert.equal(body.Line[2].Amount, -20);
+  assert.equal(body.Line[3].GroupLineDetail.GroupItemRef.value, '9');
+  assert.equal(body.Line[4].Amount, 130);
+  const kept = inspectSavedInvoiceTotals({
+    Invoice: { ...live, TotalAmt: 130, Line: body.Line, TxnTaxDetail: { TxnTaxCodeRef: { value: '23' }, UseAutomatedSalesTax: false, TotalTax: 0 } },
+  }, { totalTax: 0, totalAmt: 130 }, live);
+  assert.equal(kept.ok, true, kept.reasons.join(' '));
+  const dropped = inspectSavedInvoiceTotals({
+    Invoice: {
+      ...live,
+      TotalAmt: 130,
+      Line: [body.Line[0], body.Line[3], body.Line[4]],
+      TxnTaxDetail: { TxnTaxCodeRef: { value: '23' }, UseAutomatedSalesTax: false, TotalTax: 0 },
+    },
+  }, { totalTax: 0, totalAmt: 130 }, live);
+  assert.equal(dropped.ok, false);
+  assert.match(dropped.reasons.join(' '), /DescriptionOnly/);
+  assert.match(dropped.reasons.join(' '), /DiscountLineDetail/);
+  assert.match(dropped.reasons.join(' '), /disappeared/);
+});
+
+test('a create or update whose total or taxable subtotal is negative is refused, and a smaller discount is kept', () => {
+  assert.throws(
+    () => buildInvoice({
+      customerId: '15',
+      lines: [
+        { amount: 100, itemId: '23', description: 'Service' },
+        { amount: -300, itemId: '526', description: 'Sales Discount' },
+      ],
+    }),
+    /Invoice total -200 is negative/
+  );
+  assert.throws(
+    () => buildInvoice({
+      customerId: '15',
+      lines: [
+        { amount: 500, itemId: '23', description: 'Service', taxCode: 'NON' },
+        { amount: -100, itemId: '5', description: 'Credit', taxCode: 'TAX' },
+      ],
+    }),
+    /Taxable subtotal -100 is negative/
+  );
+  const kept = buildInvoice({
+    customerId: '15',
+    lines: [
+      { amount: 200, itemId: '23', description: 'Service', taxCode: 'TAX' },
+      { amount: -50, itemId: '526', description: 'Sales Discount', taxCode: 'TAX' },
+    ],
+  });
+  const lines = kept.body?.Line as Array<{ Amount: number; SalesItemLineDetail: { TaxCodeRef: { value: string } } }>;
+  assert.equal(lines[0].Amount + lines[1].Amount, 150);
+  assert.equal(lines[1].SalesItemLineDetail.TaxCodeRef.value, 'TAX');
+});
+
+test('a description line with no amount does not audit as undefined to undefined', () => {
+  const prior = {
+    Id: '9',
+    SyncToken: '1',
+    TxnTaxDetail: { TxnTaxCodeRef: { value: '23' }, UseAutomatedSalesTax: false, TotalTax: 0 },
+    Line: [
+      { Id: '1', Amount: 10, DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '23' }, TaxCodeRef: { value: 'NON' } } },
+      { Id: '2', Description: 'Crew note', DetailType: 'DescriptionOnly' },
+    ],
+  };
+  const same = inspectSavedLineTax({
+    Invoice: { ...prior, TxnTaxDetail: { TxnTaxCodeRef: { value: '23' }, TotalTax: 0 } },
+  }, { totalTax: 0, lines: [] }, prior);
+  assert.equal(same.ok, true, same.reasons.join(' '));
+  assert.doesNotMatch(same.reasons.join(' '), /undefined/);
+  const gained = inspectSavedLineTax({
+    Invoice: {
+      ...prior,
+      Line: [prior.Line[0], { Id: '2', Description: 'Crew note', DetailType: 'DescriptionOnly', Amount: 5 }],
+      TxnTaxDetail: { TxnTaxCodeRef: { value: '23' }, TotalTax: 0 },
+    },
+  }, { totalTax: 0, lines: [] }, prior);
+  assert.match(gained.reasons.join(' '), /DescriptionOnly/);
+  assert.match(gained.reasons.join(' '), /none to 5/);
+  assert.doesNotMatch(gained.reasons.join(' '), /undefined/);
 });

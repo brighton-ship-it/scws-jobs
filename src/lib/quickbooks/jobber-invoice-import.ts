@@ -100,6 +100,13 @@ export const HOIST_ITEM_ID = '1519';
 const PARTS_ITEM_ID = '391';
 /** Live QuickBooks item id. There is no item 030. */
 const LABOR_ITEM_ID = '30';
+/**
+ * Jobber "Service Call" must not use QuickBooks item 3. Item 3 posts to expense
+ * account 16. This item is the service-call income item.
+ */
+export const SERVICE_CALL_ITEM_ID = '1010000962';
+/** The absorbed-tax item. It may post to an expense account, and only on a negative line. */
+export const ABSORB_EXPENSE_ITEM_ID = '1715';
 export const ABSORBED_TAX_DESCRIPTION = 'Sales tax absorbed by SCWS';
 export const TAXES_EXPENSE_ACCOUNT_ID = '18';
 
@@ -128,7 +135,15 @@ export type JobberInvoiceForQbo = {
   address?: JobberPropertyAddress | null;
   addressConflict?: string | null;
   /** Where the jobsite address came from when the invoice has no job, or from the job. */
-  addressSource?: 'job' | 'client-property' | 'billing' | null;
+  addressSource?: 'job' | 'client_property' | 'client_property_ambiguous' | 'billing' | null;
+  /** Set when several client properties differ and the caller has not picked one yet, or after an override. */
+  addressWarning?: string | null;
+  /** Raw job, property, and billing addresses so a propertyId or override can be applied after load. */
+  jobsiteChoices?: {
+    jobAddresses: Array<JobberPropertyAddress | null | undefined>;
+    clientProperties?: Array<{ id?: string | null; address: JobberPropertyAddress | null; billing?: boolean }>;
+    billingAddress?: JobberPropertyAddress | null;
+  };
   lines: Array<{ id?: string | null; name: string; description: string | null; quantity: number; unitPrice: number; taxable: boolean }>;
   total: number;
   taxAmount: number;
@@ -156,8 +171,12 @@ export type ImportInvoicePlan = {
   customerName: string;
   customerId: string | null;
   city: string | null;
-  /** job, client-property, or billing. Null when no address was found. */
-  addressSource?: 'job' | 'client-property' | 'billing' | null;
+  /** job, client_property, client_property_ambiguous, or billing. Null when no address was found. */
+  addressSource?: 'job' | 'client_property' | 'client_property_ambiguous' | 'billing' | null;
+  /** Candidate properties when the client has more than one and none was selected automatically. */
+  addressWarning?: string | null;
+  /** Set when the tax rate could not be read, so the computed-tax check did not run. */
+  taxRateWarning?: string | null;
   total: number;
   taxAmount: number;
   paymentsTotal: number;
@@ -232,6 +251,8 @@ export type ItemTaxSnapshot = {
   taxable: boolean | null;
   taxClassificationId: string | null;
   taxClassificationName: string | null;
+  /** IncomeAccountRef. Invoice lines post here. Null when the item was not read or has no income account. */
+  incomeAccountId: string | null;
 };
 
 const TAX_MATCH = 0.01 + 1e-9;
@@ -468,31 +489,96 @@ function placeKey(address: JobberPropertyAddress): string {
   return `${street}|${city}|${zip}`;
 }
 
-export type JobsiteSource = 'job' | 'client-property' | 'billing';
+export type JobsiteSource = 'job' | 'client_property' | 'client_property_ambiguous' | 'billing';
+
+export type JobsiteCandidate = {
+  id: string | null;
+  address: JobberPropertyAddress;
+  billing: boolean;
+};
+
+export type JobsiteChoiceInput = {
+  jobAddresses: Array<JobberPropertyAddress | null | undefined>;
+  clientProperties?: Array<{ id?: string | null; address: JobberPropertyAddress | null; billing?: boolean }>;
+  billingAddress?: JobberPropertyAddress | null;
+};
+
+function propertyPresent(address: JobberPropertyAddress | null | undefined): address is JobberPropertyAddress {
+  return Boolean(address && (address.line1 || address.city || address.postalCode));
+}
+
+function propertyLabel(property: JobsiteCandidate): string {
+  const where = [property.address.line1, property.address.city, property.address.postalCode].filter(Boolean).join(', ');
+  const id = property.id ? `id ${property.id}` : 'no id';
+  return `${id}${property.billing ? ', billing' : ''}: ${where}`;
+}
 
 /**
- * Jobsite for tax and ship-to. A job property wins. With no job, use the client
- * property (the billing property when several differ), then the client billing address.
+ * Jobsite for tax and ship-to. A job property wins. One client property is used
+ * automatically. Several different properties stay unresolved until propertyId
+ * or an override reason is passed. The client billing address is last.
  */
-export function resolveInvoiceJobsite(input: {
-  jobAddresses: Array<JobberPropertyAddress | null | undefined>;
-  clientProperties?: Array<{ address: JobberPropertyAddress | null; billing?: boolean }>;
-  billingAddress?: JobberPropertyAddress | null;
-}): { address: JobberPropertyAddress | null; conflict: string | null; source: JobsiteSource | null } {
-  const jobs = input.jobAddresses.filter((address): address is JobberPropertyAddress => Boolean(address && (address.line1 || address.city || address.postalCode)));
+export function resolveInvoiceJobsite(input: JobsiteChoiceInput & {
+  propertyId?: string | null;
+  overrideReason?: string | null;
+}): { address: JobberPropertyAddress | null; conflict: string | null; source: JobsiteSource | null; warning: string | null; candidates: JobsiteCandidate[] } {
+  const jobs = input.jobAddresses.filter(propertyPresent);
   if (jobs.length) {
     const resolved = resolveJobProperties(jobs);
-    return { address: resolved.address, conflict: resolved.conflict, source: 'job' };
+    return { address: resolved.address, conflict: resolved.conflict, source: 'job', warning: null, candidates: [] };
   }
-  const properties = (input.clientProperties || []).filter((property) => property.address && (property.address.line1 || property.address.city || property.address.postalCode));
-  if (properties.length) {
-    const flagged = properties.filter((property) => property.billing);
-    const chosen = flagged.length === 1 ? { address: flagged[0].address, conflict: null } : resolveJobProperties(properties.map((property) => property.address));
-    return { address: chosen.address, conflict: chosen.conflict, source: 'client-property' };
+  const properties: JobsiteCandidate[] = (input.clientProperties || []).flatMap((property) => (
+    propertyPresent(property.address) ? [{ id: property.id ? String(property.id) : null, address: property.address, billing: property.billing === true }] : []
+  ));
+  if (properties.length === 1) {
+    return { address: properties[0].address, conflict: null, source: 'client_property', warning: null, candidates: properties };
   }
-  const billing = input.billingAddress && (input.billingAddress.line1 || input.billingAddress.city || input.billingAddress.postalCode) ? input.billingAddress : null;
-  if (billing) return { address: billing, conflict: null, source: 'billing' };
-  return { address: null, conflict: null, source: null };
+  if (properties.length > 1) {
+    const same = resolveJobProperties(properties.map((property) => property.address));
+    if (!same.conflict && same.address) {
+      return { address: same.address, conflict: null, source: 'client_property', warning: null, candidates: properties };
+    }
+    const listed = properties.map(propertyLabel).join('; ');
+    const warning = `Client has several properties (${listed}). Pass jobsitePropertyId, or jobsiteOverrideReason to use the billing property.`;
+    const propertyId = (input.propertyId || '').trim();
+    if (propertyId) {
+      const match = properties.find((property) => property.id === propertyId);
+      if (!match) {
+        return {
+          address: null,
+          conflict: `jobsitePropertyId ${propertyId} is not one of this client's properties. ${warning}`,
+          source: 'client_property_ambiguous',
+          warning,
+          candidates: properties,
+        };
+      }
+      return { address: match.address, conflict: null, source: 'client_property', warning: `Selected property ${propertyId}. ${warning}`, candidates: properties };
+    }
+    const reason = (input.overrideReason || '').trim();
+    if (reason) {
+      const flagged = properties.filter((property) => property.billing);
+      if (flagged.length !== 1) {
+        return {
+          address: null,
+          conflict: `${warning} jobsiteOverrideReason needs exactly one billing property, and this client has ${flagged.length}.`,
+          source: 'client_property_ambiguous',
+          warning,
+          candidates: properties,
+        };
+      }
+      return {
+        address: flagged[0].address,
+        conflict: null,
+        source: 'client_property_ambiguous',
+        warning: `${warning} Using the billing property because jobsiteOverrideReason was set: ${reason}`,
+        candidates: properties,
+      };
+    }
+    return { address: null, conflict: warning, source: 'client_property_ambiguous', warning, candidates: properties };
+  }
+  const billing = propertyPresent(input.billingAddress) ? input.billingAddress : null;
+  if (billing) return { address: billing, conflict: null, source: 'billing', warning: null, candidates: [] };
+  return { address: null, conflict: null, source: null, warning: null, candidates: [] };
 }
 
 /** One jobsite. Different streets, cities, or ZIPs are a conflict instead of the first address. */
@@ -682,8 +768,23 @@ export function fallbackItemId(name: string): string | null {
   return null;
 }
 
+/** Exact Jobber name "Service Call", any case. This wins over a QuickBooks item of the same name. */
+export function serviceCallItemId(name: string): string | null {
+  return name.trim().toLowerCase() === 'service call' ? SERVICE_CALL_ITEM_ID : null;
+}
+
 export function qboItemIdForLineName(name: string, itemIds: Record<string, string> = {}): string | null {
-  return explicitItemId(name, itemIds) || fallbackItemId(name);
+  return explicitItemId(name, itemIds) || serviceCallItemId(name) || fallbackItemId(name);
+}
+
+const EXPENSE_ACCOUNT_TYPES = new Set(['expense', 'other expense', 'cost of goods sold']);
+
+/** True when the QuickBooks account is an expense, other expense, or cost of goods sold. */
+export function isExpenseTypeAccount(account: { AccountType?: unknown; Classification?: unknown } | null | undefined): boolean {
+  if (!account) return false;
+  const type = String(account.AccountType || '').trim().toLowerCase();
+  const classification = String(account.Classification || '').trim().toLowerCase();
+  return classification === 'expense' || EXPENSE_ACCOUNT_TYPES.has(type);
 }
 
 /**
@@ -797,6 +898,8 @@ export type PlannedTaxCheck = {
   expectedTaxableAmount: number;
   expectedTax: number | null;
   reason: string | null;
+  /** Set when a taxable base exists but the tax rate could not be read. The match check does not run. */
+  taxRateWarning: string | null;
 };
 
 /** Tax QuickBooks will compute from the lines we would send, after exempt and non-taxable items are left out. */
@@ -867,13 +970,17 @@ export function assessImportTax(input: {
     expectedTax = money(base * input.rate);
   }
   const mustMatch = !input.taxOverride || input.requireTaxMatch === true;
-  if (mustMatch && input.requireTaxMatch && expectedTax == null && base > 0.009) {
-    push(`Cannot check forced non-taxable lines against ${targetLabel} ${target} without a tax rate.`);
+  let taxRateWarning: string | null = null;
+  if (input.rate == null && Math.abs(base) > 0.009) {
+    taxRateWarning = `Tax rate could not be read, so computed tax on taxable amount ${money(base)} was not checked against ${targetLabel} ${target}.`;
+    if (mustMatch && input.requireTaxMatch && base > 0.009) {
+      push(`Cannot check forced non-taxable lines against ${targetLabel} ${target} without a tax rate.`);
+    }
   }
   if (mustMatch && expectedTax != null && Math.abs(expectedTax - target) > TAX_MATCH) {
     push(`Computed tax ${expectedTax} on taxable amount ${money(base)} does not match ${targetLabel} ${target} within $0.01.`);
   }
-  return { lines, expectedTaxableAmount: money(base), expectedTax, reason: problems.length ? problems.join(' ') : null };
+  return { lines, expectedTaxableAmount: money(base), expectedTax, reason: problems.length ? problems.join(' ') : null, taxRateWarning };
 }
 
 function taxableLineBase(invoice: JobberInvoiceForQbo, negativeTaxable: boolean, forcedNon: Set<number>): number {
@@ -1103,6 +1210,16 @@ export function buildJobberSyncedInvoice(
     Line: lines,
     TxnTaxDetail: taxDetail,
   };
+  const lineTotal = money(lines.reduce((sum, line) => sum + Number(line.Amount), 0));
+  const taxableSent = money(lines.reduce((sum, line) => (
+    line.SalesItemLineDetail.TaxCodeRef.value === 'TAX' ? sum + Number(line.Amount) : sum
+  ), 0));
+  if (lineTotal < -0.009) {
+    return { body: null, missingItems: [], negativeTaxableLines, discountAmount, memo, discountTax, negativeLineTax, error: `Invoice total ${lineTotal} is negative. A discount must be smaller than the subtotal.` };
+  }
+  if (taxableSent < -0.009) {
+    return { body: null, missingItems: [], negativeTaxableLines, discountAmount, memo, discountTax, negativeLineTax, error: `Taxable subtotal ${taxableSent} is negative.` };
+  }
   if (memo.value) body.CustomerMemo = { value: memo.value };
   const ship = qboShipAddress(invoice.address);
   if (ship) {
@@ -1131,6 +1248,7 @@ export function classifyJobberInvoice(
     customerId,
     city: invoice.city,
     addressSource: invoice.addressSource ?? null,
+    addressWarning: invoice.addressWarning ?? null,
     total: invoice.total,
     taxAmount: invoice.taxAmount,
     paymentsTotal: invoice.paymentsTotal,
@@ -1330,14 +1448,54 @@ export async function absorbItemProblem(itemId: string, query: (sql: string) => 
   return null;
 }
 
+/**
+ * Refuse an invoice line whose item income account is an expense account.
+ * Item 1715 may post to an expense account, and only when the line is negative.
+ */
+export async function expenseAccountLineProblem(
+  lines: Array<{ amount: number; itemId: string | null }>,
+  snapshots: Map<string, ItemTaxSnapshot | null>,
+  query: (sql: string) => Promise<unknown>
+): Promise<string | null> {
+  const accounts = new Map<string, { AccountType?: unknown; Classification?: unknown; Name?: unknown } | null>();
+  const problems: string[] = [];
+  const seen = new Set<string>();
+  for (const line of lines) {
+    const itemId = line.itemId;
+    if (!itemId) continue;
+    if (itemId === ABSORB_EXPENSE_ITEM_ID && line.amount < -0.009) continue;
+    const item = snapshots.get(itemId);
+    const incomeAccountId = item?.incomeAccountId || null;
+    if (!incomeAccountId) continue;
+    if (!accounts.has(incomeAccountId)) {
+      const rows = /^\d{1,20}$/.test(incomeAccountId)
+        ? rowsOf(await query(`select Id, Name, AccountType, Classification from Account where Id = '${incomeAccountId}'`), 'Account')
+        : [];
+      const account = rows.find((row) => String(row.Id) === incomeAccountId) || null;
+      accounts.set(incomeAccountId, account);
+    }
+    const account = accounts.get(incomeAccountId) || null;
+    if (!isExpenseTypeAccount(account)) continue;
+    const name = item?.name ? ` (${item.name})` : '';
+    const accountName = account && typeof account.Name === 'string' && account.Name.trim() ? ` ${account.Name.trim()}` : '';
+    const kind = account ? String(account.AccountType || account.Classification || 'expense') : 'expense';
+    const text = `QuickBooks item ${itemId}${name} posts to expense account ${incomeAccountId}${accountName} (${kind}). Invoice lines cannot use an expense account. Item ${ABSORB_EXPENSE_ITEM_ID} is allowed only on a negative line.`;
+    if (seen.has(text)) continue;
+    seen.add(text);
+    problems.push(text);
+  }
+  return problems.length ? problems.join(' ') : null;
+}
+
 function salesTaxLines(body: Record<string, unknown> | null): Array<{ amount: number; taxCode: string | null; itemId: string | null }> {
   const lines = Array.isArray(body?.Line) ? body.Line as Array<Record<string, unknown>> : [];
   return lines.filter((line) => line.DetailType === 'SalesItemLineDetail').map((line) => {
     const detail = line.SalesItemLineDetail as { ItemRef?: { value?: unknown }; TaxCodeRef?: { value?: unknown } } | undefined;
     const rawId = detail?.ItemRef?.value;
     const rawCode = detail?.TaxCodeRef?.value;
+    const amount = Number(line.Amount);
     return {
-      amount: money(Number(line.Amount) || 0),
+      amount: Number.isFinite(amount) ? money(amount) : 0,
       taxCode: rawCode == null || String(rawCode).trim() === '' ? null : String(rawCode),
       itemId: rawId == null || String(rawId).trim() === '' ? null : String(rawId).trim(),
     };
@@ -1355,6 +1513,7 @@ function itemTaxSnapshot(row: Record<string, unknown>): ItemTaxSnapshot {
     taxable: typeof row.Taxable === 'boolean' ? row.Taxable : null,
     taxClassificationId,
     taxClassificationName,
+    incomeAccountId: accountRefValue(row.IncomeAccountRef),
   };
 }
 
@@ -1417,8 +1576,10 @@ export async function runJobberInvoiceImport(
   const forceNonTaxableLineIds = forceNonTaxableTokens(args.forceNonTaxableLineIds);
   const taxOnNonTaxableItems = parseTaxOnNonTaxableItems(args);
   const explicitTaxRate = optionalTaxRate(args.taxRate);
-  if ((discountTaxable != null || explicitTaxRate != null || negativeLinesNonTaxable != null || forceNonTaxableLineIds != null || taxOnNonTaxableItems != null) && numbers.length !== 1) {
-    throw new Error('discountTaxable, taxRate, negativeLinesNonTaxable, forceNonTaxableLineIds, and allowTaxOnNonTaxableItems apply to one invoice. Pass a single invoiceNumbers entry.');
+  const jobsitePropertyId = typeof args.jobsitePropertyId === 'string' && args.jobsitePropertyId.trim() ? args.jobsitePropertyId.trim() : null;
+  const jobsiteOverrideReason = typeof args.jobsiteOverrideReason === 'string' && args.jobsiteOverrideReason.trim() ? args.jobsiteOverrideReason.trim() : null;
+  if ((discountTaxable != null || explicitTaxRate != null || negativeLinesNonTaxable != null || forceNonTaxableLineIds != null || taxOnNonTaxableItems != null || jobsitePropertyId || jobsiteOverrideReason) && numbers.length !== 1) {
+    throw new Error('discountTaxable, taxRate, negativeLinesNonTaxable, forceNonTaxableLineIds, allowTaxOnNonTaxableItems, jobsitePropertyId, and jobsiteOverrideReason apply to one invoice. Pass a single invoiceNumbers entry.');
   }
   const customerIds = idMap(args.customerIds);
   const itemIds = idMap(args.itemIds);
@@ -1451,11 +1612,24 @@ export async function runJobberInvoiceImport(
   const plans: ImportInvoicePlan[] = [];
   for (const number of chunk) {
     try {
-      const invoice = byNumber.get(number);
-      if (!invoice) {
+      const loaded = byNumber.get(number);
+      if (!loaded) {
         plans.push(blockedPlan(number, 'Jobber invoice was not found'));
         continue;
       }
+      const resolvedJobsite = loaded.jobsiteChoices
+        ? resolveInvoiceJobsite({ ...loaded.jobsiteChoices, propertyId: jobsitePropertyId, overrideReason: jobsiteOverrideReason })
+        : null;
+      const invoice: JobberInvoiceForQbo = resolvedJobsite
+        ? {
+          ...loaded,
+          city: resolvedJobsite.address?.city || null,
+          address: resolvedJobsite.address,
+          addressConflict: resolvedJobsite.conflict,
+          addressSource: resolvedJobsite.source,
+          addressWarning: resolvedJobsite.warning,
+        }
+        : loaded;
       const existing = rowsOf(await qbo(`select Id, DocNumber from Invoice where DocNumber = ${sqlString(number)}`), 'Invoice');
       const explicitCustomer = customerIds[invoice.clientName] || null;
       let customerId = explicitCustomer;
@@ -1472,6 +1646,12 @@ export async function runJobberInvoiceImport(
         const explicit = explicitItemId(name, itemIds);
         if (explicit) {
           items[name] = explicit;
+          continue;
+        }
+        const serviceCall = serviceCallItemId(name);
+        if (serviceCall) {
+          items[name] = serviceCall;
+          fallbackNames.add(name);
           continue;
         }
         const found = rowsOf(await qbo(`select Id, Name from Item where Name = ${sqlString(name)}`), 'Item');
@@ -1521,8 +1701,9 @@ export async function runJobberInvoiceImport(
         const bodyLines = salesTaxLines(plan.body);
         const ids = new Set<string>();
         for (const line of previewLines) if (line.itemId) ids.add(line.itemId);
-        for (const line of bodyLines) if (line.taxCode === 'TAX' && line.itemId) ids.add(line.itemId);
+        for (const line of bodyLines) if (line.itemId) ids.add(line.itemId);
         await loadItemTaxSnapshots([...ids], qbo, itemTaxCache);
+        const expenseProblem = await expenseAccountLineProblem(bodyLines, itemTaxCache, qbo);
         const assessed = assessImportTax({
           invoiceLines: previewLines,
           bodyLines,
@@ -1539,8 +1720,9 @@ export async function runJobberInvoiceImport(
           lines: assessed.lines,
           expectedTaxableAmount: assessed.expectedTaxableAmount,
           expectedTax: assessed.expectedTax,
+          ...(assessed.taxRateWarning ? { taxRateWarning: assessed.taxRateWarning } : {}),
           ...(taxOnNonTaxableItems ? { allowTaxOnNonTaxableItems: taxOnNonTaxableItems } : {}),
-          ...(assessed.reason ? { status: 'blocked' as const, reason: assessed.reason, body: null } : {}),
+          ...(expenseProblem || assessed.reason ? { status: 'blocked' as const, reason: [expenseProblem, assessed.reason].filter(Boolean).join(' '), body: null } : {}),
         };
       } else {
         plan = {
@@ -1855,24 +2037,39 @@ function propertyAddress(raw: Record<string, unknown> | null | undefined): Jobbe
   return address;
 }
 
-function clientPropertyList(client: Record<string, any> | null | undefined): Array<{ address: JobberPropertyAddress | null; billing: boolean }> {
+function clientPropertyList(client: Record<string, any> | null | undefined): Array<{ id: string | null; address: JobberPropertyAddress | null; billing: boolean }> {
   const raw = client?.properties;
   const list = Array.isArray(raw) ? raw : raw?.nodes || [];
-  return list.map((property: { isBillingAddress?: boolean; address?: Record<string, unknown> }) => ({
+  return list.map((property: { id?: unknown; isBillingAddress?: boolean; address?: Record<string, unknown> }) => ({
+    id: property?.id ? String(property.id) : null,
     address: propertyAddress(property?.address),
     billing: property?.isBillingAddress === true,
   }));
 }
 
-function jobProperty(node: Record<string, any>): { city: string | null; address: JobberPropertyAddress | null; addressConflict: string | null; addressSource: JobsiteSource | null } {
+function jobProperty(node: Record<string, any>): {
+  city: string | null;
+  address: JobberPropertyAddress | null;
+  addressConflict: string | null;
+  addressSource: JobsiteSource | null;
+  addressWarning: string | null;
+  jobsiteChoices: JobsiteChoiceInput;
+} {
   const jobs = node.jobs?.nodes || [];
-  const jobAddresses = jobs.map((job: { property?: { address?: Record<string, unknown> } }) => propertyAddress(job?.property?.address));
-  const resolved = resolveInvoiceJobsite({
-    jobAddresses,
+  const jobsiteChoices: JobsiteChoiceInput = {
+    jobAddresses: jobs.map((job: { property?: { address?: Record<string, unknown> } }) => propertyAddress(job?.property?.address)),
     clientProperties: clientPropertyList(node.client),
     billingAddress: propertyAddress(node.client?.billingAddress),
-  });
-  return { city: resolved.address?.city || null, address: resolved.address, addressConflict: resolved.conflict, addressSource: resolved.source };
+  };
+  const resolved = resolveInvoiceJobsite(jobsiteChoices);
+  return {
+    city: resolved.address?.city || null,
+    address: resolved.address,
+    addressConflict: resolved.conflict,
+    addressSource: resolved.source,
+    addressWarning: resolved.warning,
+    jobsiteChoices,
+  };
 }
 
 function rateIdsFromTaxCode(row: Record<string, unknown>): string[] | null {
@@ -2004,6 +2201,8 @@ async function loadJobberInvoices(numbers: string[], deps: QboWriteDeps): Promis
       address: property.address,
       addressConflict: property.addressConflict,
       addressSource: property.addressSource,
+      addressWarning: property.addressWarning,
+      jobsiteChoices: property.jobsiteChoices,
       total: Number(match.amounts?.total || 0),
       taxAmount: Number(match.amounts?.taxAmount || 0),
       paymentsTotal: Number(match.amounts?.paymentsTotal || 0),

@@ -16,6 +16,7 @@ import {
   fallbackItemId,
   qboItemIdForLineName,
   resolveJobProperties,
+  assessImportTax,
   resolveInvoiceJobsite,
   runJobberInvoiceImport,
   sliceInvoiceChunk,
@@ -1910,7 +1911,7 @@ test('invoices 5973, 6014, and 6104 use a client property or billing address whe
   const hemet = { line1: '100 Main St', line2: null, city: 'Hemet', province: 'CA', postalCode: '92543', country: 'US' };
   const jobSite = { line1: '9 Job St', line2: null, city: 'Anza', province: 'CA', postalCode: '92539', country: 'US' };
   const propertyOnly = resolveInvoiceJobsite({ jobAddresses: [], clientProperties: [{ address: ramona }] });
-  assert.equal(propertyOnly.source, 'client-property');
+  assert.equal(propertyOnly.source, 'client_property');
   assert.equal(propertyOnly.address?.city, 'Ramona');
   const billingOnly = resolveInvoiceJobsite({ jobAddresses: [], clientProperties: [], billingAddress: hemet });
   assert.equal(billingOnly.source, 'billing');
@@ -1920,7 +1921,7 @@ test('invoices 5973, 6014, and 6104 use a client property or billing address whe
   assert.equal(fromJob.address?.city, 'Anza');
 
   const cases = [
-    { number: '5973', address: ramona, addressSource: 'client-property' as const, city: 'Ramona', taxCode: '3' },
+    { number: '5973', address: ramona, addressSource: 'client_property' as const, city: 'Ramona', taxCode: '3' },
     { number: '6014', address: hemet, addressSource: 'billing' as const, city: 'Hemet', taxCode: '23' },
     { number: '6104', address: jobSite, addressSource: 'job' as const, city: 'Anza', taxCode: '23' },
   ];
@@ -1956,4 +1957,353 @@ test('invoices 5973, 6014, and 6104 use a client property or billing address whe
     assert.equal(row?.body.ShipAddr.City, expected.city);
     assert.equal(row?.body.TxnTaxDetail.TxnTaxCodeRef.value, expected.taxCode);
   }
+});
+
+test('several client properties stay unresolved until a property id or an override reason is passed', async () => {
+  const ramona = { line1: '420 Pile Street', line2: null, city: 'Ramona', province: 'CA', postalCode: '92065', country: 'US' };
+  const hemet = { line1: '100 Main St', line2: null, city: 'Hemet', province: 'CA', postalCode: '92543', country: 'US' };
+  const unresolved = resolveInvoiceJobsite({
+    jobAddresses: [],
+    clientProperties: [
+      { id: 'p1', address: ramona, billing: false },
+      { id: 'p2', address: hemet, billing: true },
+    ],
+  });
+  assert.equal(unresolved.source, 'client_property_ambiguous');
+  assert.equal(unresolved.address, null);
+  assert.match(unresolved.warning || '', /420 Pile Street/);
+  assert.match(unresolved.warning || '', /100 Main St/);
+  assert.match(unresolved.conflict || '', /jobsitePropertyId/);
+  const picked = resolveInvoiceJobsite({
+    jobAddresses: [],
+    clientProperties: [
+      { id: 'p1', address: ramona, billing: false },
+      { id: 'p2', address: hemet, billing: true },
+    ],
+    propertyId: 'p1',
+  });
+  assert.equal(picked.source, 'client_property');
+  assert.equal(picked.address?.city, 'Ramona');
+  assert.equal(picked.conflict, null);
+  const overridden = resolveInvoiceJobsite({
+    jobAddresses: [],
+    clientProperties: [
+      { id: 'p1', address: ramona, billing: false },
+      { id: 'p2', address: hemet, billing: true },
+    ],
+    overrideReason: 'billing is the jobsite',
+  });
+  assert.equal(overridden.source, 'client_property_ambiguous');
+  assert.equal(overridden.address?.city, 'Hemet');
+  assert.match(overridden.warning || '', /billing is the jobsite/);
+
+  const job: JobberInvoiceForQbo = {
+    ...invoice,
+    invoiceNumber: '5973',
+    city: null,
+    address: null,
+    paymentsTotal: 0,
+    jobsiteChoices: {
+      jobAddresses: [],
+      clientProperties: [
+        { id: 'p1', address: ramona, billing: false },
+        { id: 'p2', address: hemet, billing: true },
+      ],
+      billingAddress: null,
+    },
+  };
+  const qboQuery = async (sql: string) => {
+    if (sql.includes('SalesTaxRateList')) return countyCodes;
+    if (sql.includes('DocNumber')) return { QueryResponse: {} };
+    if (/Item where Id/.test(sql)) {
+      const id = sql.match(/Id = '(\d+)'/)?.[1] || '0';
+      return { QueryResponse: { Item: [{ Id: id, Taxable: true, TaxClassificationRef: { value: 'EUC-99990202-V1-00020000' } }] } };
+    }
+    return { QueryResponse: {} };
+  };
+  const blocked = await runJobberInvoiceImport(
+    { invoiceNumbers: ['5973'], customerIds: { 'Colleen Baker': '15' }, itemIds: { '1MS': '23', MISC: '5' } },
+    { qboQuery, loadJobberInvoices: async () => [job], fetchImpl: async () => { throw new Error('preview posted'); } }
+  );
+  const blockedRow = (blocked.invoices as Array<{ status: string; reason: string | null; addressSource: string | null; addressWarning: string | null; body: unknown }>)[0];
+  assert.equal(blockedRow.status, 'blocked');
+  assert.equal(blockedRow.body, null);
+  assert.equal(blockedRow.addressSource, 'client_property_ambiguous');
+  assert.match(blockedRow.addressWarning || '', /p1/);
+  assert.match(blockedRow.reason || '', /several properties/);
+
+  const env = {
+    QBO_WRITES_ENABLED: 'true',
+    QBO_WRITE_REALM_ID: '2222222222222222',
+    QBO_PRODUCTION_REALM_ID: '9130349321543166',
+  };
+  let posts = 0;
+  const confirm = await runJobberInvoiceImport(
+    { invoiceNumbers: ['5973'], customerIds: { 'Colleen Baker': '15' }, itemIds: { '1MS': '23', MISC: '5' }, confirm: true, batchId: 'addr-5973', payments: 'none' },
+    {
+      env,
+      productionRealmId: '9130349321543166',
+      accessToken: 'tok',
+      audit: async () => {},
+      qboQuery,
+      loadJobberInvoices: async () => [job],
+      fetchImpl: async () => { posts += 1; throw new Error('invoice was created'); },
+    }
+  );
+  assert.equal(posts, 0);
+  assert.equal(confirm.wrote, false);
+  assert.equal((confirm.invoices as Array<{ status: string }>)[0].status, 'blocked');
+
+  const chosen = await runJobberInvoiceImport(
+    { invoiceNumbers: ['5973'], customerIds: { 'Colleen Baker': '15' }, itemIds: { '1MS': '23', MISC: '5' }, jobsitePropertyId: 'p1' },
+    { qboQuery, loadJobberInvoices: async () => [job], fetchImpl: async () => { throw new Error('preview posted'); } }
+  );
+  const chosenRow = (chosen.invoices as Array<{ status: string; reason: string | null; addressSource: string | null; body: { ShipAddr: { City: string } } }>)[0];
+  assert.equal(chosenRow.status, 'create', chosenRow.reason || '');
+  assert.equal(chosenRow.addressSource, 'client_property');
+  assert.equal(chosenRow.body.ShipAddr.City, 'Ramona');
+});
+
+test('the Jobber tax check includes a negative taxable line, and a negative total is refused', () => {
+  const net = assessImportTax({
+    invoiceLines: [
+      { name: 'Service', amount: 200, itemId: '23', fallbackItemUsed: false },
+      { name: 'Credit', amount: -50, itemId: '5', fallbackItemUsed: false },
+    ],
+    bodyLines: [
+      { amount: 200, taxCode: 'TAX', itemId: '23' },
+      { amount: -50, taxCode: 'TAX', itemId: '5' },
+    ],
+    items: new Map(),
+    jobberTax: 15,
+    rate: 0.1,
+    taxOverride: false,
+    absorbExpectedTax: null,
+  });
+  assert.equal(net.expectedTaxableAmount, 150);
+  assert.equal(net.lines[1].expectedTaxableAmount, -50);
+  assert.equal(net.expectedTax, 15);
+  assert.equal(net.reason, null);
+
+  const skipped = assessImportTax({
+    invoiceLines: [
+      { name: 'Service', amount: 200, itemId: '23', fallbackItemUsed: false },
+      { name: 'Credit', amount: -50, itemId: '5', fallbackItemUsed: false },
+    ],
+    bodyLines: [
+      { amount: 200, taxCode: 'TAX', itemId: '23' },
+      { amount: -50, taxCode: 'TAX', itemId: '5' },
+    ],
+    items: new Map(),
+    jobberTax: 20,
+    rate: 0.1,
+    taxOverride: false,
+    absorbExpectedTax: null,
+  });
+  assert.equal(skipped.expectedTaxableAmount, 150);
+  assert.match(skipped.reason || '', /15/);
+  assert.match(skipped.reason || '', /20/);
+
+  const negative = buildJobberSyncedInvoice({
+    ...invoice,
+    lines: [
+      { name: '1MS', description: null, quantity: 1, unitPrice: 100, taxable: true },
+      { name: 'MISC', description: null, quantity: 1, unitPrice: -300, taxable: true },
+    ],
+    taxAmount: 0,
+    total: -200,
+    paymentsTotal: 0,
+  }, '15', { '1MS': '23', MISC: '5' }, '3', { taxRate: 0.0775 });
+  assert.equal(negative.body, null);
+  assert.match(negative.error || '', /negative/);
+
+  const allowed = buildJobberSyncedInvoice({
+    ...invoice,
+    lines: [
+      { name: '1MS', description: null, quantity: 1, unitPrice: 200, taxable: true },
+      { name: 'MISC', description: 'credit', quantity: 1, unitPrice: -50, taxable: true },
+    ],
+    taxAmount: 15,
+    total: 165,
+    paymentsTotal: 0,
+  }, '15', { '1MS': '23', MISC: '5' }, '3', { taxRate: 0.1 });
+  assert.equal(allowed.error, undefined);
+  const sent = (allowed.body?.Line || []) as Array<{ Amount: number; SalesItemLineDetail: { TaxCodeRef: { value: string } } }>;
+  assert.equal(sent[1].Amount, -50);
+  assert.equal(sent[1].SalesItemLineDetail.TaxCodeRef.value, 'TAX');
+});
+
+test('a missing tax rate warns instead of skipping the pre-create check quietly', () => {
+  const checked = assessImportTax({
+    invoiceLines: [{ name: 'Service', amount: 200, itemId: '23', fallbackItemUsed: false }],
+    bodyLines: [{ amount: 200, taxCode: 'TAX', itemId: '23' }],
+    items: new Map(),
+    jobberTax: 15.5,
+    rate: null,
+    taxOverride: false,
+    absorbExpectedTax: null,
+  });
+  assert.equal(checked.expectedTax, null);
+  assert.equal(checked.reason, null);
+  assert.match(checked.taxRateWarning || '', /could not be read/);
+  assert.match(checked.taxRateWarning || '', /200/);
+  assert.match(checked.taxRateWarning || '', /15\.5/);
+});
+
+test('Service Call lines use item 1010000962 instead of QuickBooks item 3', async () => {
+  assert.equal(qboItemIdForLineName('Service Call'), '1010000962');
+  assert.equal(qboItemIdForLineName('service call'), '1010000962');
+  assert.equal(qboItemIdForLineName('Service Call', { 'Service Call': '3' }), '3');
+  assert.equal(qboItemIdForLineName('Service Call fee'), null);
+  const job: JobberInvoiceForQbo = {
+    ...invoice,
+    invoiceNumber: '6203',
+    lines: [{ name: 'Service Call', description: 'trip', quantity: 1, unitPrice: 95, taxable: false }],
+    taxAmount: 0,
+    total: 95,
+    paymentsTotal: 0,
+  };
+  const queried: string[] = [];
+  const result = await runJobberInvoiceImport(
+    { invoiceNumbers: ['6203'], customerIds: { 'Colleen Baker': '15' } },
+    {
+      qboQuery: async (sql: string) => {
+        queried.push(sql);
+        if (sql.includes('SalesTaxRateList')) return countyCodes;
+        if (sql.includes('DocNumber')) return { QueryResponse: {} };
+        if (sql.includes('Service Call')) return { QueryResponse: { Item: [{ Id: '3', Name: 'Service Call', IncomeAccountRef: { value: '16' } }] } };
+        if (/Item where Id = '1010000962'/.test(sql)) {
+          return { QueryResponse: { Item: [{ Id: '1010000962', Name: 'Service Call', Taxable: false, IncomeAccountRef: { value: '35' } }] } };
+        }
+        if (/Account where Id = '35'/.test(sql)) {
+          return { QueryResponse: { Account: [{ Id: '35', Name: 'Sales', AccountType: 'Income', Classification: 'Revenue' }] } };
+        }
+        return { QueryResponse: {} };
+      },
+      loadJobberInvoices: async () => [job],
+      fetchImpl: async () => { throw new Error('preview posted'); },
+    }
+  );
+  const row = (result.invoices as Array<{ status: string; reason: string | null; body: { Line: Array<{ SalesItemLineDetail: { ItemRef: { value: string } } }> }; lines: Array<{ fallbackItemUsed: boolean }> }>)[0];
+  assert.equal(row.status, 'create', row.reason || '');
+  assert.equal(row.body.Line[0].SalesItemLineDetail.ItemRef.value, '1010000962');
+  assert.equal(row.lines[0].fallbackItemUsed, true);
+  assert.equal(queried.some((sql) => sql.includes("Name = 'Service Call'")), false);
+  assert.equal(queried.some((sql) => /Item where Id = '3'/.test(sql)), false);
+});
+
+test('an expense income account is refused except absorb item 1715 on a negative line', async () => {
+  const qboQuery = async (sql: string) => {
+    if (sql.includes('SalesTaxRateList')) return countyCodes;
+    if (sql.includes('DocNumber')) return { QueryResponse: {} };
+    if (/Item where Id = '3'/.test(sql)) {
+      return { QueryResponse: { Item: [{ Id: '3', Name: 'Shop Supplies', IncomeAccountRef: { value: '16' } }] } };
+    }
+    if (/Item where Id = '23'/.test(sql)) {
+      return { QueryResponse: { Item: [{ Id: '23', Name: '1MS', Taxable: true, IncomeAccountRef: { value: '35' } }] } };
+    }
+    if (/Item where Id = '1715'/.test(sql)) {
+      return { QueryResponse: { Item: [{ Id: '1715', Name: 'Sales tax absorbed by SCWS', Taxable: false, IncomeAccountRef: { value: '16' } }] } };
+    }
+    if (/Account where Id = '16'/.test(sql)) {
+      return { QueryResponse: { Account: [{ Id: '16', Name: 'Job Expenses', AccountType: 'Expense', Classification: 'Expense' }] } };
+    }
+    if (/Account where Id = '35'/.test(sql)) {
+      return { QueryResponse: { Account: [{ Id: '35', Name: 'Sales', AccountType: 'Income', Classification: 'Revenue' }] } };
+    }
+    return { QueryResponse: {} };
+  };
+  const blocked = await runJobberInvoiceImport(
+    { invoiceNumbers: ['6204'], customerIds: { 'Colleen Baker': '15' }, itemIds: { 'Shop Supplies': '3' } },
+    {
+      qboQuery,
+      loadJobberInvoices: async () => [{
+        ...invoice,
+        invoiceNumber: '6204',
+        lines: [{ name: 'Shop Supplies', description: null, quantity: 1, unitPrice: 40, taxable: false }],
+        taxAmount: 0,
+        total: 40,
+        paymentsTotal: 0,
+      }],
+      fetchImpl: async () => { throw new Error('preview posted'); },
+    }
+  );
+  const blockedRow = (blocked.invoices as Array<{ status: string; reason: string | null; body: unknown }>)[0];
+  assert.equal(blockedRow.status, 'blocked');
+  assert.equal(blockedRow.body, null);
+  assert.match(blockedRow.reason || '', /item 3/);
+  assert.match(blockedRow.reason || '', /expense account 16/);
+  assert.match(blockedRow.reason || '', /1715/);
+
+  const env = {
+    QBO_WRITES_ENABLED: 'true',
+    QBO_WRITE_REALM_ID: '2222222222222222',
+    QBO_PRODUCTION_REALM_ID: '9130349321543166',
+  };
+  let posts = 0;
+  const confirm = await runJobberInvoiceImport(
+    { invoiceNumbers: ['6204'], customerIds: { 'Colleen Baker': '15' }, itemIds: { 'Shop Supplies': '3' }, confirm: true, batchId: 'expense-6204', payments: 'none' },
+    {
+      env,
+      productionRealmId: '9130349321543166',
+      accessToken: 'tok',
+      audit: async () => {},
+      qboQuery,
+      loadJobberInvoices: async () => [{
+        ...invoice,
+        invoiceNumber: '6204',
+        lines: [{ name: 'Shop Supplies', description: null, quantity: 1, unitPrice: 40, taxable: false }],
+        taxAmount: 0,
+        total: 40,
+        paymentsTotal: 0,
+      }],
+      fetchImpl: async () => { posts += 1; throw new Error('invoice was created'); },
+    }
+  );
+  assert.equal(posts, 0);
+  assert.equal(confirm.wrote, false);
+
+  const allowed = await runJobberInvoiceImport(
+    { invoiceNumbers: ['6205'], customerIds: { 'Colleen Baker': '15' }, itemIds: { '1MS': '23', Absorb: '1715' } },
+    {
+      qboQuery,
+      loadJobberInvoices: async () => [{
+        ...invoice,
+        invoiceNumber: '6205',
+        lines: [
+          { name: '1MS', description: 'service', quantity: 1, unitPrice: 200, taxable: false },
+          { name: 'Absorb', description: 'credit', quantity: 1, unitPrice: -10, taxable: false },
+        ],
+        taxAmount: 0,
+        total: 190,
+        paymentsTotal: 0,
+      }],
+      fetchImpl: async () => { throw new Error('preview posted'); },
+    }
+  );
+  const allowedRow = (allowed.invoices as Array<{ status: string; reason: string | null; body: { Line: Array<{ Amount: number; SalesItemLineDetail: { ItemRef: { value: string } } }> } }>)[0];
+  assert.equal(allowedRow.status, 'create', allowedRow.reason || '');
+  assert.equal(allowedRow.body.Line[1].SalesItemLineDetail.ItemRef.value, '1715');
+  assert.equal(allowedRow.body.Line[1].Amount, -10);
+
+  const positive = await runJobberInvoiceImport(
+    { invoiceNumbers: ['6206'], customerIds: { 'Colleen Baker': '15' }, itemIds: { Absorb: '1715' } },
+    {
+      qboQuery,
+      loadJobberInvoices: async () => [{
+        ...invoice,
+        invoiceNumber: '6206',
+        lines: [{ name: 'Absorb', description: null, quantity: 1, unitPrice: 10, taxable: false }],
+        taxAmount: 0,
+        total: 10,
+        paymentsTotal: 0,
+      }],
+      fetchImpl: async () => { throw new Error('preview posted'); },
+    }
+  );
+  const positiveRow = (positive.invoices as Array<{ status: string; reason: string | null; body: unknown }>)[0];
+  assert.equal(positiveRow.status, 'blocked');
+  assert.equal(positiveRow.body, null);
+  assert.match(positiveRow.reason || '', /1715/);
+  assert.match(positiveRow.reason || '', /negative line/);
 });
