@@ -127,6 +127,8 @@ export type JobberInvoiceForQbo = {
   city: string | null;
   address?: JobberPropertyAddress | null;
   addressConflict?: string | null;
+  /** Where the jobsite address came from when the invoice has no job, or from the job. */
+  addressSource?: 'job' | 'client-property' | 'billing' | null;
   lines: Array<{ id?: string | null; name: string; description: string | null; quantity: number; unitPrice: number; taxable: boolean }>;
   total: number;
   taxAmount: number;
@@ -154,6 +156,8 @@ export type ImportInvoicePlan = {
   customerName: string;
   customerId: string | null;
   city: string | null;
+  /** job, client-property, or billing. Null when no address was found. */
+  addressSource?: 'job' | 'client-property' | 'billing' | null;
   total: number;
   taxAmount: number;
   paymentsTotal: number;
@@ -454,7 +458,7 @@ export function missingJobsiteAddressReason(address: JobberPropertyAddress | nul
   if (!address?.postalCode?.trim()) missing.push('postal code');
   if (!missing.length) return null;
   const what = address ? `is missing ${missing.join(', ')}` : 'is missing';
-  return `Jobber property address ${what}, so QuickBooks would tax the Anza shop instead of the jobsite.`;
+  return `No job, client property, or billing address ${what}, so QuickBooks would tax the Anza shop instead of the jobsite.`;
 }
 
 function placeKey(address: JobberPropertyAddress): string {
@@ -462,6 +466,33 @@ function placeKey(address: JobberPropertyAddress): string {
   const city = (address.city || '').trim().toLowerCase();
   const zip = (address.postalCode || '').trim().slice(0, 5);
   return `${street}|${city}|${zip}`;
+}
+
+export type JobsiteSource = 'job' | 'client-property' | 'billing';
+
+/**
+ * Jobsite for tax and ship-to. A job property wins. With no job, use the client
+ * property (the billing property when several differ), then the client billing address.
+ */
+export function resolveInvoiceJobsite(input: {
+  jobAddresses: Array<JobberPropertyAddress | null | undefined>;
+  clientProperties?: Array<{ address: JobberPropertyAddress | null; billing?: boolean }>;
+  billingAddress?: JobberPropertyAddress | null;
+}): { address: JobberPropertyAddress | null; conflict: string | null; source: JobsiteSource | null } {
+  const jobs = input.jobAddresses.filter((address): address is JobberPropertyAddress => Boolean(address && (address.line1 || address.city || address.postalCode)));
+  if (jobs.length) {
+    const resolved = resolveJobProperties(jobs);
+    return { address: resolved.address, conflict: resolved.conflict, source: 'job' };
+  }
+  const properties = (input.clientProperties || []).filter((property) => property.address && (property.address.line1 || property.address.city || property.address.postalCode));
+  if (properties.length) {
+    const flagged = properties.filter((property) => property.billing);
+    const chosen = flagged.length === 1 ? { address: flagged[0].address, conflict: null } : resolveJobProperties(properties.map((property) => property.address));
+    return { address: chosen.address, conflict: chosen.conflict, source: 'client-property' };
+  }
+  const billing = input.billingAddress && (input.billingAddress.line1 || input.billingAddress.city || input.billingAddress.postalCode) ? input.billingAddress : null;
+  if (billing) return { address: billing, conflict: null, source: 'billing' };
+  return { address: null, conflict: null, source: null };
 }
 
 /** One jobsite. Different streets, cities, or ZIPs are a conflict instead of the first address. */
@@ -1099,6 +1130,7 @@ export function classifyJobberInvoice(
     customerName: invoice.clientName,
     customerId,
     city: invoice.city,
+    addressSource: invoice.addressSource ?? null,
     total: invoice.total,
     taxAmount: invoice.taxAmount,
     paymentsTotal: invoice.paymentsTotal,
@@ -1823,11 +1855,24 @@ function propertyAddress(raw: Record<string, unknown> | null | undefined): Jobbe
   return address;
 }
 
-function jobProperty(node: Record<string, any>): { city: string | null; address: JobberPropertyAddress | null; addressConflict: string | null } {
+function clientPropertyList(client: Record<string, any> | null | undefined): Array<{ address: JobberPropertyAddress | null; billing: boolean }> {
+  const raw = client?.properties;
+  const list = Array.isArray(raw) ? raw : raw?.nodes || [];
+  return list.map((property: { isBillingAddress?: boolean; address?: Record<string, unknown> }) => ({
+    address: propertyAddress(property?.address),
+    billing: property?.isBillingAddress === true,
+  }));
+}
+
+function jobProperty(node: Record<string, any>): { city: string | null; address: JobberPropertyAddress | null; addressConflict: string | null; addressSource: JobsiteSource | null } {
   const jobs = node.jobs?.nodes || [];
-  const addresses = jobs.map((job: { property?: { address?: Record<string, unknown> } }) => propertyAddress(job?.property?.address));
-  const resolved = resolveJobProperties(addresses);
-  return { city: resolved.address?.city || null, address: resolved.address, addressConflict: resolved.conflict };
+  const jobAddresses = jobs.map((job: { property?: { address?: Record<string, unknown> } }) => propertyAddress(job?.property?.address));
+  const resolved = resolveInvoiceJobsite({
+    jobAddresses,
+    clientProperties: clientPropertyList(node.client),
+    billingAddress: propertyAddress(node.client?.billingAddress),
+  });
+  return { city: resolved.address?.city || null, address: resolved.address, addressConflict: resolved.conflict, addressSource: resolved.source };
 }
 
 function rateIdsFromTaxCode(row: Record<string, unknown>): string[] | null {
@@ -1931,7 +1976,11 @@ async function loadJobberInvoices(numbers: string[], deps: QboWriteDeps): Promis
             invoiceNumber issuedDate dueDate message
             amounts { subtotal discountAmount total taxAmount paymentsTotal }
             paymentRecords(first: 20) { nodes { id amount entryDate adjustmentType } }
-            client { name }
+            client {
+              name
+              billingAddress { street street1 street2 city province postalCode country }
+              properties { id isBillingAddress address { street street1 street2 city province postalCode country } }
+            }
             jobs(first: 3) { nodes { property { address { street street1 street2 city province postalCode country } } } }
             lineItems(first: 40) { nodes { id name description quantity unitPrice taxable } }
           }
@@ -1954,6 +2003,7 @@ async function loadJobberInvoices(numbers: string[], deps: QboWriteDeps): Promis
       city: property.city,
       address: property.address,
       addressConflict: property.addressConflict,
+      addressSource: property.addressSource,
       total: Number(match.amounts?.total || 0),
       taxAmount: Number(match.amounts?.taxAmount || 0),
       paymentsTotal: Number(match.amounts?.paymentsTotal || 0),

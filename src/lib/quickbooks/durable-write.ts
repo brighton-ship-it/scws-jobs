@@ -20,6 +20,7 @@ import {
   confirmRequested,
   idempotencyPayload,
   inspectSavedInvoiceTax,
+  inspectSavedInvoiceTotals,
   inspectSavedLineTax,
   parseBatchId,
   resolveRequestId,
@@ -721,7 +722,9 @@ export async function runQboPlan(plan: QboPlan, args: Record<string, unknown>, d
       ? inspectSavedInvoiceTax(posted.json, plan.expectSavedTax, priorState)
       : plan.expectLineTax
         ? inspectSavedLineTax(posted.json, plan.expectLineTax, priorState)
-        : null;
+        : plan.expectInvoiceTotals
+          ? inspectSavedInvoiceTotals(posted.json, plan.expectInvoiceTotals, priorState)
+          : null;
   const taxCodeChanged = savedTax ? null : taxCodeChangeOf(plan, posted.json, body);
   const heldBad = savedTax && !savedTax.ok ? savedTax : null;
   const changedText = heldBad

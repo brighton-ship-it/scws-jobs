@@ -86,3 +86,34 @@ export async function checkSetLineTax(args: Record<string, unknown>, deps: QboWr
   if (taxCode == null || String(taxCode).trim() === '') return { ok: false, error: `Invoice ${id} has no TxnTaxCodeRef to keep.` };
   return { ok: true, invoice };
 }
+
+/** Read the live invoice before a line update so a missing lineId is refused in preview and confirm. */
+export async function checkInvoiceLineUpdate(args: Record<string, unknown>, deps: QboWriteDeps = {}): Promise<SetLineTaxCheck> {
+  const id = typeof args.id === 'string' ? args.id.trim() : '';
+  const syncToken = typeof args.syncToken === 'string' ? args.syncToken.trim() : '';
+  if (!/^\d+$/.test(id)) return { ok: false, error: 'id must be a QuickBooks invoice id.' };
+  if (!syncToken) return { ok: false, error: 'An invoice line update needs syncToken: the SyncToken you read.' };
+  if (args.expectedTotal === undefined || args.expectedTotal === null || args.expectedTotal === '') {
+    return { ok: false, error: 'An invoice line update requires expectedTotal.' };
+  }
+  if (args.expectedTotalTax === undefined || args.expectedTotalTax === null || args.expectedTotalTax === '') {
+    return { ok: false, error: 'An invoice line update requires expectedTotalTax. 0 is allowed.' };
+  }
+  const query = deps.qboQuery || ((sql: string) => writeRealmQuery(sql, deps));
+  const invoice = rows(await query(`select * from Invoice where Id = '${id}'`), 'Invoice').find((row) => String(row?.Id) === id);
+  if (!invoice) return { ok: false, error: `Invoice ${id} was not found in QuickBooks.` };
+  if (String(invoice.SyncToken ?? '') !== syncToken) {
+    return { ok: false, error: `Invoice ${id} has SyncToken ${String(invoice.SyncToken ?? 'none')} in QuickBooks, not ${syncToken}. Re-read it before changing it.` };
+  }
+  const lines = Array.isArray(invoice.Line) ? invoice.Line : [];
+  const requested = Array.isArray(args.lines) ? args.lines : [];
+  for (const row of requested) {
+    const lineId = row && typeof row === 'object' ? String((row as { lineId?: unknown }).lineId ?? '').trim() : '';
+    if (!lineId) continue;
+    const line = lines.find((item: any) => String(item?.Id ?? '') === lineId && item?.DetailType === 'SalesItemLineDetail');
+    if (!line) return { ok: false, error: `Invoice ${id} has no line ${lineId}.` };
+  }
+  const taxCode = invoice.TxnTaxDetail?.TxnTaxCodeRef?.value;
+  if (taxCode == null || String(taxCode).trim() === '') return { ok: false, error: `Invoice ${id} has no TxnTaxCodeRef to keep.` };
+  return { ok: true, invoice };
+}

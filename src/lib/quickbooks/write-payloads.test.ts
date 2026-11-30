@@ -15,6 +15,7 @@ import {
   retaxInvoiceBody,
   savedTaxCode,
   inspectSavedInvoiceTax,
+  inspectSavedInvoiceTotals,
   inspectSavedLineTax,
 } from './write-payloads.ts';
 
@@ -456,10 +457,100 @@ test('setLineTaxCodes resends invoice 39354 with lines 1 and 3 NON, code 23, and
     Invoice: { ...prior, SyncToken: '5', TotalAmt: 54100, Line: savedLines, TxnTaxDetail: { TxnTaxCodeRef: { value: '23' }, UseAutomatedSalesTax: false, TotalTax: 0 } },
   }, { totalTax: 0, lines: [{ lineId: '1', taxCode: 'NON' }, { lineId: '3', taxCode: 'NON' }] }, prior);
   assert.equal(ok.ok, true, ok.reasons.join(' '));
-  const missed = inspectSavedLineTax({
+  const missedTax = inspectSavedLineTax({
     Invoice: { ...prior, SyncToken: '5', Line: savedLines, TxnTaxDetail: { TxnTaxCodeRef: { value: '23' }, TotalTax: 193.75, TaxReviewStatus: 'AST_TAX_OVERRIDE' } },
   }, { totalTax: 0, lines: [{ lineId: '1', taxCode: 'NON' }, { lineId: '3', taxCode: 'NON' }] }, prior);
+  assert.equal(missedTax.ok, false);
+  assert.match(missedTax.reasons.join(' '), /AST_TAX_OVERRIDE/);
+  assert.match(missedTax.reasons.join(' '), /193\.75/);
+
+  const created = buildInvoice({
+    customerId: '15',
+    lines: [
+      { amount: 200, itemId: '23', description: 'Service' },
+      { amount: -50, itemId: '526', description: 'Sales Discount' },
+    ],
+  });
+  const createdLines = created.body?.Line as Array<{ Amount: number }>;
+  assert.equal(createdLines[1].Amount, -50);
+  assert.equal(created.action, 'create');
+});
+
+const invoice35369 = {
+  Id: '35369',
+  SyncToken: '2',
+  TxnTaxDetail: { TxnTaxCodeRef: { value: '23' }, UseAutomatedSalesTax: false, TotalTax: 0 },
+  Line: [
+    { Id: '1', LineNum: 1, Description: 'Splice', Amount: 1200, DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '30' }, Qty: 1, UnitPrice: 1200, TaxCodeRef: { value: 'NON' } } },
+    { Id: '2', LineNum: 2, Description: 'Other', Amount: 2011.51, DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '23' }, Qty: 1, UnitPrice: 2011.51, TaxCodeRef: { value: 'NON' } } },
+  ],
+};
+
+const invoice35543 = {
+  Id: '35543',
+  SyncToken: '1',
+  TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, UseAutomatedSalesTax: false, TotalTax: 0 },
+  Line: [
+    { Id: '1', LineNum: 1, Description: 'Service', Amount: 1315.06, DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '23' }, Qty: 1, UnitPrice: 1315.06, TaxCodeRef: { value: 'NON' } } },
+  ],
+};
+
+test('invoice 35369 changes the splice line and adds a Sales Discount, totaling 1085.78', () => {
+  const plan = buildInvoice({
+    id: '35369',
+    syncToken: '2',
+    liveInvoice: invoice35369,
+    expectedTotal: 1085.78,
+    expectedTotalTax: 0,
+    lines: [
+      { lineId: '1', amount: 148.54, itemId: '30', description: 'Splice' },
+      { amount: -1074.27, itemId: '526', description: 'Sales Discount', taxCode: 'NON' },
+    ],
+  });
+  const body = plan.body as any;
+  assert.equal(body.sparse, true);
+  assert.equal(body.SyncToken, '2');
+  assert.deepEqual(body.TxnTaxDetail, { TxnTaxCodeRef: { value: '23' }, UseAutomatedSalesTax: false });
+  assert.deepEqual(body.Line.map((line: any) => [line.Description, line.Amount]), [
+    ['Splice', 148.54],
+    ['Other', 2011.51],
+    ['Sales Discount', -1074.27],
+  ]);
+  assert.equal(Math.round(body.Line.reduce((sum: number, line: { Amount: number }) => sum + line.Amount, 0) * 100) / 100, 1085.78);
+  assert.deepEqual(plan.expectInvoiceTotals, { totalTax: 0, totalAmt: 1085.78 });
+  const saved = inspectSavedInvoiceTotals({
+    Invoice: { ...invoice35369, SyncToken: '3', TotalAmt: 1085.78, TxnTaxDetail: { TxnTaxCodeRef: { value: '23' }, UseAutomatedSalesTax: false, TotalTax: 0 } },
+  }, { totalTax: 0, totalAmt: 1085.78 }, invoice35369);
+  assert.equal(saved.ok, true, saved.reasons.join(' '));
+});
+
+test('invoice 35543 adds a taxable MISC credit and a Sales Discount, totaling 682.06', () => {
+  const plan = buildInvoice({
+    id: '35543',
+    syncToken: '1',
+    liveInvoice: invoice35543,
+    expectedTotal: 682.06,
+    expectedTotalTax: 0,
+    lines: [
+      { amount: -433, itemId: '5', description: 'MISC', taxCode: 'TAX' },
+      { amount: -200, itemId: '526', description: 'Sales Discount', taxCode: 'NON' },
+    ],
+  });
+  const body = plan.body as any;
+  assert.equal(body.sparse, true);
+  assert.equal(body.SyncToken, '1');
+  assert.equal(body.TxnTaxDetail.TxnTaxCodeRef.value, '3');
+  assert.equal(body.TxnTaxDetail.UseAutomatedSalesTax, false);
+  assert.deepEqual(body.Line.map((line: any) => [line.Description, line.Amount, line.SalesItemLineDetail?.TaxCodeRef?.value]), [
+    ['Service', 1315.06, 'NON'],
+    ['MISC', -433, 'TAX'],
+    ['Sales Discount', -200, 'NON'],
+  ]);
+  assert.equal(Math.round(body.Line.reduce((sum: number, line: { Amount: number }) => sum + line.Amount, 0) * 100) / 100, 682.06);
+  const missed = inspectSavedInvoiceTotals({
+    Invoice: { ...invoice35543, TotalAmt: 700, TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, TotalTax: 0 } },
+  }, { totalTax: 0, totalAmt: 682.06 }, invoice35543);
   assert.equal(missed.ok, false);
-  assert.match(missed.reasons.join(' '), /AST_TAX_OVERRIDE/);
-  assert.match(missed.reasons.join(' '), /193\.75/);
+  assert.equal(missed.status, 'tax_mismatch');
+  assert.match(missed.reasons.join(' '), /682\.06/);
 });

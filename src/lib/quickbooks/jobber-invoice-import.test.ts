@@ -16,6 +16,7 @@ import {
   fallbackItemId,
   qboItemIdForLineName,
   resolveJobProperties,
+  resolveInvoiceJobsite,
   runJobberInvoiceImport,
   sliceInvoiceChunk,
   verifyCountyRateIds,
@@ -1902,4 +1903,57 @@ test('confirm refuses a computed tax mismatch before creating the invoice', asyn
   assert.equal(row.expectedTax, 77.5);
   assert.match(row.reason || '', /77\.5/);
   assert.match(row.reason || '', /50/);
+});
+
+test('invoices 5973, 6014, and 6104 use a client property or billing address when no job is attached', async () => {
+  const ramona = { line1: '420 Pile Street', line2: null, city: 'Ramona', province: 'CA', postalCode: '92065', country: 'US' };
+  const hemet = { line1: '100 Main St', line2: null, city: 'Hemet', province: 'CA', postalCode: '92543', country: 'US' };
+  const jobSite = { line1: '9 Job St', line2: null, city: 'Anza', province: 'CA', postalCode: '92539', country: 'US' };
+  const propertyOnly = resolveInvoiceJobsite({ jobAddresses: [], clientProperties: [{ address: ramona }] });
+  assert.equal(propertyOnly.source, 'client-property');
+  assert.equal(propertyOnly.address?.city, 'Ramona');
+  const billingOnly = resolveInvoiceJobsite({ jobAddresses: [], clientProperties: [], billingAddress: hemet });
+  assert.equal(billingOnly.source, 'billing');
+  assert.equal(billingOnly.address?.city, 'Hemet');
+  const fromJob = resolveInvoiceJobsite({ jobAddresses: [jobSite], clientProperties: [{ address: ramona }], billingAddress: hemet });
+  assert.equal(fromJob.source, 'job');
+  assert.equal(fromJob.address?.city, 'Anza');
+
+  const cases = [
+    { number: '5973', address: ramona, addressSource: 'client-property' as const, city: 'Ramona', taxCode: '3' },
+    { number: '6014', address: hemet, addressSource: 'billing' as const, city: 'Hemet', taxCode: '23' },
+    { number: '6104', address: jobSite, addressSource: 'job' as const, city: 'Anza', taxCode: '23' },
+  ];
+  const result = await runJobberInvoiceImport(
+    { invoiceNumbers: cases.map((row) => row.number), customerIds: { 'Colleen Baker': '15' }, itemIds: { '1MS': '23', MISC: '5' } },
+    {
+      qboQuery: async (sql: string) => {
+        if (sql.includes('SalesTaxRateList')) return countyCodes;
+        if (sql.includes('DocNumber')) return { QueryResponse: {} };
+        if (/Item where Id/.test(sql)) {
+          const id = sql.match(/Id = '(\d+)'/)?.[1] || '0';
+          return { QueryResponse: { Item: [{ Id: id, Taxable: true, TaxClassificationRef: { value: 'EUC-99990202-V1-00020000' } }] } };
+        }
+        return { QueryResponse: {} };
+      },
+      loadJobberInvoices: async () => cases.map((row) => ({
+        ...invoice,
+        invoiceNumber: row.number,
+        city: row.city,
+        address: row.address,
+        addressSource: row.addressSource,
+        taxAmount: 2.95,
+        paymentsTotal: 0,
+      })),
+      fetchImpl: async () => { throw new Error('preview posted'); },
+    }
+  );
+  const rows = result.invoices as Array<{ invoiceNumber: string; status: string; reason: string | null; addressSource: string | null; body: { ShipAddr: { City: string }; TxnTaxDetail: { TxnTaxCodeRef: { value: string } } } }>;
+  for (const expected of cases) {
+    const row = rows.find((item) => item.invoiceNumber === expected.number);
+    assert.equal(row?.status, 'create', row?.reason || expected.number);
+    assert.equal(row?.addressSource, expected.addressSource);
+    assert.equal(row?.body.ShipAddr.City, expected.city);
+    assert.equal(row?.body.TxnTaxDetail.TxnTaxCodeRef.value, expected.taxCode);
+  }
 });

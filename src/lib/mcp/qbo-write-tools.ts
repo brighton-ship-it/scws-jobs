@@ -5,7 +5,7 @@
 import type { McpToolDefinition, McpToolResult } from './protocol.ts';
 import { runRelinkDeposit } from '../quickbooks/deposit-relink.ts';
 import { runQboWrite, writeRealmQuery, type QboWriteDeps } from '../quickbooks/durable-write.ts';
-import { checkInvoiceRetax, checkSetLineTax } from '../quickbooks/invoice-retax.ts';
+import { checkInvoiceLineUpdate, checkInvoiceRetax, checkSetLineTax } from '../quickbooks/invoice-retax.ts';
 import { checkItemTaxCategory } from '../quickbooks/item-tax-category.ts';
 import { runJobberInvoiceImport } from '../quickbooks/jobber-invoice-import.ts';
 import { runBatchRevert } from '../quickbooks/revert-batch.ts';
@@ -126,7 +126,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
   ),
   tool(
     'qbo_invoice',
-    'Create or update a QuickBooks invoice, including a DocNumber backfill when Jobber sync missed one. Preview is the default and returns the exact Invoice body. confirm:true posts to whatever environment the env vars select. Never sets EmailStatus and never sends the invoice. Pass id to update. totalTax with txnTaxCodeId and syncToken (update only, no lines) sparse-sets a tax override on TxnTaxDetail; confirm reads the invoice first so prior_state is audited and qbo_revert_batch restores the old tax, and refuses when the live SyncToken is not the one passed. retaxLineIds re-saves the live lines so QuickBooks recomputes tax with no override. setLineTaxCodes is a sparse update of an existing invoice: the full Line array is resent with TaxCodeRef changed only on the named lines, TxnTaxCodeRef stays, UseAutomatedSalesTax false stays when the invoice was saved that way, and BillAddr, ShipAddr, the customer, dates, and amounts stay. expectedTotalTax is the TotalTax to verify after the save and may be 0. Preview refuses a line id that is not on the invoice. After the write, a changed tax code, AST_TAX_OVERRIDE, a changed line amount or item, a missing requested tax code, or a TotalTax that is not the expected value returns ok:false and an audit row. After a totalTax or retaxLineIds write the saved invoice is checked: header TxnTaxCodeRef, the county rate that code must carry (4 San Diego, 25 Riverside, the other absent), and for retax NetAmountTaxable equal to the TAX lines. A difference returns ok:false with status tax_code_changed and taxCodeChanged reasons (the write did happen; read it back), and the audit row gets status tax_code_changed (still revertible). retaxLineIds refuses an invoice with any line other than sales and subtotal lines. cdtfaVerified with shipAddr and/or shipFromAddr (full postal address, no coordinates in the lines), or with reuseLiveAddress: true, sets TxnTaxDetail.UseAutomatedSalesTax false plus TxnTaxCodeRef to expectedTaxCodeId, so a Temecula mailing city cannot replace unincorporated Riverside code 23 with city code 29. reuseLiveAddress resends ShipAddr and ShipFromAddr exactly as read, so the address the customer sees does not change. Lines are not sent. Optional totalTax is an explicit amount on that same payload. The saved invoice must have that code, expectedTaxRateIds and no others, expectedTotalTax, no AST_TAX_OVERRIDE, and the same lines, or the result is ok:false with status tax_code_changed or tax_mismatch. Does not delete.',
+    'Create or update a QuickBooks invoice, including a DocNumber backfill when Jobber sync missed one. Preview is the default and returns the exact Invoice body. confirm:true posts to whatever environment the env vars select. Never sets EmailStatus and never sends the invoice. Pass id to update. Line amounts may be negative for a discount or credit, on create and on update. A line update stays sparse, keeps the saved tax code and UseAutomatedSalesTax, and requires syncToken, expectedTotal, and expectedTotalTax. Confirm checks the saved tax and total and audits the write. totalTax with txnTaxCodeId and syncToken (update only, no lines) sparse-sets a tax override on TxnTaxDetail; confirm reads the invoice first so prior_state is audited and qbo_revert_batch restores the old tax, and refuses when the live SyncToken is not the one passed. retaxLineIds re-saves the live lines so QuickBooks recomputes tax with no override. setLineTaxCodes is a sparse update of an existing invoice: the full Line array is resent with TaxCodeRef changed only on the named lines, TxnTaxCodeRef stays, UseAutomatedSalesTax false stays when the invoice was saved that way, and BillAddr, ShipAddr, the customer, dates, and amounts stay. expectedTotalTax is the TotalTax to verify after the save and may be 0. Preview refuses a line id that is not on the invoice. After the write, a changed tax code, AST_TAX_OVERRIDE, a changed line amount or item, a missing requested tax code, or a TotalTax that is not the expected value returns ok:false and an audit row. After a totalTax or retaxLineIds write the saved invoice is checked: header TxnTaxCodeRef, the county rate that code must carry (4 San Diego, 25 Riverside, the other absent), and for retax NetAmountTaxable equal to the TAX lines. A difference returns ok:false with status tax_code_changed and taxCodeChanged reasons (the write did happen; read it back), and the audit row gets status tax_code_changed (still revertible). retaxLineIds refuses an invoice with any line other than sales and subtotal lines. cdtfaVerified with shipAddr and/or shipFromAddr (full postal address, no coordinates in the lines), or with reuseLiveAddress: true, sets TxnTaxDetail.UseAutomatedSalesTax false plus TxnTaxCodeRef to expectedTaxCodeId, so a Temecula mailing city cannot replace unincorporated Riverside code 23 with city code 29. reuseLiveAddress resends ShipAddr and ShipFromAddr exactly as read, so the address the customer sees does not change. Lines are not sent. Optional totalTax is an explicit amount on that same payload. The saved invoice must have that code, expectedTaxRateIds and no others, expectedTotalTax, no AST_TAX_OVERRIDE, and the same lines, or the result is ok:false with status tax_code_changed or tax_mismatch. Does not delete.',
     {
       customerId: { type: 'string' },
       txnDate: { type: 'string' },
@@ -192,7 +192,8 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
       },
       expectedTaxCodeId: { type: 'string', description: 'TaxCode the saved invoice must keep, for example 23 for unincorporated Riverside. Required with cdtfaVerified.' },
       expectedTaxRateIds: { type: 'array', items: { type: 'string' }, description: 'TaxRate ids that must be on the saved invoice and no others. Unincorporated Riverside is ["3","25","9"]. Rate 13 (Temecula city) fails the check.' },
-      expectedTotalTax: { type: 'number', description: 'TotalTax the saved invoice must match, within one cent. 0 is allowed on setLineTaxCodes. 193.75 is 7.75 percent of a 2500 taxable amount (invoice total 34693.75 when the pre-tax total is 34500).' },
+      expectedTotal: { type: 'number', description: 'Invoice TotalAmt the saved line update must match, within one cent. The sales line sum plus expectedTotalTax must equal this.' },
+      expectedTotalTax: { type: 'number', description: 'TotalTax the saved invoice must match, within one cent. 0 is allowed on setLineTaxCodes and on a line update. 193.75 is 7.75 percent of a 2500 taxable amount (invoice total 34693.75 when the pre-tax total is 34500).' },
       lines: {
         type: 'array',
         maxItems: 50,
@@ -201,11 +202,13 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
           additionalProperties: false,
           required: ['amount', 'itemId'],
           properties: {
-            amount: { type: 'number' },
+            amount: { type: 'number', description: 'May be negative for a discount or credit line.' },
             itemId: { type: 'string' },
             description: { type: 'string' },
             quantity: { type: 'number' },
             unitPrice: { type: 'number' },
+            lineId: { type: 'string', description: 'On an update, the existing sales line to change. Omit to add a line.' },
+            taxCode: { type: 'string', enum: ['TAX', 'NON'] },
           },
         },
       },
@@ -441,6 +444,14 @@ export async function callQboWriteTool(
       return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
     }
     args = { ...args, liveInvoice: invoice };
+  }
+  if (name === 'qbo_invoice' && args.id && Array.isArray(args.lines) && args.lines.length && !Array.isArray(args.setLineTaxCodes) && !Array.isArray(args.retaxLineIds)) {
+    const checked = await checkInvoiceLineUpdate(args, deps);
+    if (!checked.ok) {
+      const refused = { ok: false, dryRun: true, wrote: false, refused: true, error: checked.error };
+      return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
+    }
+    args = { ...args, liveInvoice: checked.invoice };
   }
   if (name === 'qbo_invoice' && Array.isArray(args.setLineTaxCodes)) {
     const checked = await checkSetLineTax(args, deps);
