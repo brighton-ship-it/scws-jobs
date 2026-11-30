@@ -65,13 +65,14 @@ function ptDay(date: Date): string {
   return date.toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' });
 }
 
-/** A non-all-day visit scheduled today whose arrival window has already ended, and no later window still open today. */
+/** An incomplete visit scheduled today whose arrival window has already ended, and no later incomplete window still open today. A finished visit is not late. */
 export function bookedWindowPassedToday(
-  visits: Array<{ startAt: string; endAt?: string | null; allDay?: boolean }>,
+  visits: Array<{ startAt: string; endAt?: string | null; allDay?: boolean; completed?: boolean }>,
   now: Date,
 ): boolean {
   const today = ptDay(now);
   const todays = visits.filter((visit) => {
+    if (visit.completed) return false;
     const start = Date.parse(visit.startAt);
     return Number.isFinite(start) && ptDay(new Date(start)) === today;
   });
@@ -117,6 +118,27 @@ export function etaCallbackOwner(workText: string | null | undefined): { name: s
 export function taskAssigneeEmail(input: { late: boolean; workText?: string | null; ordinaryEmail?: string }): string {
   if (!input.late) return input.ordinaryEmail || 'travis@scwellservice.com';
   return etaCallbackOwner(input.workText).email;
+}
+
+/**
+ * Late-tech app task. Email match, then name match. If neither user exists,
+ * the task stays unassigned and the title names Brian or Damian. Never Travis.
+ */
+export function etaTaskPlan(input: {
+  owner: { name: string; email: string };
+  customerLabel: string;
+  userIdByEmail: string | null;
+  userIdByName: string | null;
+}): { assignedTo: string | null; title: string; forWhom: string } {
+  const assignedTo = input.userIdByEmail || input.userIdByName || null;
+  if (assignedTo) {
+    return { assignedTo, title: `URGENT ETA: ${input.customerLabel}`, forWhom: input.owner.name };
+  }
+  return {
+    assignedTo: null,
+    title: `URGENT ETA for ${input.owner.name}: ${input.customerLabel}`,
+    forWhom: `${input.owner.name} (no app user yet; do not assign to Travis)`,
+  };
 }
 
 /** Office callback reason. Does not name a clock time and does not set an emergency flag. */

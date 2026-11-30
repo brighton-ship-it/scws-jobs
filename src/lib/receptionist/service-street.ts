@@ -24,8 +24,10 @@ const CLIP = new Set([
 export type ServiceStreet = {
   houseNumber: string;
   streetName: string;
-  /** House number plus the street words, without a trailing city. */
+  /** House number, fraction, and street words. The unit is not dropped. */
   streetLine: string;
+  /** Apt / unit clause, also kept so a correction does not lose it. */
+  street2: string | null;
   /** House number plus the distinctive street words. Hwy and Highway match. */
   streetKey: string;
 };
@@ -79,10 +81,17 @@ function streetKey(houseNumber: string, rest: string[]): string {
 
 const NOT_A_STREET = /\b(?:p\.?\s*o\.?\s*box|po box|star route)\b/i;
 
+/** Measure and chatter words. A street name is not one of these. */
+const JUNK_NAME = new Set([
+  'day', 'days', 'week', 'weeks', 'foot', 'feet', 'ft', 'dog', 'dogs', 'kid', 'kids',
+  'hp', 'gallon', 'gallons', 'year', 'years', 'hour', 'hours', 'mile', 'miles', 'marker',
+  'ago', 'deep', 'quit',
+]);
+
 /**
- * House number plus a real street (a suffix such as St/Rd/Via/Calle, or a route
- * like CA-371). "2 days", "300 feet", and "1 Mile Marker" are not streets.
- * A suffix alone ("123 St") is not a street name.
+ * House number plus at least one real street-name word. A suffix (St, Rd, Loop)
+ * is not required. "2 days" and "Vienna Vienna" are not streets. The unit stays
+ * on street2 and the fraction stays on the street line.
  */
 export function parseServiceStreet(raw: string | null | undefined): ServiceStreet | null {
   const source = String(raw || '');
@@ -93,23 +102,32 @@ export function parseServiceStreet(raw: string | null | undefined): ServiceStree
   if (DIRECTION.has(low(parts[0])) && parts[1] && isHouseNumber(parts[1])) index = 1;
   const house = parts[index];
   if (!house || !isHouseNumber(house)) return null;
-  let rest = parts.slice(index + 1);
-  if (rest[0] && isFraction(rest[0])) rest = rest.slice(1);
-  const unitAt = rest.findIndex((token) => UNIT.test(token));
-  if (unitAt >= 0) rest = rest.slice(0, unitAt);
+  const rest = parts.slice(index + 1);
   if (!rest.length) return null;
-  if (!rest.some((token) => isStreetType(token) || isRouteToken(token))) return null;
-  const names = nameTokens(rest);
-  const route = rest.some((token) => /^(hwy|highway|route|rte|via)$/i.test(token));
-  if (!names.length && !route) return null;
-  if (names.length && !names.some((token) => /[a-z]/i.test(token)) && !route) return null;
-  const streetName = (names.length ? names : rest.filter((token) => /^\d/.test(token))).join(' ');
+  const fraction = rest[0] && isFraction(rest[0]) ? rest[0] : null;
+  const afterNumber = fraction ? rest.slice(1) : rest;
+  const unitAt = afterNumber.findIndex((token) => UNIT.test(token));
+  const streetWords = unitAt >= 0 ? afterNumber.slice(0, unitAt) : afterNumber;
+  const unitWords = unitAt >= 0 ? afterNumber.slice(unitAt) : [];
+  if (!streetWords.length) return null;
+  const kept = streetWords.filter((token) => !DIRECTION.has(low(token)) && !JUNK_NAME.has(low(token)));
+  const nameWords = kept.filter((token) => !isStreetType(token));
+  const plausible = nameWords.some((token) => (
+    ( /[a-z]/i.test(token) && token.length >= 2) || isRouteToken(token) || /^\d{2,}$/.test(token)
+  ));
+  const suffixAndMore = kept.some((token) => isStreetType(token)) && nameWords.length > 0;
+  if (!plausible && !suffixAndMore) return null;
+  if (nameWords.length >= 2 && nameWords.every((token) => low(token) === low(nameWords[0]))) return null;
+  const streetName = (nameWords.length ? nameWords : streetWords).join(' ');
   if (!streetName) return null;
+  const streetLine = [house, fraction, ...streetWords].filter(Boolean).join(' ');
+  const street2 = unitWords.length ? unitWords.join(' ') : null;
   return {
     houseNumber: house,
     streetName,
-    streetLine: [house, ...rest].join(' '),
-    streetKey: streetKey(house, rest),
+    streetLine,
+    street2,
+    streetKey: streetKey(house, [...streetWords, ...unitWords]),
   };
 }
 

@@ -6,12 +6,13 @@
 import { editProperty } from '../jobber/mcp-property-edit.ts';
 import type { JobberDeps } from '../jobber/quotes.ts';
 import { bookedJobRefFromNotes } from './booked-job-record.ts';
-import { parseServiceStreet, sameServiceStreet } from './service-street.ts';
+import { parseServiceStreet, sameServiceStreet, type ServiceStreet } from './service-street.ts';
 
 export type AddressUpdate = {
   propertyId: string;
   clientId: string;
   street1: string;
+  street2?: string;
   city?: string;
   postalCode?: string;
   jobId: string | null;
@@ -34,7 +35,29 @@ export type AddressCorrectionDecision =
 const YES = /^(?:yes|yeah|yep|yup|correct|that'?s right|that is right|that'?s the one)$/i;
 
 function isYes(value: string | null | undefined): boolean {
-  return YES.test(String(value || '').trim());
+  const text = String(value || '').trim().replace(/[.!]+$/g, '');
+  return YES.test(text) || /\b(?:yes|yeah|yep|yup)\b/i.test(text);
+}
+
+export type ReadBackTurn = { role: string; text: string };
+
+function mentionsStreet(text: string, street: ServiceStreet): boolean {
+  const hay = text.toLowerCase();
+  if (!hay.includes(street.houseNumber.toLowerCase())) return false;
+  const word = street.streetName.split(/\s+/).find((token) => token.length >= 3);
+  return !word || hay.includes(word.toLowerCase());
+}
+
+/** Mike already read this street and the caller said yes. A bare addressConfirmed is not this. */
+export function readBackConfirmed(turns: ReadBackTurn[] | null | undefined, street: ServiceStreet): boolean {
+  const list = turns || [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].role !== 'bot' || !mentionsStreet(list[i].text, street)) continue;
+    const reply: string[] = [];
+    for (let j = i + 1; j < list.length && list[j].role === 'user'; j++) reply.push(list[j].text);
+    if (reply.some((text) => isYes(text))) return true;
+  }
+  return false;
 }
 
 /**
@@ -49,6 +72,9 @@ export function decideAddressCorrection(input: {
   addressConfirmed?: string | null;
   city?: string | null;
   postalCode?: string | null;
+  /** This call already returned a read-back for this street, or the transcript shows one. */
+  readBackSeen?: boolean;
+  turns?: ReadBackTurn[] | null;
 }): AddressCorrectionDecision {
   const streetRaw = (input.correctedAddress || '').trim();
   if (!streetRaw) return { action: 'none' };
@@ -79,11 +105,13 @@ export function decideAddressCorrection(input: {
         : 'NOT UPDATED. This call does not have one property to correct. Call createCallback with the corrected street.',
     };
   }
-  if (!isYes(input.addressConfirmed)) {
+  const heardYes = readBackConfirmed(input.turns, parsed) || (input.readBackSeen === true && isYes(input.addressConfirmed));
+  const spoken = parsed.street2 ? `${parsed.streetLine}, ${parsed.street2}` : parsed.streetLine;
+  if (!heardYes) {
     return {
       action: 'read_back',
-      street: parsed.streetLine,
-      message: `NOT UPDATED. Read this back and wait for a yes: "Just to confirm, the well is at ${parsed.streetLine}?" Then call again with correctedAddress set to that street and addressConfirmed set to their yes.`,
+      street: spoken,
+      message: `NOT UPDATED. Read this back and wait for a yes: "Just to confirm, the well is at ${spoken}?" Then call again with correctedAddress set to that street and addressConfirmed set to their yes.`,
     };
   }
   const city = (input.city || '').trim() || (input.row.city || '').trim() || undefined;
@@ -95,6 +123,7 @@ export function decideAddressCorrection(input: {
       jobId: ref.jobId,
       vapiCallId: input.vapiCallId,
       street1: parsed.streetLine,
+      ...(parsed.street2 ? { street2: parsed.street2 } : {}),
       ...(city ? { city } : {}),
       ...(input.postalCode ? { postalCode: input.postalCode } : {}),
     },
@@ -108,7 +137,7 @@ export type AddressAudit = {
   propertyId: string;
   clientId: string;
   before: { street1: string | null; city: string | null; postalCode: string | null };
-  after: { street1: string | null; city: string | null; postalCode: string | null };
+  after: { street1: string | null; street2?: string | null; city: string | null; postalCode: string | null };
 };
 
 /** Writes the street onto that client's one property. A client mismatch throws and does not write. */
@@ -123,6 +152,7 @@ export async function updateBookedPropertyAddress(
       dryRun: false,
       address: {
         street1: plan.street1,
+        ...(plan.street2 ? { street2: plan.street2 } : {}),
         ...(plan.city ? { city: plan.city } : {}),
         ...(plan.postalCode ? { postalCode: plan.postalCode } : {}),
       },
@@ -142,6 +172,7 @@ export async function updateBookedPropertyAddress(
     },
     after: {
       street1: result.after.street1,
+      street2: result.after.street2,
       city: result.after.city,
       postalCode: result.after.postalCode,
     },

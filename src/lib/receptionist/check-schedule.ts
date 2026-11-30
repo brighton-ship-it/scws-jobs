@@ -38,6 +38,8 @@ export type ScheduleVisit = {
   jobCreatedAt?: string;
   /** Jobber property id, when the visit query returned it. */
   propertyId?: string | null;
+  /** True when Jobber says this visit is already done. */
+  completed?: boolean;
 };
 
 export type NextAppointment = {
@@ -176,6 +178,8 @@ const UPCOMING_VISITS_QUERY = `
               endAt
               allDay
               title
+              isComplete
+              completedAt
               assignedUsers(first: ${ASSIGNED_USERS_PAGE}) {
                 nodes {
                   name {
@@ -433,6 +437,7 @@ function collectVisits(jobs: any[], now: Date): ScheduleVisit[] {
         ? `${job.property.address.street1}, ${job.property.address.city}`
         : null;
 
+      const completed = Boolean(visit.isComplete || visit.completedAt);
       visits.push({
         startAt: visit.startAt,
         endAt: visit.endAt || null,
@@ -442,6 +447,7 @@ function collectVisits(jobs: any[], now: Date): ScheduleVisit[] {
         technicians: technicianNamesFromAssignedUsers(visit.assignedUsers),
         date,
         time,
+        ...(completed ? { completed: true } : {}),
         ...(job.createdAt ? { jobCreatedAt: job.createdAt } : {}),
         ...(job.property?.id ? { propertyId: String(job.property.id) } : {}),
       });

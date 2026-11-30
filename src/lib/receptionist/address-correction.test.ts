@@ -35,6 +35,7 @@ describe('address correction', () => {
       row: row(),
       correctedAddress: '42253 Via Nortada',
       addressConfirmed: 'yes',
+      readBackSeen: true,
       city: 'Temecula',
     });
     assert.equal(decision.action, 'update');
@@ -43,6 +44,34 @@ describe('address correction', () => {
       assert.equal(decision.plan.clientId, CLIENT);
       assert.equal(decision.plan.propertyId, PROPERTY);
       assert.equal(decision.plan.vapiCallId, CALL);
+    }
+  });
+
+  it('does not write on a bare yes before the street was read back', () => {
+    const decision = decideAddressCorrection({
+      vapiCallId: CALL,
+      row: row(),
+      correctedAddress: '42253 Via Nortada',
+      addressConfirmed: 'yes',
+    });
+    assert.equal(decision.action, 'read_back');
+  });
+
+  it('writes after Mike read the street and the caller said yes', () => {
+    const decision = decideAddressCorrection({
+      vapiCallId: CALL,
+      row: row(),
+      correctedAddress: '42 Elm St Apt 4',
+      turns: [
+        { role: 'bot', text: 'Just to confirm, the well is at 42 Elm St, Apt 4?' },
+        { role: 'user', text: 'Yes.' },
+      ],
+    });
+    assert.equal(decision.action, 'update');
+    if (decision.action === 'update') {
+      assert.equal(decision.plan.street1, '42 Elm St');
+      assert.equal(decision.plan.street2, 'Apt 4');
+      assert.notEqual(decision.plan.street1, '42 Elm');
     }
   });
 
@@ -67,6 +96,7 @@ describe('address correction', () => {
         row: row({ address: '123 Main St' }),
         correctedAddress,
         addressConfirmed: 'yes',
+        readBackSeen: true,
       });
       assert.notEqual(decision.action, 'update', correctedAddress);
     }
@@ -85,6 +115,7 @@ describe('address correction', () => {
       row: row(),
       correctedAddress: '42253 Via Nortada',
       addressConfirmed: 'yes',
+      readBackSeen: true,
     });
     assert.equal(otherCall.action, 'refuse');
     if (otherCall.action === 'refuse') assert.equal(otherCall.reason, 'wrong_call');
@@ -94,6 +125,7 @@ describe('address correction', () => {
       row: null,
       correctedAddress: '42253 Via Nortada',
       addressConfirmed: 'yes',
+      readBackSeen: true,
     });
     assert.equal(noRow.action, 'refuse');
 
@@ -102,6 +134,7 @@ describe('address correction', () => {
       row: row({ propertyCount: 2 }),
       correctedAddress: '42253 Via Nortada',
       addressConfirmed: 'yes',
+      readBackSeen: true,
     });
     assert.equal(many.action, 'refuse');
     if (many.action === 'refuse') {
@@ -114,6 +147,7 @@ describe('address correction', () => {
       row: row({ clientId: null }),
       correctedAddress: '42253 Via Nortada',
       addressConfirmed: 'yes',
+      readBackSeen: true,
     });
     assert.equal(noClient.action, 'refuse');
     if (noClient.action === 'refuse') assert.equal(noClient.reason, 'missing_ids');
@@ -202,6 +236,8 @@ describe('address-correction wiring', () => {
     const route = readFileSync(new URL('../../app/api/receptionist/webhook/route.ts', import.meta.url), 'utf8');
     assert.match(route, /decideAddressCorrection/);
     assert.match(route, /correctedAddress/);
+    assert.match(route, /correctAddress/);
+    assert.match(route, /readBackAlreadyGiven/);
     assert.doesNotMatch(route, /6 \* 60 \* 60/);
     assert.match(route, /storeAddressAudit/);
     const correct = route.slice(

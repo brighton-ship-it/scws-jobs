@@ -8,6 +8,7 @@ import {
   applyLateArrival,
   callerSaysTechNotHere,
   etaCallbackOwner,
+  etaTaskPlan,
   taskAssigneeEmail,
   withLateTechCallback,
 } from './late-tech.ts';
@@ -86,6 +87,14 @@ describe('late tech', () => {
     tomorrow.visits[0].endAt = '2026-11-30T23:00:00.000Z';
     const later = applyLateArrival(tomorrow, JUDY_NOW, 'the tech has not arrived');
     assert.equal(later.techRunningLate, undefined);
+
+    const done = visitResult();
+    done.visits[0].completed = true;
+    done.visits[0].startAt = '2026-11-29T16:00:00.000Z';
+    done.visits[0].endAt = '2026-11-29T18:00:00.000Z';
+    const pam = applyLateArrival(done, JUDY_NOW, '');
+    assert.equal(pam.techRunningLate, undefined);
+    assert.match(pam.message, /1:00 PM|between/);
   });
 
   it('logs an urgent callback for an ETA and does not turn an emergency into a callback', () => {
@@ -163,6 +172,55 @@ describe('checkSchedule late window', () => {
     assert.doesNotMatch(result.message, /between 1:00 PM and 3:00 PM/);
     assert.match(result.instruction || '', /createCallback/);
   });
+
+  it('a visit completed earlier today is not a late tech', async () => {
+    const phone = '7604642824';
+    let sawCompletion = false;
+    const { result } = await handleCheckSchedule(
+      { phone, intent: 'book', city: 'Desert Hot Springs' },
+      {
+        accessToken: 'test-token',
+        now: JUDY_NOW,
+        fetchFn: async (_url, init) => {
+          const body = JSON.parse(String(init?.body || '{}')) as { query?: string };
+          const query = body.query || '';
+          if (query.includes('isComplete')) sawCompletion = true;
+          if (query.includes('SearchClients')) {
+            return Response.json({ data: { clients: { nodes: [{ id: 'client-pam', name: 'Pam', phones: [{ number: phone }] }] } } });
+          }
+          if (query.includes('GetUpcomingVisits')) {
+            return Response.json({
+              data: {
+                client: {
+                  jobs: {
+                    nodes: [{
+                      title: 'Service Call',
+                      createdAt: '2026-11-29T15:00:00.000Z',
+                      property: { id: 'prop-pam', address: { street1: '20382 Circle B Dr', city: 'Desert Hot Springs' } },
+                      visits: {
+                        nodes: [{
+                          startAt: '2026-11-29T16:00:00.000Z',
+                          endAt: '2026-11-29T18:00:00.000Z',
+                          completedAt: '2026-11-29T19:02:00.000Z',
+                          isComplete: true,
+                          allDay: false,
+                          assignedUsers: { nodes: [{ name: { full: 'Jeremiah' } }] },
+                        }],
+                      },
+                    }],
+                  },
+                },
+              },
+            });
+          }
+          return Response.json({ errors: [{ message: 'unexpected' }] });
+        },
+      },
+    );
+    assert.equal(sawCompletion, true);
+    assert.notEqual(result.techRunningLate, true);
+    assert.notEqual(result.bookingBlockReason, 'tech_running_late');
+  });
 });
 
 describe('late-tech routing', () => {
@@ -174,6 +232,22 @@ describe('late-tech routing', () => {
     assert.equal(taskAssigneeEmail({ late: true, workText: 'Well Destruction' }), 'damian@scwellservice.com');
     assert.notEqual(taskAssigneeEmail({ late: true, workText: 'Service Call' }), 'travis@scwellservice.com');
     assert.equal(taskAssigneeEmail({ late: false }), 'travis@scwellservice.com');
+    const missing = etaTaskPlan({
+      owner: etaCallbackOwner('Service Call'),
+      customerLabel: 'Judy Moon',
+      userIdByEmail: null,
+      userIdByName: null,
+    });
+    assert.equal(missing.assignedTo, null);
+    assert.match(missing.title, /Brian Schroeder/);
+    assert.match(missing.forWhom, /do not assign to Travis/);
+    const byName = etaTaskPlan({
+      owner: etaCallbackOwner('Service Call'),
+      customerLabel: 'Judy Moon',
+      userIdByEmail: null,
+      userIdByName: 'user-brian',
+    });
+    assert.equal(byName.assignedTo, 'user-brian');
   });
 });
 
@@ -183,7 +257,7 @@ describe('late-tech wiring', () => {
     assert.match(route, /lateWindowForCall\(callId\)/);
     assert.match(route, /withLateTechCallback\(params, late\.service\)/);
     assert.doesNotMatch(route, /callerSaysTechNotHere\(callerText\)/);
-    assert.match(route, /taskAssigneeEmail\(\{\s*late: Boolean\(lateWindow\)/);
-    assert.match(route, /etaCallbackOwner|taskAssigneeEmail/);
+    assert.match(route, /etaTaskPlan/);
+    assert.match(route, /eq\('name', owner\.name\)/);
   });
 });
