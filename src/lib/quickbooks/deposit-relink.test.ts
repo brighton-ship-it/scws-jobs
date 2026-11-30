@@ -337,7 +337,139 @@ test('a payment received straight into a bank account counts as deposited', () =
     { Id: 'uf-named', TotalAmt: 1083.05, CustomerRef: { value: '21' }, DepositToAccountRef: { value: '99', name: 'Undeposited Funds' }, Line: applied },
     { Id: 'no-ref', TotalAmt: 1083.05, CustomerRef: { value: '21' }, Line: applied },
   ];
-  assert.deepEqual(unlinkedMatchingPayments(payments, want), ['uf', 'uf-named', 'no-ref']);
-  // Another company's Undeposited Funds id can be passed (QBO_UNDEPOSITED_FUNDS_ACCOUNT_ID).
-  assert.deepEqual(unlinkedMatchingPayments(payments, want, '29'), ['bank', 'uf-named', 'no-ref']);
+  assert.deepEqual(unlinkedMatchingPayments(payments, want), ['uf', 'no-ref']);
+  // Undeposited Funds is the account id. A different id named Undeposited Funds does not count.
+  assert.deepEqual(unlinkedMatchingPayments(payments, want, '29'), ['bank', 'no-ref']);
+});
+
+function existingPaymentFetch(payment: Record<string, unknown>, deposit: Record<string, unknown>, posts: string[] = []) {
+  return async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.body) {
+      posts.push(url);
+      const body = JSON.parse(String(init.body)) as { Line: Array<{ Amount: number }> };
+      const total = body.Line.reduce((sum, line) => sum + line.Amount, 0);
+      return json({ Deposit: { ...body, Id: '38114', SyncToken: '5', TotalAmt: total } });
+    }
+    if (url.includes('/payment/')) return json({ Payment: payment });
+    if (url.includes('/invoice/39469')) return json({ Invoice: { Id: '39469', DocNumber: '5977' } });
+    if (url.includes('/invoice/')) return json({ Invoice: { Id: '1', DocNumber: '1111' } });
+    return json({ Deposit: deposit });
+  };
+}
+
+test('existingPaymentId swaps deposit 38114 line 5 for payment 39515 when the alias matches invoice 5977', async () => {
+  const posts: string[] = [];
+  const deposit = {
+    Id: '38114',
+    SyncToken: '4',
+    TotalAmt: 105,
+    Line: [
+      { Id: '1', Amount: 100, DepositLineDetail: { AccountRef: { value: '35' } } },
+      {
+        Id: '5',
+        Amount: 5,
+        Description: 'Invoice #5977',
+        DepositLineDetail: { AccountRef: { value: '40' }, Entity: { value: '6894', name: 'Line customer', type: 'CUSTOMER' } },
+      },
+    ],
+  };
+  const payment = {
+    Id: '39515',
+    TotalAmt: 5,
+    UnappliedAmt: 0,
+    PaymentRefNum: '5977',
+    CustomerRef: { value: '10498', name: 'Alias' },
+    DepositToAccountRef: { value: '36' },
+    Line: [{ Amount: 5, LinkedTxn: [{ TxnId: '39469', TxnType: 'Invoice' }] }],
+  };
+  const deps = {
+    env,
+    productionRealmId: '9130349321543166',
+    accessToken: 'tok',
+    audit: async () => {},
+    fetchImpl: existingPaymentFetch(payment, deposit, posts) as typeof fetch,
+  };
+  const args = {
+    depositId: '38114',
+    lineId: '5',
+    amount: 5,
+    salesAccountId: '40',
+    existingPaymentId: '39515',
+    customerAliasIds: ['10498'],
+  };
+  const preview = await runRelinkDeposit(args, deps);
+  assert.equal(preview.dryRun, true);
+  assert.equal(preview.payment, null);
+  assert.equal(preview.lineCustomer, '6894');
+  assert.equal(preview.paymentCustomer, '10498');
+  assert.equal(preview.invoiceDocNumber, '5977');
+  assert.equal(preview.lineDescription, 'Invoice #5977');
+  assert.equal(posts.length, 0);
+  const result = await runRelinkDeposit({ ...args, confirm: true, batchId: 'relink-38114-L5' }, deps);
+  assert.equal(result.wrote, true, String(result.error || ''));
+  assert.equal(result.paymentId, '39515');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].includes('/payment'), false);
+});
+
+test('an existing-payment relink refuses a missing account, a mismatched alias, and the Jobber line', async () => {
+  const deposit = {
+    Id: '38114',
+    SyncToken: '4',
+    Line: [
+      {
+        Id: '5',
+        Amount: 5,
+        Description: 'Invoice #5977',
+        DepositLineDetail: { AccountRef: { value: '40' }, Entity: { value: '6894', type: 'CUSTOMER' } },
+      },
+      {
+        Id: '8',
+        Amount: 5,
+        Description: 'Jobber',
+        DepositLineDetail: { AccountRef: { value: '128' }, Entity: { value: '2385', name: 'Jobber', type: 'CUSTOMER' } },
+      },
+    ],
+  };
+  const otherInvoice = {
+    Id: '39515',
+    TotalAmt: 5,
+    UnappliedAmt: 0,
+    PaymentRefNum: '1111',
+    CustomerRef: { value: '10498' },
+    DepositToAccountRef: { value: '36' },
+    Line: [{ Amount: 5, LinkedTxn: [{ TxnId: '1', TxnType: 'Invoice' }] }],
+  };
+  const deps = {
+    env,
+    productionRealmId: '9130349321543166',
+    accessToken: 'tok',
+    audit: async () => {},
+    fetchImpl: existingPaymentFetch(otherInvoice, deposit) as typeof fetch,
+  };
+  await assert.rejects(
+    () => runRelinkDeposit({ depositId: '38114', lineId: '5', amount: 5, existingPaymentId: '39515', customerAliasIds: ['10498'] }, deps),
+    /salesAccountId is required/
+  );
+  await assert.rejects(
+    () => runRelinkDeposit({
+      depositId: '38114', lineId: '5', amount: 5, salesAccountId: '40', existingPaymentId: '39515', customerAliasIds: ['10498'],
+    }, deps),
+    /alias of line customer 6894/
+  );
+  await assert.rejects(
+    () => runRelinkDeposit({
+      depositId: '38114', lineId: '8', amount: 5, salesAccountId: '128', existingPaymentId: '39515', customerAliasIds: ['10498'],
+    }, deps),
+    /Jobber/
+  );
+  const namedFunds = { ...otherInvoice, DepositToAccountRef: { value: '99', name: 'Undeposited Funds' }, CustomerRef: { value: '6894' } };
+  await assert.rejects(
+    () => runRelinkDeposit(
+      { depositId: '38114', lineId: '5', amount: 5, salesAccountId: '40', existingPaymentId: '39515' },
+      { ...deps, fetchImpl: existingPaymentFetch(namedFunds, deposit) as typeof fetch }
+    ),
+    /not in Undeposited Funds \(account 99\)/
+  );
 });

@@ -19,9 +19,11 @@ import {
   buildQboPlan,
   confirmRequested,
   idempotencyPayload,
+  inspectSavedDeposit,
   inspectSavedInvoiceTax,
   inspectSavedInvoiceTotals,
   inspectSavedLineTax,
+  depositPaymentProblem,
   parseBatchId,
   resolveRequestId,
   savedTaxCode,
@@ -545,6 +547,38 @@ async function remember(entry: QboAuditEntry, deps: QboWriteDeps, required: bool
   }
 }
 
+async function depositLinesProblem(
+  body: Record<string, unknown>,
+  realmId: string,
+  token: string,
+  fetchImpl: typeof fetch,
+  deps: QboWriteDeps,
+  env: Env
+): Promise<string | null> {
+  const lines = Array.isArray(body.Line) ? body.Line as Array<Record<string, any>> : [];
+  const payments = lines.flatMap((line) => {
+    const linked = Array.isArray(line.LinkedTxn) ? line.LinkedTxn : [];
+    const payment = linked.find((item) => item?.TxnType === 'Payment' && item.TxnId != null);
+    return payment ? [{ id: String(payment.TxnId), amount: Number(line.Amount) }] : [];
+  });
+  if (!payments.length) return null;
+  const seen = new Set<string>();
+  for (const payment of payments) {
+    if (seen.has(payment.id)) return `Payment ${payment.id} is on more than one deposit line. Nothing was posted.`;
+    seen.add(payment.id);
+  }
+  const undeposited = String((deps.env || env).QBO_UNDEPOSITED_FUNDS_ACCOUNT_ID || '36').trim();
+  const gate = describeQboWriteGate(deps.env || env);
+  for (const payment of payments) {
+    const got = await qboFetch(writeUrl(gate.baseUrl, realmId, `/payment/${payment.id}`, { minorversion: MINOR_VERSION }), token, fetchImpl);
+    if (got.status < 200 || got.status >= 300) return `Payment ${payment.id} could not be read (${got.status}). Nothing was posted.`;
+    const row = got.json?.Payment || got.json;
+    const problem = depositPaymentProblem(row, payment.amount, undeposited);
+    if (problem) return `${problem} Nothing was posted.`;
+  }
+  return null;
+}
+
 export async function runQboWrite(tool: string, args: Record<string, unknown>, deps: QboWriteDeps = {}): Promise<QboWriteResult> {
   return runQboPlan(buildQboPlan(tool, args), args, deps);
 }
@@ -678,6 +712,21 @@ export async function runQboPlan(plan: QboPlan, args: Record<string, unknown>, d
     txnSources.body = body;
   }
   if (!body) throw new Error('QuickBooks write had no body to post.');
+  if (plan.entity === 'Deposit' && plan.action === 'create') {
+    const problem = await depositLinesProblem(body, realmId, token, fetchImpl, deps, env);
+    if (problem) {
+      await remember(
+        logged('failed', {
+          action: plan.action,
+          payload: { http: { ...base.http, body }, reason: plan.reason || null },
+          error: problem,
+        }),
+        deps,
+        false
+      );
+      return { ...base, ok: false, dryRun: false, wrote: false, http: { ...base.http, body }, error: problem, audit: { attempted: true } };
+    }
+  }
   const query = queryOf(requestId, plan.operation);
   const http = { ...base.http, body, query };
   let posted: { status: number; json: any; text: string };
@@ -725,14 +774,18 @@ export async function runQboPlan(plan: QboPlan, args: Record<string, unknown>, d
         : plan.expectInvoiceTotals
           ? inspectSavedInvoiceTotals(posted.json, plan.expectInvoiceTotals, priorState)
           : null;
+  const depositCheck = plan.entity === 'Deposit' && plan.expectDepositEntities?.length
+    ? inspectSavedDeposit(posted.json, plan.expectDepositEntities)
+    : null;
+  const depositText = depositCheck && !depositCheck.ok ? depositCheck.reasons.join(' ') : '';
   const taxCodeChanged = savedTax ? null : taxCodeChangeOf(plan, posted.json, body);
   const heldBad = savedTax && !savedTax.ok ? savedTax : null;
   const changedText = heldBad
     ? `${heldBad.status}: ${heldBad.reasons.join(' ')}`
     : taxCodeChanged
       ? `tax_code_changed: ${taxCodeChanged.reasons.join(' ')}`
-      : '';
-  const outcomeStatus: QboAuditStatus = heldBad ? heldBad.status : taxCodeChanged ? 'tax_code_changed' : 'ok';
+      : depositText;
+  const outcomeStatus: QboAuditStatus = heldBad ? heldBad.status : taxCodeChanged ? 'tax_code_changed' : depositText ? 'failed' : 'ok';
   try {
     await remember(
       logged(outcomeStatus, {
@@ -797,6 +850,12 @@ export function taxCodeChangeOf(plan: QboPlan, json: unknown, body?: Record<stri
     for (const other of COUNTY_RATE_IDS) {
       if (other !== expectedCounty && savedRateIds.includes(other)) reasons.push(`Saved tax lines include the other county rate ${other}.`);
     }
+  }
+  if (plan.expectTaxRateIds?.length) {
+    const expectedRates = [...new Set(plan.expectTaxRateIds.map(String))];
+    const extra = savedRateIds.filter((id) => !expectedRates.includes(id));
+    const missing = expectedRates.filter((id) => !savedRateIds.includes(id));
+    if (extra.length || missing.length) reasons.push(`Saved tax rates ${savedRateIds.join(', ') || 'none'}, expected ${expectedRates.join(', ')}.`);
   }
   if (expectedNet !== null && (!savedNet.length || savedNet.some((n) => Math.abs(n - expectedNet) > 0.009))) {
     reasons.push(`NetAmountTaxable is ${savedNet.length ? savedNet.filter((n, i) => savedNet.indexOf(n) === i).join(', ') : 'missing'}, expected ${expectedNet}.`);

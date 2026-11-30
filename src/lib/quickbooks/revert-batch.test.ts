@@ -486,8 +486,10 @@ test('revert restores an item tax category update and an invoice tax override fr
   const item = posted.find((body) => body.Id === '1010000474') as { Taxable: boolean; TaxClassificationRef: { value: string } };
   assert.equal(item.Taxable, false);
   assert.equal(item.TaxClassificationRef.value, 'EUC-99990201-V1-00020000');
-  const invoice = posted.find((body) => body.Id === '39144') as { TxnTaxDetail: { TotalTax: number } };
+  const invoice = posted.find((body) => body.Id === '39144') as { TxnTaxDetail: { TotalTax: number; UseAutomatedSalesTax?: boolean; TxnTaxCodeRef: { value: string } } };
   assert.equal(invoice.TxnTaxDetail.TotalTax, 401.53);
+  assert.equal(invoice.TxnTaxDetail.UseAutomatedSalesTax, false);
+  assert.equal(invoice.TxnTaxDetail.TxnTaxCodeRef.value, '3');
   const invoiceStep = (result.results as any[]).find((step: any) => step.entity === 'Invoice') as any;
   assert.equal(invoiceStep.status, 'reverted');
   assert.equal(invoiceStep.taxCodeChanged, null, 'the restore saved code 3, as in prior state');

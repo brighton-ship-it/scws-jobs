@@ -1,4 +1,5 @@
 import { writeRealmQuery, type QboWriteDeps } from './durable-write.ts';
+import { isExemptTaxCategory } from './jobber-invoice-import.ts';
 import { parseSetLineTaxCodes } from './write-payloads.ts';
 
 export type InvoiceRetaxCheck =
@@ -116,4 +117,49 @@ export async function checkInvoiceLineUpdate(args: Record<string, unknown>, deps
   const taxCode = invoice.TxnTaxDetail?.TxnTaxCodeRef?.value;
   if (taxCode == null || String(taxCode).trim() === '') return { ok: false, error: `Invoice ${id} has no TxnTaxCodeRef to keep.` };
   return { ok: true, invoice };
+}
+
+export async function readLiveInvoice(id: string, deps: QboWriteDeps = {}): Promise<{ ok: true; invoice: Record<string, any> } | { ok: false; error: string }> {
+  if (!/^\d+$/.test(id)) return { ok: false, error: 'id must be a QuickBooks invoice id.' };
+  const query = deps.qboQuery || ((sql: string) => writeRealmQuery(sql, deps));
+  const invoice = rows(await query(`select * from Invoice where Id = '${id}'`), 'Invoice').find((row) => String(row?.Id) === id);
+  if (!invoice) return { ok: false, error: `Invoice ${id} was not found in QuickBooks.` };
+  return { ok: true, invoice };
+}
+
+/** Refuse forceTaxableLineIds when the item is in an exempt tax category. Taxable false is allowed. */
+export async function checkForceTaxableLines(args: Record<string, unknown>, deps: QboWriteDeps = {}): Promise<{ ok: true } | { ok: false; error: string }> {
+  const tokens = Array.isArray(args.forceTaxableLineIds) ? args.forceTaxableLineIds.map((item) => String(item ?? '').trim()).filter(Boolean) : [];
+  if (!tokens.length) return { ok: true };
+  const query = deps.qboQuery || ((sql: string) => writeRealmQuery(sql, deps));
+  const requested = Array.isArray(args.lines) ? args.lines as Record<string, any>[] : [];
+  const live = args.liveInvoice && typeof args.liveInvoice === 'object' ? args.liveInvoice as Record<string, any> : null;
+  const liveLines = Array.isArray(live?.Line) ? live.Line as Record<string, any>[] : [];
+  const sales = liveLines.filter((line) => line?.DetailType === 'SalesItemLineDetail');
+  const itemIds = new Set<string>();
+  for (const token of tokens) {
+    const byRequest = requested.find((line) => String(line?.lineId ?? '') === token);
+    const byIndex = /^\d+$/.test(token) ? (requested[Number(token)] || sales[Number(token)]) : null;
+    const byLive = liveLines.find((line) => String(line?.Id ?? '') === token);
+    const source = byRequest || byIndex || byLive;
+    const itemId = source?.itemId || source?.SalesItemLineDetail?.ItemRef?.value;
+    if (itemId == null || String(itemId).trim() === '') {
+      return { ok: false, error: `forceTaxableLineIds line ${token} has no QuickBooks item.` };
+    }
+    itemIds.add(String(itemId).trim());
+  }
+  for (const itemId of itemIds) {
+    if (!/^\d{1,20}$/.test(itemId)) {
+      return { ok: false, error: `QuickBooks item ${itemId} was not found. forceTaxableLineIds cannot tax it.` };
+    }
+    const item = rows(await query(`select * from Item where Id = '${itemId}'`), 'Item').find((row) => String(row?.Id) === itemId);
+    if (!item) return { ok: false, error: `QuickBooks item ${itemId} was not found. forceTaxableLineIds cannot tax it.` };
+    const ref = item.TaxClassificationRef;
+    const classId = ref && typeof ref === 'object' ? String((ref as { value?: unknown }).value || '') : '';
+    const className = ref && typeof ref === 'object' ? String((ref as { name?: unknown }).name || '') : '';
+    if (isExemptTaxCategory(classId, className)) {
+      return { ok: false, error: `QuickBooks item ${itemId} has exempt tax category ${classId || className}. forceTaxableLineIds cannot tax it.` };
+    }
+  }
+  return { ok: true };
 }

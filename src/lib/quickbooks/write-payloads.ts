@@ -50,7 +50,7 @@ const ENTITY_PATH: Record<string, string> = {
   Vendor: 'vendor',
 };
 
-export type QboReadApply = 'syncToken' | 'purchaseAccounts' | 'closeDate' | 'privateNote' | 'customerMemo' | 'void' | 'linkPayment' | 'relinkSalesLine' | 'appendPrivateNote' | 'itemTaxCategory' | 'retaxLines' | 'setLineTax' | 'invoiceLines';
+export type QboReadApply = 'syncToken' | 'purchaseAccounts' | 'closeDate' | 'privateNote' | 'customerMemo' | 'void' | 'linkPayment' | 'relinkSalesLine' | 'appendPrivateNote' | 'itemTaxCategory' | 'retaxLines' | 'setLineTax' | 'invoiceLines' | 'restoreTaxCode';
 
 export type QboPlan = {
   tool: QboWriteTool;
@@ -67,18 +67,28 @@ export type QboPlan = {
   expectTaxCode?: string;
   /** With expectTaxCode: the NetAmountTaxable every saved TaxLine must carry. 'body' sums the posted TAX lines. */
   expectNetAmountTaxable?: number | 'body';
+  /** With expectTaxCode: the saved TaxRateRef list must be exactly these ids. */
+  expectTaxRateIds?: string[];
   /**
    * CDTFA ship-address update: the saved invoice must have this code, this rate
    * set and no others, this TotalTax, no AST_TAX_OVERRIDE, and the same lines.
    */
-  expectSavedTax?: { taxCodeId: string; rateIds: string[]; totalTax: number };
+  /** totalTax null checks the code and rate list only. */
+  expectSavedTax?: { taxCodeId: string; rateIds: string[]; totalTax: number | null };
   /**
    * setLineTaxCodes update: header code stays, no AST_TAX_OVERRIDE, line amounts and
    * items stay, the named lines have these tax codes, and TotalTax matches (0 allowed).
    */
   expectLineTax?: { totalTax: number; lines: LineTaxCodeChange[] };
   /** Line update: saved TotalTax and TotalAmt must match. totalTax may be 0. */
-  expectInvoiceTotals?: { totalTax: number; totalAmt: number };
+  expectInvoiceTotals?: {
+    totalTax: number;
+    totalAmt: number;
+    /** Lines whose item was changed. The saved item must match, and the old income account must not remain. */
+    itemChanges?: { lineId: string; itemId: string; previousAccountId: string | null }[];
+  };
+  /** Deposit creates: entity references that must still be on the saved lines. */
+  expectDepositEntities?: { value: string; type: string }[];
 };
 
 export type LineTaxCodeChange = { lineId: string; taxCode: 'TAX' | 'NON' };
@@ -270,6 +280,22 @@ function entityRef(row: Record<string, unknown>, index: number, field: string): 
   return { Type: entityType, EntityRef: { value: qboId(entityId, `${field}[${index}].entityId`) } };
 }
 
+/** DepositLineDetail.Entity is {value, name, type}, matching deposit 38538. Not the journal-entry {Type, EntityRef} shape. */
+export function depositEntity(
+  entityId: unknown,
+  entityType: unknown,
+  field: string,
+  entityName?: unknown,
+): { value: string; name: string; type: 'CUSTOMER' | 'VENDOR' } {
+  const type = String(entityType ?? '').trim().toUpperCase();
+  if (type !== 'CUSTOMER' && type !== 'VENDOR') {
+    throw new Error(`${field} entityType must be CUSTOMER or VENDOR. Pass it, or omit it so the deposit tool can look the id up.`);
+  }
+  const name = typeof entityName === 'string' ? entityName.trim() : '';
+  if (!name) throw new Error(`${field} needs the customer or vendor name so Entity is {value, name, type}.`);
+  return { value: qboId(entityId, field), name, type };
+}
+
 export function buildJournalEntry(args: Record<string, unknown>): QboPlan {
   const lineRows = rows(args.lines, 'lines');
   let debit = 0;
@@ -333,8 +359,9 @@ export function buildDeposit(args: Record<string, unknown>): QboPlan {
     }
     const accountId = qboId(row.accountId, `lines[${index}].accountId`);
     const detail: Record<string, unknown> = { AccountRef: accountRef(accountId) };
-    const entity = entityRef(row, index, 'lines');
-    if (entity) detail.Entity = entity;
+    if (row.entityId !== undefined || optString(row, 'entityType') || optString(row, 'entityName')) {
+      detail.Entity = depositEntity(row.entityId, row.entityType, `lines[${index}].entityId`, row.entityName);
+    }
     const description = note(row.description, `lines[${index}].description`);
     return {
       Amount: amount,
@@ -351,7 +378,80 @@ export function buildDeposit(args: Record<string, unknown>): QboPlan {
   const privateNote = note(args.privateNote, 'privateNote');
   if (txnDate) body.TxnDate = txnDate;
   if (privateNote) body.PrivateNote = privateNote;
-  return { tool: 'qbo_deposit', entity: 'Deposit', action: 'create', path: '/deposit', body };
+  const paymentIds = line.flatMap((row) => {
+    const linked = (row as { LinkedTxn?: Array<{ TxnId?: string; TxnType?: string }> }).LinkedTxn || [];
+    return linked.filter((item) => item.TxnType === 'Payment' && item.TxnId).map((item) => String(item.TxnId));
+  });
+  const duplicatePayment = paymentIds.find((id, index) => paymentIds.indexOf(id) !== index);
+  if (duplicatePayment) throw new Error(`Payment ${duplicatePayment} is on more than one deposit line.`);
+  const expectDepositEntities = line.flatMap((row) => {
+    const entity = (row as { DepositLineDetail?: { Entity?: { value?: string; name?: string; type?: string } } }).DepositLineDetail?.Entity;
+    return entity?.value ? [{ value: String(entity.value), name: String(entity.name || ''), type: String(entity.type || '') }] : [];
+  });
+  return {
+    tool: 'qbo_deposit',
+    entity: 'Deposit',
+    action: 'create',
+    path: '/deposit',
+    body,
+    ...(expectDepositEntities.length ? { expectDepositEntities } : {}),
+  };
+}
+
+export type DepositEntityRef = { value: string; type: string; name?: string };
+
+/** Fail when a deposit line entity we sent is missing from the saved deposit. */
+export function inspectSavedDeposit(json: unknown, expected: DepositEntityRef[]): { ok: boolean; reasons: string[] } {
+  const root = (json && typeof json === 'object' ? json : {}) as Record<string, any>;
+  const deposit = root.Deposit || root;
+  const lines = Array.isArray(deposit?.Line) ? deposit.Line : [];
+  const saved = lines
+    .map((line: any) => line?.DepositLineDetail?.Entity)
+    .filter((entity: any) => entity && entity.value != null)
+    .map((entity: any) => ({
+      value: String(entity.value),
+      name: String(entity.name || ''),
+      type: String(entity.type || '').toUpperCase(),
+    }));
+  const reasons: string[] = [];
+  for (const want of expected) {
+    const match = saved.find((entity) => entity.value === want.value);
+    if (!match) reasons.push(`Deposit line entity ${want.value} was dropped.`);
+    else if (want.type && match.type !== want.type) reasons.push(`Deposit line entity ${want.value} type is ${match.type || 'none'}, expected ${want.type}.`);
+    else if (want.name && match.name !== want.name) reasons.push(`Deposit line entity ${want.value} name is ${match.name || 'none'}, expected ${want.name}.`);
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+/**
+ * A payment can be deposited only while it sits in Undeposited Funds, is fully
+ * applied, is not already on a deposit, and still has the amount on the deposit line.
+ */
+export function depositPaymentProblem(
+  payment: { Id?: unknown; TotalAmt?: unknown; UnappliedAmt?: unknown; DepositToAccountRef?: { value?: unknown; name?: unknown }; LinkedTxn?: Array<{ TxnType?: string }>; Line?: Array<{ LinkedTxn?: Array<{ TxnType?: string }> }> } | null,
+  expectedAmount: number,
+  undepositedFundsAccountId: string
+): string | null {
+  if (!payment) return 'Payment was not found.';
+  const id = String(payment.Id ?? '');
+  const who = `Payment ${id || '(missing id)'}`;
+  const linked = (payment.LinkedTxn || []).some((item) => item.TxnType === 'Deposit')
+    || (payment.Line || []).some((line) => (line.LinkedTxn || []).some((item) => item.TxnType === 'Deposit'));
+  if (linked) return `${who} is already linked to a deposit.`;
+  const ref = payment.DepositToAccountRef;
+  const account = ref?.value == null ? '' : String(ref.value);
+  if (account !== undepositedFundsAccountId) {
+    return `${who} is not in Undeposited Funds (account ${account || 'none'}).`;
+  }
+  const unapplied = Number(payment.UnappliedAmt);
+  if (!Number.isFinite(unapplied) || Math.round(unapplied * 100) !== 0) {
+    return `${who} unapplied amount is ${Number.isFinite(unapplied) ? unapplied : 'missing'}.`;
+  }
+  const total = Number(payment.TotalAmt);
+  if (!Number.isFinite(total) || Math.round(total * 100) !== Math.round(expectedAmount * 100)) {
+    return `${who} amount changed from ${expectedAmount} to ${Number.isFinite(total) ? total : 'missing'}.`;
+  }
+  return null;
 }
 
 export function buildPayment(args: Record<string, unknown>): QboPlan {
@@ -381,17 +481,26 @@ export function buildPayment(args: Record<string, unknown>): QboPlan {
   return { tool: 'qbo_payment', entity: 'Payment', action: 'create', path: '/payment', body };
 }
 
-type ParsedSalesLine = { lineId: string | null; line: Record<string, unknown>; amount: number };
+type ParsedSalesLine = {
+  lineId: string | null;
+  line: Record<string, unknown>;
+  amount: number;
+  quantityProvided: boolean;
+  unitPriceProvided: boolean;
+};
 
 /** Invoice sales lines may be negative (a discount or credit). Zero is still refused. */
 function parsedSalesLines(args: Record<string, unknown>): ParsedSalesLine[] {
   return rows(args.lines, 'lines').map((row, index) => {
     const amount = signedMoney(row.amount, `lines[${index}].amount`);
     const itemId = qboId(row.itemId, `lines[${index}].itemId`);
-    const quantity = row.quantity === undefined ? 1 : Number(row.quantity);
+    const quantityProvided = row.quantity !== undefined && row.quantity !== null && row.quantity !== '';
+    const unitPriceProvided = row.unitPrice !== undefined && row.unitPrice !== null && row.unitPrice !== '';
+    const quantity = quantityProvided ? Number(row.quantity) : 1;
     if (!Number.isFinite(quantity) || quantity <= 0) throw new Error(`lines[${index}].quantity must be greater than 0`);
-    const unitPrice = row.unitPrice === undefined ? amount / quantity : Number(row.unitPrice);
+    const unitPrice = unitPriceProvided ? Number(row.unitPrice) : amount / quantity;
     if (!Number.isFinite(unitPrice)) throw new Error(`lines[${index}].unitPrice must be a number`);
+    assertQtyTimesPrice(quantity, unitPrice, amount, String(index));
     const description = note(row.description, `lines[${index}].description`);
     const rawTax = row.taxCode === undefined || row.taxCode === null || row.taxCode === '' ? '' : String(row.taxCode).trim().toUpperCase();
     if (rawTax && rawTax !== 'TAX' && rawTax !== 'NON') throw new Error(`lines[${index}].taxCode must be TAX or NON.`);
@@ -406,19 +515,59 @@ function parsedSalesLines(args: Record<string, unknown>): ParsedSalesLine[] {
         SalesItemLineDetail: {
           ItemRef: { value: itemId },
           Qty: quantity,
-          UnitPrice: Math.round(unitPrice * 100) / 100,
+          UnitPrice: unitPrice,
           ...(rawTax ? { TaxCodeRef: { value: rawTax } } : {}),
         },
       },
+      quantityProvided,
+      unitPriceProvided,
     };
   });
 }
 
+function forceTaxableTokens(args: Record<string, unknown>): Set<string> {
+  if (!Array.isArray(args.forceTaxableLineIds) || !args.forceTaxableLineIds.length) return new Set();
+  return new Set(args.forceTaxableLineIds.map((item, index) => {
+    const text = String(item ?? '').trim();
+    if (!text) throw new Error(`forceTaxableLineIds[${index}] is empty.`);
+    return text;
+  }));
+}
+
+function lineForcedTaxable(tokens: Set<string>, index: number, lineId: string | null): boolean {
+  if (!tokens.size) return false;
+  if (lineId && tokens.has(lineId)) return true;
+  return tokens.has(String(index));
+}
+
 function salesLines(args: Record<string, unknown>): Record<string, unknown>[] {
-  return parsedSalesLines(args).map((row) => row.line);
+  const forced = forceTaxableTokens(args);
+  return parsedSalesLines(args).map((row, index) => {
+    if (!lineForcedTaxable(forced, index, row.lineId)) return row.line;
+    const detail = ((row.line.SalesItemLineDetail || {}) as Record<string, unknown>);
+    detail.TaxCodeRef = { value: 'TAX' };
+    row.line.SalesItemLineDetail = detail;
+    return row.line;
+  });
+}
+
+/** Tax detail that keeps the code. Creates that hold a code send UseAutomatedSalesTax false. */
+export function heldTaxDetail(taxCodeId: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { UseAutomatedSalesTax: false, TxnTaxCodeRef: { value: taxCodeId }, ...extra };
+}
+
+function liveShipFields(invoice: Record<string, unknown> | null): Record<string, unknown> {
+  if (!invoice) return {};
+  const ship = addressArg(invoice.ShipAddr);
+  const shipFrom = addressArg(invoice.ShipFromAddr);
+  const out: Record<string, unknown> = {};
+  if (ship) out.ShipAddr = ship;
+  if (shipFrom) out.ShipFromAddr = shipFrom;
+  return out;
 }
 
 export function buildInvoice(args: Record<string, unknown>): QboPlan {
+  if (flagTrue(args.restoreTaxCode)) return buildInvoiceRestoreTaxCode(args);
   const settingLineTax = Array.isArray(args.setLineTaxCodes);
   if (settingLineTax && (hasShipAddress(args) || flagTrue(args.cdtfaVerified) || flagTrue(args.reuseLiveAddress))) {
     throw new Error('setLineTaxCodes cannot be combined with a ship-address update.');
@@ -461,7 +610,10 @@ export function buildInvoice(args: Record<string, unknown>): QboPlan {
     if (hasLines) throw new Error('totalTax cannot be combined with lines. A full update would drop the saved addresses and tax detail.');
     if (!syncToken) throw new Error('totalTax needs syncToken: the SyncToken you read. Confirm refuses when QuickBooks has a different one.');
     if (suppliedNote) throw new Error('totalTax cannot be combined with privateNote. Send the note as its own update.');
-    body.TxnTaxDetail = { TxnTaxCodeRef: { value: qboId(args.txnTaxCodeId, 'txnTaxCodeId') }, TotalTax: money(args.totalTax, 'totalTax') };
+    const taxCodeId = qboId(args.txnTaxCodeId, 'txnTaxCodeId');
+    const live = args.liveInvoice && typeof args.liveInvoice === 'object' ? (args.liveInvoice as Record<string, unknown>) : null;
+    body.TxnTaxDetail = heldTaxDetail(taxCodeId, { TotalTax: money(args.totalTax, 'totalTax') });
+    Object.assign(body, liveShipFields(live));
 
   }
   if (id) {
@@ -491,8 +643,13 @@ export function buildInvoice(args: Record<string, unknown>): QboPlan {
     plan.read = { path: `/invoice/${id}`, apply: 'syncToken' };
     plan.changes = { expectedSyncToken: syncToken, totalTax: (body.TxnTaxDetail as { TotalTax: number }).TotalTax, txnTaxCodeId: taxCode };
     plan.expectTaxCode = taxCode;
-  } else if (id && !syncToken) {
+  } else if (id) {
     plan.read = { path: `/invoice/${id}`, apply: 'syncToken' };
+    if (syncToken) plan.changes = { expectedSyncToken: syncToken };
+  }
+  const liveForPin = args.liveInvoice && typeof args.liveInvoice === 'object' ? args.liveInvoice as Record<string, unknown> : null;
+  if (id && liveForPin && plan.body && (plan.read?.apply === 'syncToken' || plan.read?.apply === 'appendPrivateNote')) {
+    holdLiveInvoiceTax(plan, plan.body, liveForPin);
   }
   return plan;
 }
@@ -683,7 +840,14 @@ export function buildAttachNote(args: Record<string, unknown>): QboPlan {
     path: `/${pathName}`,
     body,
   };
-  if (!syncToken) plan.read = { path: `/${pathName}/${entityId}`, apply: modeRaw === 'customer_memo' ? 'customerMemo' : 'privateNote' };
+  if (entityType === 'Invoice') {
+    plan.read = { path: `/invoice/${entityId}`, apply: modeRaw === 'customer_memo' ? 'customerMemo' : 'privateNote' };
+    if (syncToken) plan.changes = { expectedSyncToken: syncToken };
+    const live = args.liveInvoice && typeof args.liveInvoice === 'object' ? args.liveInvoice as Record<string, unknown> : null;
+    if (live) holdLiveInvoiceTax(plan, body, live);
+  } else if (!syncToken) {
+    plan.read = { path: `/${pathName}/${entityId}`, apply: 'privateNote' };
+  }
   return plan;
 }
 
@@ -908,6 +1072,7 @@ export function applyRead(plan: QboPlan, fetched: Record<string, unknown>): Reco
     body.Id = qboId(entity.Id ?? body.Id, 'Id');
     body.SyncToken = syncToken;
     if (next) body.PrivateNote = next;
+    if (plan.entity === 'Invoice') holdLiveInvoiceTax(plan, body, entity);
     return body;
   }
   const syncToken = typeof entity.SyncToken === 'string' ? entity.SyncToken : '';
@@ -945,14 +1110,100 @@ export function applyRead(plan: QboPlan, fetched: Record<string, unknown>): Reco
     return { ...setLineTaxInvoiceBody(entity, changes.setLineTaxCodes), SyncToken: syncToken };
   }
   if (plan.read?.apply === 'invoiceLines') {
-    const changes = plan.changes as { lines: unknown; expectedTotal: number; expectedTotalTax: number };
-    return { ...invoiceLineUpdateBody({ ...argsFromLineChanges(changes), liveInvoice: entity }), SyncToken: syncToken };
+    const changes = plan.changes as { lines: unknown; expectedTotal: number; expectedTotalTax: number; forceTaxableLineIds?: unknown };
+    return { ...invoiceLineUpdateBody({ ...argsFromLineChanges(changes), liveInvoice: entity, forceTaxableLineIds: changes.forceTaxableLineIds }), SyncToken: syncToken };
+  }
+  if (plan.read?.apply === 'restoreTaxCode') {
+    const changes = plan.changes as { txnTaxCodeId: string };
+    const ship = addressArg(entity.ShipAddr);
+    const shipFrom = addressArg(entity.ShipFromAddr);
+    if (!ship && !shipFrom) {
+      throw new Error(`${plan.entity} ${String(entity.Id ?? '')} has no ShipAddr or ShipFromAddr. Nothing was posted.`);
+    }
+    body.TxnTaxDetail = heldTaxDetail(changes.txnTaxCodeId);
+    if (ship) body.ShipAddr = ship;
+    if (shipFrom) body.ShipFromAddr = shipFrom;
+    delete body.Line;
+  }
+  if (plan.entity === 'Invoice' && plan.action === 'update' && plan.read?.apply !== 'void') {
+    holdLiveInvoiceTax(plan, body, entity);
   }
   return body;
 }
 
+/** Resend the live tax code with Automated Sales Tax off, plus the live ship addresses, on every invoice update. */
+function holdLiveInvoiceTax(plan: QboPlan, body: Record<string, unknown>, entity: Record<string, unknown>): void {
+  const detail = (entity.TxnTaxDetail || {}) as { TxnTaxCodeRef?: { value?: unknown } };
+  const liveCode = detail.TxnTaxCodeRef?.value;
+  if (!body.TxnTaxDetail && liveCode != null && String(liveCode).trim()) {
+    body.TxnTaxDetail = heldTaxDetail(String(liveCode));
+  }
+  const ships = liveShipFields(entity);
+  if (!body.ShipAddr && ships.ShipAddr) body.ShipAddr = ships.ShipAddr;
+  if (!body.ShipFromAddr && ships.ShipFromAddr) body.ShipFromAddr = ships.ShipFromAddr;
+  if (plan.expectSavedTax || plan.expectLineTax || plan.expectInvoiceTotals || plan.expectTaxCode) return;
+  const sent = (body.TxnTaxDetail as { TxnTaxCodeRef?: { value?: unknown } } | undefined)?.TxnTaxCodeRef?.value;
+  if (sent == null || String(sent).trim() === '') return;
+  plan.expectTaxCode = String(sent);
+  const rates = taxRateIdsOf(entity.TxnTaxDetail);
+  if (rates.length) plan.expectTaxRateIds = rates;
+}
+
+function taxRateIdsOf(detail: unknown): string[] {
+  const lines = Array.isArray((detail as { TaxLine?: unknown } | null)?.TaxLine) ? (detail as { TaxLine: unknown[] }).TaxLine : [];
+  return [...new Set(lines.map((line) => String((line as { TaxLineDetail?: { TaxRateRef?: { value?: unknown } } })?.TaxLineDetail?.TaxRateRef?.value ?? '')).filter(Boolean))];
+}
+
+function rateDriftReason(priorDetail: unknown, savedDetail: unknown): { reason: string | null; savedRateIds: string[] } {
+  const priorIds = taxRateIdsOf(priorDetail);
+  const savedRateIds = taxRateIdsOf(savedDetail);
+  if (!priorIds.length) return { reason: null, savedRateIds };
+  const extra = savedRateIds.filter((id) => !priorIds.includes(id));
+  const missing = priorIds.filter((id) => !savedRateIds.includes(id));
+  if (!extra.length && !missing.length) return { reason: null, savedRateIds };
+  return { reason: `Saved tax rates ${savedRateIds.join(', ') || 'none'}, expected ${priorIds.join(', ')}.`, savedRateIds };
+}
+
+function assertQtyTimesPrice(qty: unknown, unitPrice: unknown, amount: unknown, label: string): void {
+  const quantity = Number(qty);
+  const unit = Number(unitPrice);
+  const total = Number(amount);
+  if (!Number.isFinite(quantity) || !Number.isFinite(unit) || !Number.isFinite(total)) return;
+  if (Math.abs(quantity * unit - total) > 0.005) {
+    throw new Error(`Line ${label} amount ${total} is not qty ${quantity} times unit price ${unit}.`);
+  }
+}
+
 function argsFromLineChanges(changes: { lines: unknown; expectedTotal: number; expectedTotalTax: number }): Record<string, unknown> {
   return { lines: changes.lines, expectedTotal: changes.expectedTotal, expectedTotalTax: changes.expectedTotalTax };
+}
+
+function buildInvoiceRestoreTaxCode(args: Record<string, unknown>): QboPlan {
+  const id = qboId(args.id, 'id');
+  const syncToken = optString(args, 'syncToken');
+  if (!syncToken) throw new Error('restoreTaxCode needs syncToken: the SyncToken you read.');
+  if (Array.isArray(args.lines) && args.lines.length) throw new Error('restoreTaxCode cannot be combined with lines.');
+  if (args.totalTax !== undefined && args.totalTax !== null && args.totalTax !== '') throw new Error('restoreTaxCode cannot be combined with totalTax.');
+  if (args.expectedTotalTax === undefined || args.expectedTotalTax === null || args.expectedTotalTax === '') {
+    throw new Error('restoreTaxCode needs expectedTotalTax. Confirm fails when the saved TotalTax does not match.');
+  }
+  const expectedTotalTax = moneyAllowZero(args.expectedTotalTax, 'expectedTotalTax');
+  const taxCodeId = qboId(args.txnTaxCodeId, 'txnTaxCodeId');
+  const rateIds = rateIdList(args.expectedTaxRateIds);
+  const live = args.liveInvoice && typeof args.liveInvoice === 'object' ? (args.liveInvoice as Record<string, unknown>) : null;
+  if (!live) throw new Error('restoreTaxCode needs the live invoice so ShipAddr and ShipFromAddr are resent.');
+  const ships = liveShipFields(live);
+  if (!ships.ShipAddr && !ships.ShipFromAddr) throw new Error(`Invoice ${id} has no ShipAddr or ShipFromAddr. Automated Sales Tax would use the company address.`);
+  return {
+    tool: 'qbo_invoice',
+    entity: 'Invoice',
+    action: 'update',
+    path: '/invoice',
+    body: { Id: id, SyncToken: syncToken, sparse: true, TxnTaxDetail: heldTaxDetail(taxCodeId), ...ships },
+    read: { path: `/invoice/${id}`, apply: 'restoreTaxCode' },
+    changes: { expectedSyncToken: syncToken, txnTaxCodeId: taxCodeId, rateIds, expectedTotalTax },
+    expectSavedTax: { taxCodeId, rateIds, totalTax: expectedTotalTax },
+  };
 }
 
 /** A structured QuickBooks address object, or null. Keeps the address Id so QuickBooks reuses the saved record. */
@@ -1170,8 +1421,9 @@ export function inspectSavedInvoiceTax(json: unknown, expected: { taxCodeId: str
   }
   if (taxReviewStatus === 'AST_TAX_OVERRIDE') codeReasons.push('TaxReviewStatus is AST_TAX_OVERRIDE.');
   if (!linesUnchanged) codeReasons.push('Invoice lines changed.');
+  if (detail.UseAutomatedSalesTax === true) codeReasons.push('UseAutomatedSalesTax is on.');
   const amountReasons: string[] = [];
-  if (savedTotalTax == null || Math.abs(savedTotalTax - expected.totalTax) > 0.01) {
+  if (expected.totalTax != null && (savedTotalTax == null || Math.abs(savedTotalTax - expected.totalTax) > 0.01)) {
     amountReasons.push(`Saved TotalTax ${savedTotalTax ?? 'missing'} does not match expected ${expected.totalTax}.`);
   }
   const reasons = [...codeReasons, ...amountReasons];
@@ -1199,6 +1451,8 @@ export function inspectSavedLineTax(json: unknown, expected: { totalTax: number;
   if (priorDetail.UseAutomatedSalesTax === false && detail.UseAutomatedSalesTax === true) {
     codeReasons.push('UseAutomatedSalesTax was turned on.');
   }
+  const rates = rateDriftReason(priorDetail, detail);
+  if (rates.reason) codeReasons.push(rates.reason);
   const priorLines: any[] = Array.isArray(before?.Line) ? before.Line : [];
   const savedLines: any[] = Array.isArray(saved?.Line) ? saved.Line : [];
   const savedById = new Map(savedLines.filter((line) => line?.Id != null && String(line.Id) !== '').map((line) => [String(line.Id), line]));
@@ -1242,11 +1496,11 @@ export function inspectSavedLineTax(json: unknown, expected: { totalTax: number;
   }
   const reasons = [...codeReasons, ...amountReasons];
   const status = !reasons.length ? 'ok' : codeReasons.length ? 'tax_code_changed' : 'tax_mismatch';
-  return { ok: status === 'ok', status, reasons, savedTaxCodeId, savedRateIds: [], savedTotalTax, taxReviewStatus, linesUnchanged };
+  return { ok: status === 'ok', status, reasons, savedTaxCodeId, savedRateIds: rates.savedRateIds, savedTotalTax, taxReviewStatus, linesUnchanged };
 }
 
 /** Post-write check for an invoice line update. totalTax may be 0. TotalAmt is the invoice total. */
-export function inspectSavedInvoiceTotals(json: unknown, expected: { totalTax: number; totalAmt: number }, prior: unknown): SavedTaxInspection {
+export function inspectSavedInvoiceTotals(json: unknown, expected: { totalTax: number; totalAmt: number; itemChanges?: { lineId: string; itemId: string; previousAccountId: string | null }[] }, prior: unknown): SavedTaxInspection {
   const saved = invoiceEntity(json);
   const before = invoiceEntity(prior);
   const detail = saved?.TxnTaxDetail || {};
@@ -1267,9 +1521,21 @@ export function inspectSavedInvoiceTotals(json: unknown, expected: { totalTax: n
   if (priorDetail.UseAutomatedSalesTax === false && detail.UseAutomatedSalesTax === true) {
     codeReasons.push('UseAutomatedSalesTax was turned on.');
   }
+  const rates = rateDriftReason(priorDetail, detail);
+  if (rates.reason) codeReasons.push(rates.reason);
   const priorLines: any[] = Array.isArray(before?.Line) ? before.Line : [];
   const savedLines: any[] = Array.isArray(saved?.Line) ? saved.Line : [];
   const lineReasons = missingInvoiceLines(priorLines, savedLines);
+  const savedById = new Map(savedLines.filter((line) => line?.Id != null && String(line.Id) !== '').map((line) => [String(line.Id), line]));
+  for (const change of expected.itemChanges || []) {
+    const after = savedById.get(change.lineId);
+    const item = after?.SalesItemLineDetail?.ItemRef?.value;
+    const account = after?.SalesItemLineDetail?.ItemAccountRef?.value;
+    if (String(item ?? '') !== change.itemId) lineReasons.push(`Line ${change.lineId} item is ${item ?? 'none'}, expected ${change.itemId}.`);
+    if (change.previousAccountId && String(account ?? '') === String(change.previousAccountId)) {
+      lineReasons.push(`Line ${change.lineId} still posts to account ${change.previousAccountId}.`);
+    }
+  }
   const amountReasons: string[] = [];
   if (savedTotalTax == null || Math.abs(savedTotalTax - expected.totalTax) > 0.01) {
     amountReasons.push(`Saved TotalTax ${savedTotalTax ?? 'missing'} does not match expected ${expected.totalTax}.`);
@@ -1279,7 +1545,7 @@ export function inspectSavedInvoiceTotals(json: unknown, expected: { totalTax: n
   }
   const reasons = [...codeReasons, ...lineReasons, ...amountReasons];
   const status = !reasons.length ? 'ok' : codeReasons.length || lineReasons.length ? 'tax_code_changed' : 'tax_mismatch';
-  return { ok: status === 'ok', status, reasons, savedTaxCodeId, savedRateIds: [], savedTotalTax, taxReviewStatus, linesUnchanged: lineReasons.length === 0 };
+  return { ok: status === 'ok', status, reasons, savedTaxCodeId, savedRateIds: rates.savedRateIds, savedTotalTax, taxReviewStatus, linesUnchanged: lineReasons.length === 0 };
 }
 
 function lineTypeCounts(lines: any[]): Map<string, number> {
@@ -1381,13 +1647,19 @@ export function invoiceLineUpdateBody(args: Record<string, unknown>): Record<str
   const invoice = args.liveInvoice && typeof args.liveInvoice === 'object' ? (args.liveInvoice as Record<string, unknown>) : null;
   if (!invoice) throw new Error('Invoice line update needs the live invoice.');
   const edits = parsedSalesLines(args);
+  const forced = forceTaxableTokens(args);
   const existing = Array.isArray(invoice.Line) ? (invoice.Line as Record<string, any>[]) : [];
+  let salesIndex = -1;
   const used = new Set<string>();
   const additions = edits.filter((row) => !row.lineId).map((row) => row.line);
   const next: Record<string, unknown>[] = [];
   let added = false;
   const pushAdditions = () => {
     if (added) return;
+    for (const line of additions) {
+      const row = line as { Amount?: unknown; SalesItemLineDetail?: { Qty?: unknown; UnitPrice?: unknown } };
+      assertQtyTimesPrice(row.SalesItemLineDetail?.Qty, row.SalesItemLineDetail?.UnitPrice, row.Amount, 'new');
+    }
     next.push(...additions);
     added = true;
   };
@@ -1399,19 +1671,27 @@ export function invoiceLineUpdateBody(args: Record<string, unknown>): Record<str
       continue;
     }
     if (type === 'SalesItemLineDetail') {
+      salesIndex += 1;
       const id = line?.Id == null ? '' : String(line.Id);
       const edit = id ? edits.find((row) => row.lineId === id) : undefined;
+      const forceTax = lineForcedTaxable(forced, salesIndex, id || null);
       if (!edit || !id) {
-        next.push(copyInvoiceLine(line, null));
+        next.push(copyInvoiceLine(line, forceTax ? 'TAX' : null));
         continue;
       }
       used.add(id);
       const detail = { ...(line.SalesItemLineDetail || {}) } as Record<string, any>;
       const builtDetail = (edit.line.SalesItemLineDetail || {}) as Record<string, any>;
+      const previousItem = detail.ItemRef?.value;
+      const nextItem = builtDetail.ItemRef?.value;
       detail.ItemRef = builtDetail.ItemRef;
-      detail.Qty = builtDetail.Qty;
-      detail.UnitPrice = builtDetail.UnitPrice;
+      if (edit.quantityProvided) detail.Qty = builtDetail.Qty;
+      if (edit.unitPriceProvided) detail.UnitPrice = builtDetail.UnitPrice;
+      else if (Number(detail.Qty)) detail.UnitPrice = edit.amount / Number(detail.Qty);
+      if (previousItem != null && String(previousItem) !== String(nextItem ?? '')) delete detail.ItemAccountRef;
       if (builtDetail.TaxCodeRef) detail.TaxCodeRef = builtDetail.TaxCodeRef;
+      if (forceTax) detail.TaxCodeRef = { value: 'TAX' };
+      assertQtyTimesPrice(detail.Qty, detail.UnitPrice, edit.amount, id);
       const out: Record<string, unknown> = {
         Id: id,
         Amount: edit.amount,
@@ -1440,17 +1720,35 @@ export function invoiceLineUpdateBody(args: Record<string, unknown>): Record<str
   for (const line of next) {
     if (line.DetailType === 'SubTotalLineDetail') line.Amount = lineSum;
   }
-  const detail = (invoice.TxnTaxDetail || {}) as { TxnTaxCodeRef?: { value?: unknown }; UseAutomatedSalesTax?: unknown };
+  const detail = (invoice.TxnTaxDetail || {}) as { TxnTaxCodeRef?: { value?: unknown } };
   const taxCodeId = detail.TxnTaxCodeRef?.value;
   if (taxCodeId == null || String(taxCodeId).trim() === '') throw new Error(`Invoice ${String(invoice.Id ?? '')} has no TxnTaxCodeRef to keep.`);
-  const taxDetail: Record<string, unknown> = { TxnTaxCodeRef: { value: String(taxCodeId) } };
-  if (detail.UseAutomatedSalesTax === false) taxDetail.UseAutomatedSalesTax = false;
   return {
     Id: qboId(invoice.Id, 'Id'),
     sparse: true,
     Line: next,
-    TxnTaxDetail: taxDetail,
+    TxnTaxDetail: heldTaxDetail(String(taxCodeId)),
+    ...liveShipFields(invoice),
   };
+}
+
+function itemChangesFromUpdate(invoice: Record<string, unknown>, body: Record<string, unknown>): { lineId: string; itemId: string; previousAccountId: string | null }[] {
+  const prior = new Map((Array.isArray(invoice.Line) ? invoice.Line as Record<string, any>[] : [])
+    .filter((line) => line?.DetailType === 'SalesItemLineDetail' && line?.Id != null)
+    .map((line) => [String(line.Id), line]));
+  const next = Array.isArray(body.Line) ? body.Line as Record<string, any>[] : [];
+  const changes: { lineId: string; itemId: string; previousAccountId: string | null }[] = [];
+  for (const line of next) {
+    if (line?.DetailType !== 'SalesItemLineDetail' || line.Id == null) continue;
+    const before = prior.get(String(line.Id));
+    if (!before) continue;
+    const previousItem = before.SalesItemLineDetail?.ItemRef?.value;
+    const nextItem = line.SalesItemLineDetail?.ItemRef?.value;
+    if (previousItem == null || String(previousItem) === String(nextItem ?? '')) continue;
+    const previousAccount = before.SalesItemLineDetail?.ItemAccountRef?.value;
+    changes.push({ lineId: String(line.Id), itemId: String(nextItem ?? ''), previousAccountId: previousAccount == null ? null : String(previousAccount) });
+  }
+  return changes;
 }
 
 function buildInvoiceLineUpdate(args: Record<string, unknown>, id: string, syncToken: string | undefined, noteText: string | undefined): QboPlan {
@@ -1461,7 +1759,9 @@ function buildInvoiceLineUpdate(args: Record<string, unknown>, id: string, syncT
   const expectedTotal = moneyAllowZero(args.expectedTotal, 'expectedTotal');
   const expectedTotalTax = moneyAllowZero(args.expectedTotalTax, 'expectedTotalTax');
   const live = args.liveInvoice && typeof args.liveInvoice === 'object' ? (args.liveInvoice as Record<string, unknown>) : null;
-  const body = live ? { ...invoiceLineUpdateBody(args), SyncToken: syncToken } : null;
+  const built = live ? invoiceLineUpdateBody(args) : null;
+  const body = built ? { ...built, SyncToken: syncToken } : null;
+  const itemChanges = live && built ? itemChangesFromUpdate(live, built) : [];
   return {
     tool: 'qbo_invoice',
     entity: 'Invoice',
@@ -1469,8 +1769,8 @@ function buildInvoiceLineUpdate(args: Record<string, unknown>, id: string, syncT
     path: '/invoice',
     body,
     read: { path: `/invoice/${id}`, apply: 'invoiceLines' },
-    changes: { expectedSyncToken: syncToken, lines: args.lines, expectedTotal, expectedTotalTax },
-    expectInvoiceTotals: { totalTax: expectedTotalTax, totalAmt: expectedTotal },
+    changes: { expectedSyncToken: syncToken, lines: args.lines, expectedTotal, expectedTotalTax, forceTaxableLineIds: args.forceTaxableLineIds },
+    expectInvoiceTotals: { totalTax: expectedTotalTax, totalAmt: expectedTotal, ...(itemChanges.length ? { itemChanges } : {}) },
   };
 }
 
@@ -1493,13 +1793,11 @@ export function setLineTaxInvoiceBody(invoice: Record<string, unknown>, changes:
   const detail = (invoice.TxnTaxDetail || {}) as { TxnTaxCodeRef?: { value?: unknown }; UseAutomatedSalesTax?: unknown };
   const taxCodeId = detail.TxnTaxCodeRef?.value;
   if (taxCodeId == null || String(taxCodeId).trim() === '') throw new Error(`Invoice ${id} has no TxnTaxCodeRef to keep.`);
-  const taxDetail: Record<string, unknown> = { TxnTaxCodeRef: { value: String(taxCodeId) } };
-  if (detail.UseAutomatedSalesTax === false) taxDetail.UseAutomatedSalesTax = false;
   const body: Record<string, unknown> = {
     Id: qboId(invoice.Id, 'Id'),
     sparse: true,
     Line: outLines,
-    TxnTaxDetail: taxDetail,
+    TxnTaxDetail: heldTaxDetail(String(taxCodeId)),
   };
   if (invoice.CustomerRef && typeof invoice.CustomerRef === 'object') body.CustomerRef = { ...(invoice.CustomerRef as Record<string, unknown>) };
   if (typeof invoice.TxnDate === 'string' && invoice.TxnDate) body.TxnDate = invoice.TxnDate;
@@ -1632,7 +1930,7 @@ export function retaxInvoiceBody(invoice: Record<string, unknown>, lineIds: stri
     Id: qboId(invoice.Id, 'Id'),
     sparse: true,
     Line: outLines,
-    TxnTaxDetail: { TxnTaxCodeRef: { value: txnTaxCodeId } },
+    TxnTaxDetail: heldTaxDetail(txnTaxCodeId),
     ShipFromAddr: shipFrom,
   };
   if (ship) body.ShipAddr = ship;

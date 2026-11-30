@@ -5,7 +5,7 @@
 import type { McpToolDefinition, McpToolResult } from './protocol.ts';
 import { runRelinkDeposit } from '../quickbooks/deposit-relink.ts';
 import { runQboWrite, writeRealmQuery, type QboWriteDeps } from '../quickbooks/durable-write.ts';
-import { checkInvoiceLineUpdate, checkInvoiceRetax, checkSetLineTax } from '../quickbooks/invoice-retax.ts';
+import { checkForceTaxableLines, checkInvoiceLineUpdate, checkInvoiceRetax, checkSetLineTax, readLiveInvoice } from '../quickbooks/invoice-retax.ts';
 import { checkItemTaxCategory } from '../quickbooks/item-tax-category.ts';
 import { runJobberInvoiceImport } from '../quickbooks/jobber-invoice-import.ts';
 import { runBatchRevert } from '../quickbooks/revert-batch.ts';
@@ -75,7 +75,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
   ),
   tool(
     'qbo_deposit',
-    'Create a QuickBooks deposit into a bank account. A line is either an account amount or an existing payment (paymentId) being deposited. A negative account amount is a fee line, such as a Jobber card or ACH fee, so the deposit total can match a net payout. Preview is the default. confirm:true posts to whatever environment the env vars select. Does not delete.',
+    'Create a QuickBooks deposit into a bank account. A line is either an account amount or an existing payment (paymentId) being deposited. A negative account amount is a fee line, such as a Jobber card or ACH fee, so the deposit total can match a net payout. A fee line entity is DepositLineDetail.Entity {value, name, type} with type CUSTOMER or VENDOR, matching deposit 38538. Omit entityType or entityName and the tool looks the id up. Preview shows that exact payload. Confirm re-reads each payment and refuses when it is not in Undeposited Funds, already linked to a deposit, has an unapplied amount, or its amount changed. After the write, a sent entity that is missing from the saved line fails the check. confirm:true posts to whatever environment the env vars select. Does not delete.',
     {
       depositToAccountId: { type: 'string' },
       txnDate: { type: 'string' },
@@ -92,8 +92,9 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
             accountId: { type: 'string', description: 'Income or expense account when not depositing a payment.' },
             paymentId: { type: 'string', description: 'Existing payment to move out of Undeposited Funds.' },
             description: { type: 'string' },
-            entityType: { type: 'string' },
-            entityId: { type: 'string' },
+            entityType: { type: 'string', description: 'CUSTOMER or VENDOR. Omit to look the entityId up.' },
+            entityId: { type: 'string', description: 'Customer or vendor on a non-payment line, such as Jobber 2385 on the fee line.' },
+            entityName: { type: 'string', description: 'Display name on Entity, such as Jobber. Omit to look it up.' },
           },
         },
       },
@@ -155,7 +156,9 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
         description: 'Update only, with syncToken and txnTaxCodeId, without lines, totalTax or other fields. Re-saves the invoice so QuickBooks computes the tax itself (no override): resends the live Line array sparse with these line ids set TAX (their TaxClassificationRef is dropped, a harmless defensive step since QuickBooks takes the class from the item), plus the live ShipAddr/ShipFromAddr and TxnTaxCodeRef. Refused when a listed line item is not Taxable, the SyncToken changed, the invoice has no ShipFromAddr, or it has any line other than sales and subtotal lines (a sparse Line array would delete discount, description-only or group lines). If the saved code, county rate or NetAmountTaxable is not what was asked, the result is ok:false with status tax_code_changed.',
       },
       totalTax: { type: 'number', description: 'Under Automated Sales Tax QuickBooks prorates this over the code it assigns and may replace TxnTaxCodeRef (saved code is checked and flagged as taxCodeChanged); prefer retaxLineIds. Update only, without lines or privateNote, and requires syncToken. Sparse-sets TxnTaxDetail.TotalTax (a tax override) so the saved tax matches the billed tax. Confirm refuses when the live SyncToken differs. Lines and addresses stay as saved. On a cdtfaVerified ship-address update this is optional: it sets TotalTax on the partner tax code. Omit it so QuickBooks applies that code\'s rates. A TotalTax-only payload leaves AST_TAX_OVERRIDE and fails the ship-address post-check.' },
-      txnTaxCodeId: { type: 'string', description: 'Required with totalTax: the TaxCode id to keep on TxnTaxDetail, for example 3.' },
+      txnTaxCodeId: { type: 'string', description: 'Required with totalTax or restoreTaxCode: the TaxCode id to keep on TxnTaxDetail, for example 3.' },
+      restoreTaxCode: { type: 'boolean', description: 'Tax-only update. Sends UseAutomatedSalesTax false, TxnTaxCodeRef, and the live ShipAddr and ShipFromAddr. Does not send lines or TotalTax. Requires syncToken, txnTaxCodeId, expectedTaxRateIds, and expectedTotalTax. Confirm fails when the saved code, TaxRateRef list, or TotalTax differs. Use this to put invoice 39425 back on code 3 with rates 3, 4 and 5.' },
+      forceTaxableLineIds: { type: 'array', items: { type: 'string' }, description: 'On create, 0-based indexes of lines to send as TAX. On update, those indexes or line ids. Marks the line TAX even when the QuickBooks item is Taxable false. An exempt tax category still refuses the write. Invoice 5886 uses index 0 for a $71 contactor plus an absorb line on item 1715.' },
       cdtfaVerified: { type: 'boolean', description: 'Required to pin expectedTaxCodeId with UseAutomatedSalesTax false. The caller has checked CDTFA that this jobsite is unincorporated even though the mailing city is a city QuickBooks geocodes inside city limits (Temecula). Pass shipAddr and/or shipFromAddr, or reuseLiveAddress.' },
       reuseLiveAddress: { type: 'boolean', description: 'With cdtfaVerified, resend ShipAddr and ShipFromAddr exactly as they were read. Do not pass shipAddr or shipFromAddr. The customer-visible address stays as it is; only the tax hold is applied.' },
       shipAddr: {
@@ -290,7 +293,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
   ),
   tool(
     'qbo_attach_note',
-    'Attach a memo or note to a QuickBooks transaction. mode private_note (default) sets PrivateNote. mode customer_memo sets Invoice CustomerMemo and does not email. mode attachable creates an Attachable note with IncludeOnSend false. Preview is the default. confirm:true posts to whatever environment the env vars select.',
+    'Attach a memo or note to a QuickBooks transaction. mode private_note (default) sets PrivateNote. mode customer_memo sets Invoice CustomerMemo and does not email. On an Invoice, both modes read the invoice and resend UseAutomatedSalesTax false, the held TxnTaxCodeRef, and the ship addresses. Confirm fails when the saved code or rate ids differ, and writes that on the audit row. mode attachable creates an Attachable note with IncludeOnSend false. Preview is the default. confirm:true posts to whatever environment the env vars select.',
     {
       entityType: { type: 'string' },
       entityId: { type: 'string' },
@@ -349,6 +352,11 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
       itemIds: { type: 'object', additionalProperties: { type: 'string' }, description: 'Jobber line name to QuickBooks item id. Matching ignores case and skips the name lookup. Service Call maps to 1010000962 unless this map sets it. Fallback rules (hoist 1519, parts 391, labor 30) run only when this map and an exact QuickBooks name both miss. The preview line fallbackItemUsed is true when a fallback id was used.' },
       discountTaxable: { type: 'boolean', description: 'Force the Jobber discount line to TAX (true) or NON (false). One invoice only. When omitted, the import computes tax both ways and keeps the closer side within $0.01 of the Jobber tax. A tie stays NON. If neither fits, that invoice is refused. The preview discountTax reports the side, the tax both ways, and bothMatch.' },
       negativeLinesNonTaxable: { type: 'boolean', description: 'Force every negative Jobber line item to NON. One invoice only. When omitted, a negative line Jobber marked taxable stays TAX when that matches Jobber tax within $0.01 (a warranty credit) and is sent NON when taxable would not match, including a negative taxable sum or a Jobber tax of $0.' },
+      forceTaxableLineIds: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Jobber line ids, or 0-based line indexes, to send as TAX even when Jobber marks the line non-taxable or the QuickBooks item is Taxable false. One invoice only. An exempt tax category still refuses the invoice. Invoice 5886 forces the $71 contactor line TAX so the tax is $5.50, with an absorb line on item 1715.',
+      },
       forceNonTaxableLineIds: {
         type: 'array',
         items: { type: 'string' },
@@ -388,7 +396,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
   ),
   tool(
     'qbo_relink_deposit',
-    'Replace one deposit line that posts to an income account (4010 Sales) with a ReceivePayment of the same amount applied to an invoice, then link that payment on the deposit. The deposit total does not change, so the bank reconciliation stays, and the invoice is the only income. Preview is the default and does not read QuickBooks. confirm:true posts to whatever environment the env vars select and requires batchId. qbo_revert_batch restores the deposit, then deletes the payment. salesAccountId is the QuickBooks account id. Pass lineId when more than one line has that amount. Each relink gets its own Intuit requestid built from the batch, deposit, line, invoice, customer and amount, so several relinks on one deposit do not replay each other. requestId is not accepted. Retries must pass identical arguments: lineId and salesAccountId are part of the key, so adding, dropping or changing either one gives a new key. Before creating the payment it refuses when the invoice already has a payment for that amount and customer that is not on a deposit. After the payment is created it must match the requested amount, customer and invoice, and the saved deposit must have a higher SyncToken and link the new payment, or the call throws.',
+    'Replace one deposit line that posts to an income account with a payment of the same amount, then link that payment on the deposit. The deposit total does not change. Pass existingPaymentId to use a payment that already exists (nothing is created and nothing is deleted). Otherwise it creates a ReceivePayment applied to the invoice. That payment must be in Undeposited Funds, with no deposit link and unapplied 0. Its customer and amount must match the deposit line, or the customer must be listed in customerAliasIds. Preview is the default and does not read QuickBooks. confirm:true posts to whatever environment the env vars select and requires batchId. qbo_revert_batch restores the deposit, then deletes a payment this call created. It does not delete an existingPaymentId. salesAccountId is the QuickBooks account id. Pass lineId when more than one line has that amount. Each relink gets its own Intuit requestid. requestId is not accepted. Retries must pass identical arguments. Before creating a payment it refuses when the invoice already has an unlinked payment for that amount and customer. After the write, the saved deposit must have a higher SyncToken, link the payment, and keep the same total, or the call throws.',
     {
       depositId: { type: 'string' },
       lineId: { type: 'string', description: 'Deposit line id to remove. Optional when amount and salesAccountId match one line.' },
@@ -399,8 +407,10 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
       txnDate: { type: 'string', description: 'YYYY-MM-DD payment date.' },
       paymentRefNum: { type: 'string' },
       privateNote: { type: 'string' },
+      existingPaymentId: { type: 'string', description: 'Link this existing payment instead of creating one. salesAccountId is required. The payment must be in Undeposited Funds (account id, not the account name), with no deposit link and unapplied 0. Preview reads the deposit and payment and shows the line customer, payment customer, invoice DocNumber, and line description. An alias is accepted only when that DocNumber or PaymentRefNum appears on the line, such as Invoice #5977 for DocNumber 5977.' },
+      customerAliasIds: { type: 'array', items: { type: 'string' }, description: 'Other customer ids for the same person as the deposit line. Used only when the payment customer differs, and only if the line text contains the payment invoice DocNumber or PaymentRefNum.' },
     },
-    ['depositId', 'amount', 'invoiceId', 'customerId', 'txnDate']
+    ['depositId', 'amount']
   ),
   tool(
     'qbo_revert_batch',
@@ -409,6 +419,50 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
     ['batchId']
   ),
 ];
+
+function partyName(row: unknown): string {
+  if (!row || typeof row !== 'object') return '';
+  const record = row as { DisplayName?: unknown; Name?: unknown };
+  const display = typeof record.DisplayName === 'string' ? record.DisplayName.trim() : '';
+  if (display) return display;
+  return typeof record.Name === 'string' ? record.Name.trim() : '';
+}
+
+async function resolveDepositEntities(lines: Record<string, unknown>[], deps?: QboWriteDeps): Promise<Record<string, unknown>[]> {
+  const query = deps?.qboQuery || ((sql: string) => writeRealmQuery(sql, deps || {}));
+  const next: Record<string, unknown>[] = [];
+  for (const [index, line] of lines.entries()) {
+    if (!line || typeof line !== 'object' || line.entityId === undefined || line.entityId === '') {
+      next.push(line);
+      continue;
+    }
+    const givenType = typeof line.entityType === 'string' ? line.entityType.trim().toUpperCase() : '';
+    const givenName = typeof line.entityName === 'string' ? line.entityName.trim() : '';
+    if (givenType && givenName) {
+      next.push(line);
+      continue;
+    }
+    const id = String(line.entityId).trim();
+    if (!/^\d{1,20}$/.test(id)) throw new Error(`lines[${index}].entityId must be a QuickBooks id.`);
+    const rows = (json: unknown, key: string) => {
+      const list = (json as { QueryResponse?: Record<string, unknown> })?.QueryResponse?.[key];
+      return Array.isArray(list) ? list : [];
+    };
+    const wantCustomer = givenType !== 'VENDOR';
+    const wantVendor = givenType !== 'CUSTOMER';
+    const customers = wantCustomer ? rows(await query(`select Id, DisplayName from Customer where Id = '${id}'`), 'Customer') : [];
+    const vendors = wantVendor ? rows(await query(`select Id, DisplayName from Vendor where Id = '${id}'`), 'Vendor') : [];
+    const customer = customers.find((row) => String((row as { Id?: unknown }).Id) === id);
+    const vendor = vendors.find((row) => String((row as { Id?: unknown }).Id) === id);
+    if (!givenType && customer && vendor) throw new Error(`entityId ${id} is both a Customer and a Vendor. Pass entityType.`);
+    if (!customer && !vendor) throw new Error(`entityId ${id} is not a Customer or a Vendor.`);
+    const entityType = givenType || (customer ? 'CUSTOMER' : 'VENDOR');
+    const entityName = givenName || partyName(entityType === 'CUSTOMER' ? customer : vendor);
+    if (!entityName) throw new Error(`entityId ${id} has no DisplayName.`);
+    next.push({ ...line, entityType, entityName });
+  }
+  return next;
+}
 
 export async function callQboWriteTool(
   name: string,
@@ -421,6 +475,14 @@ export async function callQboWriteTool(
   if (name === 'qbo_revert_batch') {
     const result = await runBatchRevert(args, deps);
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: result.ok === false };
+  }
+  if (name === 'qbo_deposit' && Array.isArray(args.lines)) {
+    try {
+      args = { ...args, lines: await resolveDepositEntities(args.lines as Record<string, unknown>[], deps) };
+    } catch (error) {
+      const refused = { ok: false, dryRun: true, wrote: false, refused: true, error: error instanceof Error ? error.message : String(error) };
+      return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
+    }
   }
   if (name === 'qbo_import_jobber_invoices') {
     const result = await runJobberInvoiceImport(args, deps);
@@ -447,6 +509,22 @@ export async function callQboWriteTool(
     }
     args = { ...args, liveInvoice: invoice };
   }
+  const restoreTaxCode = args.restoreTaxCode === true || (typeof args.restoreTaxCode === 'string' && args.restoreTaxCode.trim().toLowerCase() === 'true');
+  if (name === 'qbo_invoice' && args.id && (restoreTaxCode || (args.totalTax !== undefined && args.totalTax !== null && args.totalTax !== ''))) {
+    const loaded = await readLiveInvoice(String(args.id), deps);
+    if (!loaded.ok) {
+      const refused = { ok: false, dryRun: true, wrote: false, refused: true, error: loaded.error };
+      return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
+    }
+    args = { ...args, liveInvoice: loaded.invoice };
+  }
+  if (name === 'qbo_invoice' && Array.isArray(args.forceTaxableLineIds) && args.forceTaxableLineIds.length) {
+    const checked = await checkForceTaxableLines(args, deps);
+    if (!checked.ok) {
+      const refused = { ok: false, dryRun: true, wrote: false, refused: true, error: checked.error };
+      return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
+    }
+  }
   if (name === 'qbo_invoice' && args.id && Array.isArray(args.lines) && args.lines.length && !Array.isArray(args.setLineTaxCodes) && !Array.isArray(args.retaxLineIds)) {
     const checked = await checkInvoiceLineUpdate(args, deps);
     if (!checked.ok) {
@@ -463,6 +541,14 @@ export async function callQboWriteTool(
     }
     args = { ...args, liveInvoice: checked.invoice };
   }
+  if (name === 'qbo_invoice' && args.id && !args.liveInvoice) {
+    const loaded = await readLiveInvoice(String(args.id), deps);
+    if (!loaded.ok) {
+      const refused = { ok: false, dryRun: true, wrote: false, refused: true, error: loaded.error };
+      return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
+    }
+    args = { ...args, liveInvoice: loaded.invoice };
+  }
   if (name === 'qbo_invoice' && Array.isArray(args.retaxLineIds)) {
     // The body is built from the live invoice, so the preview shows exactly what confirm will send.
     const checked = await checkInvoiceRetax(args, deps);
@@ -471,6 +557,15 @@ export async function callQboWriteTool(
       return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
     }
     args = { ...args, liveInvoice: checked.invoice };
+  }
+  const attachMode = typeof args.mode === 'string' ? args.mode.trim() : 'private_note';
+  if (name === 'qbo_attach_note' && args.entityType === 'Invoice' && (attachMode === 'private_note' || attachMode === 'customer_memo') && !args.liveInvoice) {
+    const loaded = await readLiveInvoice(String(args.entityId ?? ''), deps);
+    if (!loaded.ok) {
+      const refused = { ok: false, dryRun: true, wrote: false, refused: true, error: loaded.error };
+      return { content: [{ type: 'text', text: JSON.stringify(refused, null, 2) }], isError: true };
+    }
+    args = { ...args, liveInvoice: loaded.invoice };
   }
   if (name === 'qbo_item_tax_category') {
     // Checked against the live TaxClassification list and item Type on preview and confirm.

@@ -322,6 +322,57 @@ function money(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+function decimalPlaces(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const text = value.toString();
+  if (/e/i.test(text)) {
+    const fixed = value.toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
+    const dot = fixed.indexOf('.');
+    return dot < 0 ? 0 : Math.min(8, fixed.length - dot - 1);
+  }
+  const dot = text.indexOf('.');
+  return dot < 0 ? 0 : text.length - dot - 1;
+}
+
+function halfAway(product: number, divisor: number): number {
+  const quotient = Math.floor(product / divisor);
+  const remainder = product % divisor;
+  return remainder * 2 >= divisor ? quotient + 1 : quotient;
+}
+
+function taxFromUnits(base: number, units: number, divisor: number): number {
+  const cents = Math.round(Math.abs(base) * 100);
+  const rounded = halfAway(cents * units, divisor);
+  const taxCents = base < 0 ? -rounded : rounded;
+  return Number((taxCents / 100).toFixed(2));
+}
+
+/**
+ * QuickBooks rounds the combined rate once, half away from zero, then adjusts the last component.
+ * Basis points times cents, in integers. A rate with more than two decimals uses a finer scale.
+ * A float multiply is a cent low: 1370 * 0.0875 is 119.87499..., which rounds to 119.87, while Wildomar #5985 is 119.88.
+ * percents are TaxRate.RateValue numbers such as 6.25.
+ */
+export function taxFromRateComponents(base: number, percents: number[]): number {
+  const places = Math.max(2, ...percents.map((percent) => decimalPlaces(percent)));
+  const scale = 10 ** places;
+  const units = percents.reduce((sum, percent) => sum + Math.round(percent * scale), 0);
+  return taxFromUnits(base, units, 100 * scale);
+}
+
+/** A decimal rate such as 0.0775, in the same integer cents math. */
+export function taxFromDecimalRate(base: number, rate: number): number {
+  const places = decimalPlaces(rate);
+  const scale = 10 ** places;
+  const units = Math.round(Math.abs(rate) * scale);
+  return taxFromUnits(base, units, scale || 1);
+}
+
+/** QuickBooks rejects code 6070 when Amount is not Qty times UnitPrice. Half a cent is the slack. */
+export function qtyTimesUnitPriceAgrees(qty: number, unitPrice: number, amount: number): boolean {
+  return Math.abs(qty * unitPrice - amount) <= 0.005;
+}
+
 export function memoReport(message: string | null | undefined): MemoReport {
   const text = (message || '').trim();
   return {
@@ -795,8 +846,8 @@ export function isExpenseTypeAccount(account: { AccountType?: unknown; Classific
  * rate is a decimal such as 0.0775. Neither match within $0.01 is an error.
  */
 export function chooseDiscountTaxable(input: { taxableBase: number; discount: number; jobberTax: number; rate: number }): { taxable: boolean; taxIfNon: number; taxIfTaxable: number; bothMatch: boolean } | { error: string; taxIfNon: number; taxIfTaxable: number; bothMatch: false } {
-  const taxIfNon = money(input.taxableBase * input.rate);
-  const taxIfTaxable = money((input.taxableBase - input.discount) * input.rate);
+  const taxIfNon = taxFromDecimalRate(input.taxableBase, input.rate);
+  const taxIfTaxable = taxFromDecimalRate(input.taxableBase - input.discount, input.rate);
   const nonFits = Math.abs(taxIfNon - input.jobberTax) <= 0.01 + 1e-9;
   const yesFits = Math.abs(taxIfTaxable - input.jobberTax) <= 0.01 + 1e-9;
   if (yesFits && nonFits) {
@@ -849,7 +900,7 @@ export function chooseNegativeLineTaxable(input: {
     if (jobber <= 0 && base > 0.009) return { taxable: false, forced: false, taxIfTaxable: null, taxIfNon: null };
     return { taxable: true, forced: false, taxIfTaxable: null, taxIfNon: null };
   }
-  const taxOn = (base: number) => money(base * rate);
+  const taxOn = (base: number) => taxFromDecimalRate(base, rate);
   const taxIfTaxable = taxOn(money(positive + negative));
   const taxIfNon = taxOn(positive);
   const discountSides: boolean[] = input.discountTaxable === true
@@ -918,6 +969,8 @@ export function assessImportTax(input: {
   items: Map<string, ItemTaxSnapshot | null>;
   jobberTax: number;
   rate: number | null;
+  /** TaxRate.RateValue percents. When set, tax is the combined rate in integer cents. */
+  ratePercents?: number[] | null;
   taxOverride: boolean;
   absorbExpectedTax: number | null;
   /** Kept for callers. It does not lift an exempt-category block and is not required when an item is Taxable false. */
@@ -979,14 +1032,19 @@ export function assessImportTax(input: {
   const absorb = input.absorbExpectedTax != null;
   const target = absorb ? money(input.absorbExpectedTax || 0) : money(input.jobberTax);
   const targetLabel = absorb ? 'expected QuickBooks tax' : 'Jobber tax';
+  const taxOnBase = (amount: number): number | null => {
+    if (input.ratePercents?.length) return taxFromRateComponents(amount, input.ratePercents);
+    if (input.rate == null) return null;
+    return taxFromDecimalRate(amount, input.rate);
+  };
   let expectedTax: number | null = null;
   if (base < -0.009) {
     push(`Taxable amount ${money(base)} is negative, so QuickBooks would not match ${targetLabel} ${target}.`);
-    expectedTax = input.rate != null ? money(base * input.rate) : null;
+    expectedTax = taxOnBase(base);
   } else if (Math.abs(base) <= 0.009) {
     expectedTax = 0;
-  } else if (input.rate != null) {
-    expectedTax = money(base * input.rate);
+  } else {
+    expectedTax = taxOnBase(base);
   }
   const mustMatch = !input.taxOverride || input.requireTaxMatch === true;
   let taxRateWarning: string | null = null;
@@ -1020,17 +1078,17 @@ function taxableLineBase(invoice: JobberInvoiceForQbo, negativeTaxable: boolean,
 }
 
 /** Jobber line id, or a 0-based index when the token is not an id on this invoice. */
-export function resolveForceNonTaxableLineIndexes(lines: Array<{ id?: string | null }>, tokens: string[]): number[] {
+export function resolveForceNonTaxableLineIndexes(lines: Array<{ id?: string | null }>, tokens: string[], field = 'forceNonTaxableLineIds'): number[] {
   const indexes: number[] = [];
   const seen = new Set<number>();
   for (const token of tokens) {
     const byId = lines.findIndex((line) => line.id != null && String(line.id) !== '' && String(line.id) === token);
     let index = byId;
     if (index < 0) {
-      if (!/^\d+$/.test(token)) throw new Error(`forceNonTaxableLineIds entry "${token}" is not a Jobber line id or a 0-based line index.`);
+      if (!/^\d+$/.test(token)) throw new Error(`${field} entry "${token}" is not a Jobber line id or a 0-based line index.`);
       index = Number(token);
       if (!Number.isInteger(index) || index < 0 || index >= lines.length) {
-        throw new Error(`forceNonTaxableLineIds index ${token} is outside this invoice (${lines.length} lines).`);
+        throw new Error(`${field} index ${token} is outside this invoice (${lines.length} lines).`);
       }
     }
     if (!seen.has(index)) {
@@ -1106,6 +1164,7 @@ type InvoiceBuildOptions = {
   taxRate?: number | null;
   negativeLinesNonTaxable?: boolean | null;
   forceNonTaxableLineIndexes?: number[] | null;
+  forceTaxableLineIndexes?: number[] | null;
 };
 
 type BuiltInvoice = {
@@ -1133,10 +1192,14 @@ export function buildJobberSyncedInvoice(
   }
   const lineAmounts = invoice.lines.map((line) => money(line.quantity * line.unitPrice));
   const forcedNon = new Set(options.forceNonTaxableLineIndexes || []);
+  const forcedTax = new Set(options.forceTaxableLineIndexes || []);
+  for (const index of forcedTax) {
+    if (forcedNon.has(index)) throw new Error(`Line ${index} cannot be both forced taxable and forced non-taxable.`);
+  }
   const statedDiscount = money(Math.max(0, invoice.discountAmount || 0));
   const negativeAlready = money(lineAmounts.filter((amount) => amount < 0).reduce((sum, amount) => sum + amount, 0));
   const discountAmount = statedDiscount > 0 && Math.abs(negativeAlready + statedDiscount) > 0.009 ? statedDiscount : 0;
-  const countsAsTaxable = (index: number) => invoice.lines[index].taxable && !forcedNon.has(index);
+  const countsAsTaxable = (index: number) => forcedTax.has(index) || (invoice.lines[index].taxable && !forcedNon.has(index));
   const positiveTaxable = money(lineAmounts.reduce((sum, amount, index) => (countsAsTaxable(index) && amount > 0 ? sum + amount : sum), 0));
   const negativeTaxable = money(lineAmounts.reduce((sum, amount, index) => (countsAsTaxable(index) && amount < 0 ? sum + amount : sum), 0));
   const hasNegativeTaxable = negativeTaxable < -0.009;
@@ -1165,7 +1228,7 @@ export function buildJobberSyncedInvoice(
   const lines = invoice.lines.map((line, index) => {
     const amount = lineAmounts[index];
     if (line.taxable && amount < 0) negativeTaxableLines += 1;
-    const sendTaxable = !forcedNon.has(index) && line.taxable && (amount < 0 ? negativeIsTaxable : true);
+    const sendTaxable = forcedTax.has(index) || (!forcedNon.has(index) && line.taxable && (amount < 0 ? negativeIsTaxable : true));
     const itemId = qboItemIdForLineName(line.name, itemsByName);
     return {
       Amount: amount,
@@ -1174,7 +1237,7 @@ export function buildJobberSyncedInvoice(
       SalesItemLineDetail: {
         ItemRef: { value: itemId || '' },
         Qty: line.quantity,
-        UnitPrice: money(line.unitPrice),
+        UnitPrice: line.unitPrice,
         TaxCodeRef: { value: sendTaxable ? 'TAX' : 'NON' },
       },
     };
@@ -1221,6 +1284,24 @@ export function buildJobberSyncedInvoice(
           TaxCodeRef: { value: 'NON' },
         },
       });
+    }
+  }
+  for (const line of lines) {
+    const qty = Number(line.SalesItemLineDetail.Qty);
+    const unit = Number(line.SalesItemLineDetail.UnitPrice);
+    const amount = Number(line.Amount);
+    if (!qtyTimesUnitPriceAgrees(qty, unit, amount)) {
+      const label = line.Description || 'line';
+      return {
+        body: null,
+        missingItems: [],
+        negativeTaxableLines,
+        discountAmount,
+        memo,
+        discountTax,
+        negativeLineTax,
+        error: `Line "${label}" amount ${amount} is not qty ${qty} times unit price ${unit}. QuickBooks would reject it (6070).`,
+      };
     }
   }
   const txnDate = pacificDate(invoice.issuedDate);
@@ -1392,14 +1473,18 @@ function optionalNegativeLinesNonTaxable(value: unknown): boolean | null {
   throw new Error('negativeLinesNonTaxable must be true or false.');
 }
 
-function forceNonTaxableTokens(value: unknown): string[] | null {
+function forceLineTokens(value: unknown, field: string): string[] | null {
   if (value === undefined || value === null || value === '') return null;
-  if (!Array.isArray(value) || !value.length) throw new Error('forceNonTaxableLineIds must list at least one Jobber line id or 0-based index.');
+  if (!Array.isArray(value) || !value.length) throw new Error(`${field} must list at least one line id or 0-based index.`);
   return value.map((item, index) => {
     const text = String(item ?? '').trim();
-    if (!text) throw new Error(`forceNonTaxableLineIds[${index}] is empty.`);
+    if (!text) throw new Error(`${field}[${index}] is empty.`);
     return text;
   });
+}
+
+function forceNonTaxableTokens(value: unknown): string[] | null {
+  return forceLineTokens(value, 'forceNonTaxableLineIds');
 }
 
 function parseTaxOnNonTaxableItems(args: Record<string, unknown>): { allowed: true; reason: string } | null {
@@ -1600,12 +1685,13 @@ export async function runJobberInvoiceImport(
   const discountTaxable = optionalDiscountTaxable(args.discountTaxable);
   const negativeLinesNonTaxable = optionalNegativeLinesNonTaxable(args.negativeLinesNonTaxable);
   const forceNonTaxableLineIds = forceNonTaxableTokens(args.forceNonTaxableLineIds);
+  const forceTaxableLineIds = forceLineTokens(args.forceTaxableLineIds, 'forceTaxableLineIds');
   const taxOnNonTaxableItems = parseTaxOnNonTaxableItems(args);
   const explicitTaxRate = optionalTaxRate(args.taxRate);
   const jobsitePropertyId = typeof args.jobsitePropertyId === 'string' && args.jobsitePropertyId.trim() ? args.jobsitePropertyId.trim() : null;
   const jobsiteOverrideReason = typeof args.jobsiteOverrideReason === 'string' && args.jobsiteOverrideReason.trim() ? args.jobsiteOverrideReason.trim() : null;
-  if ((discountTaxable != null || explicitTaxRate != null || negativeLinesNonTaxable != null || forceNonTaxableLineIds != null || taxOnNonTaxableItems != null || jobsitePropertyId || jobsiteOverrideReason) && numbers.length !== 1) {
-    throw new Error('discountTaxable, taxRate, negativeLinesNonTaxable, forceNonTaxableLineIds, allowTaxOnNonTaxableItems, jobsitePropertyId, and jobsiteOverrideReason apply to one invoice. Pass a single invoiceNumbers entry.');
+  if ((discountTaxable != null || explicitTaxRate != null || negativeLinesNonTaxable != null || forceNonTaxableLineIds != null || forceTaxableLineIds != null || taxOnNonTaxableItems != null || jobsitePropertyId || jobsiteOverrideReason) && numbers.length !== 1) {
+    throw new Error('discountTaxable, taxRate, negativeLinesNonTaxable, forceNonTaxableLineIds, forceTaxableLineIds, allowTaxOnNonTaxableItems, jobsitePropertyId, and jobsiteOverrideReason apply to one invoice. Pass a single invoiceNumbers entry.');
   }
   const customerIds = idMap(args.customerIds);
   const itemIds = idMap(args.itemIds);
@@ -1633,7 +1719,7 @@ export async function runJobberInvoiceImport(
     const problem = await absorbItemProblem(absorb.itemId, qbo);
     if (problem) throw new Error(problem);
   }
-  const rateCache = new Map<string, number | null>();
+  const rateCache = new Map<string, { rate: number | null; percents: number[] | null }>();
   const itemTaxCache = new Map<string, ItemTaxSnapshot | null>();
   const plans: ImportInvoicePlan[] = [];
   for (const number of chunk) {
@@ -1701,8 +1787,10 @@ export async function runJobberInvoiceImport(
       }
       const tax = await taxForInvoice(invoice, customerId, overrideId, overrideExists, cityOverrides, customerTax, qbo);
       const holdTaxCode = shouldHoldAutomatedSalesTax(invoice.city, cdtfaCities);
-      const taxRate = explicitTaxRate ?? await cachedCombinedTaxRate(tax.id, qbo, rateCache);
+      const loadedRate = explicitTaxRate != null ? { rate: explicitTaxRate, percents: null } : await cachedCombinedTaxRate(tax.id, qbo, rateCache);
+      const taxRate = loadedRate.rate;
       const forceNonTaxableLineIndexes = forceNonTaxableLineIds ? resolveForceNonTaxableLineIndexes(invoice.lines, forceNonTaxableLineIds) : null;
+      const forceTaxableLineIndexes = forceTaxableLineIds ? resolveForceNonTaxableLineIndexes(invoice.lines, forceTaxableLineIds, 'forceTaxableLineIds') : null;
       let plan = classifyJobberInvoice(
         invoice,
         new Set(existing.map((row) => String(row.DocNumber))),
@@ -1710,7 +1798,7 @@ export async function runJobberInvoiceImport(
         items,
         tax.id,
         tax.reason,
-        { taxOverride, discountItemId, createCustomer: createCustomers && !customerId && !ambiguousCustomer, batchId, countyRates, holdTaxCode, absorb, discountTaxable, taxRate, negativeLinesNonTaxable, forceNonTaxableLineIndexes }
+        { taxOverride, discountItemId, createCustomer: createCustomers && !customerId && !ambiguousCustomer, batchId, countyRates, holdTaxCode, absorb, discountTaxable, taxRate, negativeLinesNonTaxable, forceNonTaxableLineIndexes, forceTaxableLineIndexes }
       );
       if (ambiguousCustomer) {
         plan = { ...plan, status: 'blocked', reason: `More than one QuickBooks customer is named "${invoice.clientName}". Pass customerIds.`, body: null, customerCreate: null };
@@ -1729,17 +1817,25 @@ export async function runJobberInvoiceImport(
         for (const line of previewLines) if (line.itemId) ids.add(line.itemId);
         for (const line of bodyLines) if (line.itemId) ids.add(line.itemId);
         await loadItemTaxSnapshots([...ids], qbo, itemTaxCache);
-        const expenseProblem = await expenseAccountLineProblem(bodyLines, itemTaxCache, qbo);
+        const missingForced = (forceTaxableLineIndexes || [])
+          .map((index) => previewLines[index]?.itemId)
+          .filter((id): id is string => Boolean(id))
+          .filter((id) => !itemTaxCache.get(id));
+        const missingItemProblem = missingForced.length
+          ? `QuickBooks item ${missingForced[0]} was not found. forceTaxableLineIds cannot tax it.`
+          : null;
+        const expenseProblem = missingItemProblem || await expenseAccountLineProblem(bodyLines, itemTaxCache, qbo);
         const assessed = assessImportTax({
           invoiceLines: previewLines,
           bodyLines,
           items: itemTaxCache,
           jobberTax: invoice.taxAmount,
           rate: taxRate,
+          ratePercents: loadedRate.percents,
           taxOverride,
           absorbExpectedTax: absorb ? absorb.expectedQboTax : null,
           allowTaxOnNonTaxableItems: taxOnNonTaxableItems != null,
-          requireTaxMatch: Boolean(forceNonTaxableLineIndexes?.length),
+          requireTaxMatch: Boolean(forceNonTaxableLineIndexes?.length || forceTaxableLineIndexes?.length),
         });
         plan = {
           ...plan,
@@ -2123,32 +2219,28 @@ function rateIdsFromTaxCode(row: Record<string, unknown>): string[] | null {
   }).filter(Boolean);
 }
 
-async function cachedCombinedTaxRate(taxCodeId: string | null, query: (sql: string) => Promise<unknown>, cache: Map<string, number | null>): Promise<number | null> {
-  if (!taxCodeId) return null;
-  if (cache.has(taxCodeId)) return cache.get(taxCodeId) ?? null;
-  const rate = await combinedTaxRate(taxCodeId, query);
-  cache.set(taxCodeId, rate);
-  return rate;
+async function cachedCombinedTaxRate(taxCodeId: string | null, query: (sql: string) => Promise<unknown>, cache: Map<string, { rate: number | null; percents: number[] | null }>): Promise<{ rate: number | null; percents: number[] | null }> {
+  if (!taxCodeId) return { rate: null, percents: null };
+  if (cache.has(taxCodeId)) return cache.get(taxCodeId) || { rate: null, percents: null };
+  const loaded = await combinedTaxRate(taxCodeId, query);
+  cache.set(taxCodeId, loaded);
+  return loaded;
 }
 
-async function combinedTaxRate(taxCodeId: string, query: (sql: string) => Promise<unknown>): Promise<number | null> {
+async function combinedTaxRate(taxCodeId: string, query: (sql: string) => Promise<unknown>): Promise<{ rate: number | null; percents: number[] | null }> {
   const rows = rowsOf(await query(`select Id, SalesTaxRateList from TaxCode where Id = '${taxCodeId}'`), 'TaxCode');
   const row = rows.find((item) => String(item.Id) === taxCodeId) || null;
   const rateIds = row ? rateIdsFromTaxCode(row) : null;
-  if (!rateIds?.length) return null;
-  let sum = 0;
-  let any = false;
+  if (!rateIds?.length) return { rate: null, percents: null };
+  const percents: number[] = [];
   for (const id of rateIds) {
     const rates = rowsOf(await query(`select Id, RateValue from TaxRate where Id = '${id}'`), 'TaxRate');
     const match = rates.find((item) => String(item.Id) === id) || null;
     const value = match ? Number(match.RateValue) : NaN;
-    if (Number.isFinite(value)) {
-      sum += value;
-      any = true;
-    }
+    if (Number.isFinite(value)) percents.push(value);
   }
-  if (!any) return null;
-  return sum / 100;
+  if (!percents.length) return { rate: null, percents: null };
+  return { rate: percents.reduce((sum, percent) => sum + percent, 0) / 100, percents };
 }
 
 async function loadCountyRateIds(query: (sql: string) => Promise<unknown>): Promise<CountyRateIds> {
