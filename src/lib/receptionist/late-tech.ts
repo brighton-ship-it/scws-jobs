@@ -111,34 +111,48 @@ export function etaCallbackOwner(workText: string | null | undefined): { name: s
   return workCategory(workText) === 'drilling' ? ETA_OWNER_DAMIAN : ETA_OWNER_BRIAN;
 }
 
-/**
- * App-task assignee for the end-of-call task. A late-tech ETA callback goes to
- * Brian or Damian. Every other call keeps the existing assignee email.
- */
-export function taskAssigneeEmail(input: { late: boolean; workText?: string | null; ordinaryEmail?: string }): string {
-  if (!input.late) return input.ordinaryEmail || 'travis@scwellservice.com';
-  return etaCallbackOwner(input.workText).email;
+/** Every Mike end-of-call task. Pump and service go to Brian. Drilling goes to Damian. Never Travis. */
+export function taskAssigneeEmail(input: { workText?: string | null }): string {
+  const email = etaCallbackOwner(input.workText).email;
+  if (email.toLowerCase() === 'travis@scwellservice.com') {
+    throw new Error('Mike call tasks must not be assigned to Travis');
+  }
+  return email;
 }
 
 /**
- * Late-tech app task. Email match, then name match. If neither user exists,
- * the task stays unassigned and the title names Brian or Damian. Never Travis.
+ * App task for a Mike call. Email match, then name match. If neither user
+ * exists, the task stays unassigned and the title names Brian or Damian.
  */
+export function mikeCallTaskPlan(input: {
+  owner: { name: string; email: string };
+  customerLabel: string;
+  userIdByEmail: string | null;
+  userIdByName: string | null;
+  late: boolean;
+  urgent?: boolean;
+}): { assignedTo: string | null; title: string; forWhom: string } {
+  const assignedTo = input.userIdByEmail || input.userIdByName || null;
+  const base = input.late
+    ? `URGENT ETA: ${input.customerLabel}`
+    : input.urgent
+      ? `⚠️ URGENT: Call back ${input.customerLabel}`
+      : `📞 Follow up: ${input.customerLabel}`;
+  if (assignedTo) {
+    return { assignedTo, title: base, forWhom: input.owner.name };
+  }
+  const forWhom = `${input.owner.name} (no app user yet; do not assign to Travis)`;
+  return { assignedTo: null, title: `For ${input.owner.name} (no app user yet): ${base}`, forWhom };
+}
+
+/** Late-tech title. Same assignee rules as every other Mike call task. */
 export function etaTaskPlan(input: {
   owner: { name: string; email: string };
   customerLabel: string;
   userIdByEmail: string | null;
   userIdByName: string | null;
 }): { assignedTo: string | null; title: string; forWhom: string } {
-  const assignedTo = input.userIdByEmail || input.userIdByName || null;
-  if (assignedTo) {
-    return { assignedTo, title: `URGENT ETA: ${input.customerLabel}`, forWhom: input.owner.name };
-  }
-  return {
-    assignedTo: null,
-    title: `URGENT ETA for ${input.owner.name}: ${input.customerLabel}`,
-    forWhom: `${input.owner.name} (no app user yet; do not assign to Travis)`,
-  };
+  return mikeCallTaskPlan({ ...input, late: true });
 }
 
 /** Office callback reason. Does not name a clock time and does not set an emergency flag. */

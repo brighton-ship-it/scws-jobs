@@ -43,7 +43,7 @@ import {
 } from '@/lib/receptionist/office-callback';
 import { bookingRowForBookedJob, endOfCallLeadAction, shouldRecordBookedJob } from '@/lib/receptionist/booked-job-record';
 import { decideAddressCorrection, updateBookedPropertyAddress, type AddressAudit } from '@/lib/receptionist/address-correction';
-import { etaCallbackOwner, etaTaskPlan, withLateTechCallback } from '@/lib/receptionist/late-tech';
+import { etaCallbackOwner, mikeCallTaskPlan, withLateTechCallback } from '@/lib/receptionist/late-tech';
 import { BOOK_TOOL_NAMES, checkBookingConsent, consentTurnsFromVapiBody } from '@/lib/receptionist/booking-consent';
 import { buildMissedServiceFlag, isMissingNeedsCallbackColumn } from '@/lib/receptionist/missed-service-flag';
 import { callerTownContext, rememberLookupCaller, withTownGuard } from '@/lib/receptionist/town-guard';
@@ -433,13 +433,9 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // 🎯 AUTO-CREATE TASK - Assign to Brighton
+    // Office task. Pump and service go to Brian Schroeder. Drilling goes to Damian Famania.
     let taskCreated = false;
     try {
-      const taskTitle = isUrgent 
-        ? `⚠️ URGENT: Call back ${customerName || formatPhone(phone)}`
-        : `📞 Follow up: ${customerName || formatPhone(phone)}`;
-      
       const taskDescription = [
         `Mike received call at ${startTime.toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`,
         '',
@@ -454,32 +450,22 @@ export async function POST(request: NextRequest) {
       ].filter(Boolean).join('\n');
 
       const lateWindow = await lateWindowForCall(call.id);
-      let taskAssigneeId: string | null = null;
-      let thisTitle = taskTitle;
-      let thisDescription = taskDescription;
-      if (lateWindow) {
-        const owner = etaCallbackOwner(lateWindow.service || serviceNeeded);
-        const byEmail = await supabase.from('users').select('id').eq('email', owner.email).maybeSingle();
-        const byName = byEmail.data?.id
-          ? null
-          : await supabase.from('users').select('id').eq('name', owner.name).maybeSingle();
-        const plan = etaTaskPlan({
-          owner,
-          customerLabel: customerName || formatPhone(phone),
-          userIdByEmail: byEmail.data?.id || null,
-          userIdByName: byName?.data?.id || null,
-        });
-        taskAssigneeId = plan.assignedTo;
-        thisTitle = plan.title;
-        thisDescription = `For ${plan.forWhom}\n${taskDescription}`;
-      } else {
-        const { data: travisUser } = await supabase
-          .from('users')
-          .select('id')
-          .eq('email', 'travis@scwellservice.com')
-          .maybeSingle();
-        taskAssigneeId = travisUser?.id || null;
-      }
+      const owner = etaCallbackOwner(lateWindow?.service || serviceNeeded || summary);
+      const byEmail = await supabase.from('users').select('id').eq('email', owner.email).maybeSingle();
+      const byName = byEmail.data?.id
+        ? null
+        : await supabase.from('users').select('id').eq('name', owner.name).maybeSingle();
+      const plan = mikeCallTaskPlan({
+        owner,
+        customerLabel: customerName || formatPhone(phone),
+        userIdByEmail: byEmail.data?.id || null,
+        userIdByName: byName?.data?.id || null,
+        late: Boolean(lateWindow),
+        urgent: isUrgent,
+      });
+      const taskAssigneeId = plan.assignedTo;
+      const thisTitle = plan.title;
+      const thisDescription = `For ${plan.forWhom}\n${taskDescription}`;
 
       const { error: taskError } = await supabase.from('tasks').insert({
         title: thisTitle,

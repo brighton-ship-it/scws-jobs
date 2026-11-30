@@ -9,6 +9,7 @@ import {
   callerSaysTechNotHere,
   etaCallbackOwner,
   etaTaskPlan,
+  mikeCallTaskPlan,
   taskAssigneeEmail,
   withLateTechCallback,
 } from './late-tech.ts';
@@ -228,10 +229,22 @@ describe('late-tech routing', () => {
     assert.equal(etaCallbackOwner('Service Call').email, 'bschroeder@scwellservice.com');
     assert.equal(etaCallbackOwner('Replace pump').name, 'Brian Schroeder');
     assert.equal(etaCallbackOwner('New Well Drilling').email, 'damian@scwellservice.com');
-    assert.equal(taskAssigneeEmail({ late: true, workText: 'Service Call' }), 'bschroeder@scwellservice.com');
-    assert.equal(taskAssigneeEmail({ late: true, workText: 'Well Destruction' }), 'damian@scwellservice.com');
-    assert.notEqual(taskAssigneeEmail({ late: true, workText: 'Service Call' }), 'travis@scwellservice.com');
-    assert.equal(taskAssigneeEmail({ late: false }), 'travis@scwellservice.com');
+    assert.equal(taskAssigneeEmail({ workText: 'Service Call' }), 'bschroeder@scwellservice.com');
+    assert.equal(taskAssigneeEmail({ workText: 'Well Destruction' }), 'damian@scwellservice.com');
+    assert.equal(taskAssigneeEmail({ workText: 'Deepen Existing Well' }), 'damian@scwellservice.com');
+    assert.equal(taskAssigneeEmail({ workText: 'Abandon well' }), 'damian@scwellservice.com');
+    assert.equal(taskAssigneeEmail({ workText: '' }), 'bschroeder@scwellservice.com');
+    assert.notEqual(taskAssigneeEmail({ workText: 'Service Call' }), 'travis@scwellservice.com');
+    const ordinary = mikeCallTaskPlan({
+      owner: etaCallbackOwner('no water'),
+      customerLabel: 'Judy Moon',
+      userIdByEmail: 'user-brian',
+      userIdByName: null,
+      late: false,
+    });
+    assert.equal(ordinary.assignedTo, 'user-brian');
+    assert.match(ordinary.title, /Follow up: Judy Moon/);
+    assert.doesNotMatch(ordinary.title, /travis/i);
     const missing = etaTaskPlan({
       owner: etaCallbackOwner('Service Call'),
       customerLabel: 'Judy Moon',
@@ -257,7 +270,8 @@ describe('late-tech wiring', () => {
     assert.match(route, /lateWindowForCall\(callId\)/);
     assert.match(route, /withLateTechCallback\(params, late\.service\)/);
     assert.doesNotMatch(route, /callerSaysTechNotHere\(callerText\)/);
-    assert.match(route, /etaTaskPlan/);
+    assert.match(route, /mikeCallTaskPlan/);
     assert.match(route, /eq\('name', owner\.name\)/);
+    assert.doesNotMatch(route, /travis@scwellservice\.com/);
   });
 });

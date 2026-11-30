@@ -1,5 +1,9 @@
 # Supabase migrations
 
+## `20261130_users_brian_schroeder.sql`
+
+Copies the existing Auth login `bschroeder@scwellservice.com` (Brian Schroeder, same email as `scripts/seed-team.ts` and `team_members`) into `public.users` so Mike's call tasks can be assigned to him. It does not create a password or an invite. If that Auth login does not exist, the insert does nothing and the task stays unassigned with his name on the title. Apply it in the SQL Editor. Deploy does not run it.
+
 ## `20261124_qbo_write_audit_tax_code_changed.sql`
 
 Adds `tax_code_changed` to the `qbo_write_audit_status_check` constraint (all earlier values kept). `qbo_invoice` and `qbo_revert_batch` write that status when an invoice write posts but the saved tax code, county rate (4 San Diego / 25 Riverside) or NetAmountTaxable is not what was asked. Until this is applied, that row insert fails the constraint: the tool still returns ok:false with status `tax_code_changed` and "the audit log failed", and the pending row stays pending. Apply it in the SQL Editor after `20261124_qbo_write_audit_unknown.sql`. The rollback is in the file header.
