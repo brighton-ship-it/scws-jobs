@@ -2,6 +2,7 @@
  * Change the customer on one account line of an existing deposit.
  * Preview reads the deposit and does not post. confirm posts that one Entity change.
  */
+import { readDepositClearedStatus, refuseReconciledDeposit } from './deposit-cleared.ts';
 import { readWriteRealm, runQboPlan, writeRealmQuery, type QboWriteDeps } from './durable-write.ts';
 import { withQboBackoff } from './qbo-backoff.ts';
 import { parseBatchId, retagDepositLineBody, type QboPlan } from './write-payloads.ts';
@@ -45,6 +46,10 @@ export async function runDepositRetag(args: Record<string, unknown>, deps: QboWr
   try {
     const loaded = await withQboBackoff(() => readWriteRealm(`/deposit/${depositId}`, deps), { sleep: deps.sleep });
     deposit = ((loaded as { Deposit?: Record<string, unknown> })?.Deposit || loaded) as Record<string, unknown>;
+    const txnDate = typeof deposit.TxnDate === 'string' ? deposit.TxnDate : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(txnDate)) throw new Error(`Deposit ${depositId} has no TxnDate, so its cleared status cannot be read.`);
+    const cleared = await readDepositClearedStatus(depositId, txnDate, deps);
+    refuseReconciledDeposit(cleared, depositId);
     newCustomerName = await customerDisplayName(newCustomerId, deps);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

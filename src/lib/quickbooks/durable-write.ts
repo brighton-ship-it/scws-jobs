@@ -925,9 +925,9 @@ export async function writeRealmQuery(query: string, deps: QboWriteDeps = {}): P
 }
 
 /** GET one entity on the write-target company. The gate must already be open. */
-export async function readWriteRealm(path: string, deps: QboWriteDeps = {}): Promise<unknown> {
+export async function readWriteRealm(path: string, deps: QboWriteDeps = {}, query: Record<string, string> = {}): Promise<unknown> {
   const { gate, token } = await writeToken(deps);
-  const got = await qboFetch(writeUrl(gate.baseUrl, gate.realmId || '', path, { minorversion: MINOR_VERSION }), token, deps.fetchImpl || fetch);
+  const got = await qboFetch(writeUrl(gate.baseUrl, gate.realmId || '', path, { minorversion: MINOR_VERSION, ...query }), token, deps.fetchImpl || fetch);
   if (got.status < 200 || got.status >= 300) throw new Error(`QuickBooks read failed (${got.status}).`);
   return got.json;
 }
