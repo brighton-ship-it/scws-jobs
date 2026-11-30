@@ -526,6 +526,35 @@ export function depositPaymentProblem(
 }
 
 export function buildPayment(args: Record<string, unknown>): QboPlan {
+  const unappliedOnly = args.unappliedOnly === true || (typeof args.unappliedOnly === 'string' && args.unappliedOnly.trim().toLowerCase() === 'true');
+  if (unappliedOnly) {
+    if (Array.isArray(args.applications) && args.applications.length) {
+      throw new Error('unappliedOnly cannot be combined with applications. A fully unapplied payment has no invoice lines.');
+    }
+    const total = money(args.totalAmt, 'totalAmt');
+    const customerId = qboId(args.customerId, 'customerId');
+    const requestedAccount = args.depositToAccountId === undefined || args.depositToAccountId === '' ? '36' : qboId(args.depositToAccountId, 'depositToAccountId');
+    if (requestedAccount !== '36') throw new Error('An unapplied payment must land in Undeposited Funds (account 36).');
+    const body: Record<string, unknown> = {
+      CustomerRef: accountRef(customerId),
+      TotalAmt: total,
+      DepositToAccountRef: accountRef('36'),
+    };
+    const txnDate = dateField(args.txnDate, 'txnDate', false);
+    const privateNote = note(args.privateNote, 'privateNote');
+    const ref = note(args.paymentRefNum, 'paymentRefNum', 21);
+    if (txnDate) body.TxnDate = txnDate;
+    if (privateNote) body.PrivateNote = privateNote;
+    if (ref) body.PaymentRefNum = ref;
+    return {
+      tool: 'qbo_payment',
+      entity: 'Payment',
+      action: 'create',
+      path: '/payment',
+      body,
+      changes: { unappliedOnly: true, customerId, totalAmt: total, depositToAccountId: '36' },
+    };
+  }
   const applications = rows(args.applications, 'applications').map((row, index) => ({
     Amount: money(row.amount, `applications[${index}].amount`),
     LinkedTxn: [{ TxnId: qboId(row.invoiceId, `applications[${index}].invoiceId`), TxnType: 'Invoice' }],
@@ -1230,6 +1259,52 @@ export function inspectRetaggedDeposit(
     if (String(entity?.type ?? '').toUpperCase() !== 'CUSTOMER') {
       reasons.push(`Line ${id} entity type is ${String(entity?.type ?? 'none')}, expected CUSTOMER.`);
     }
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+/** A 4010 line replaced by a fully unapplied payment: only that line becomes the payment link. */
+export function inspectUnappliedDepositLink(
+  prior: unknown,
+  saved: unknown,
+  expected: { lineId: string; paymentId: string; amountCents: number }
+): { ok: boolean; reasons: string[] } {
+  const before = depositEntityOf(prior);
+  const after = depositEntityOf(saved);
+  const reasons: string[] = [];
+  const beforeToken = Number(before.SyncToken);
+  const afterToken = Number(after.SyncToken);
+  if (!Number.isFinite(beforeToken) || !Number.isFinite(afterToken) || afterToken <= beforeToken) {
+    reasons.push(`SyncToken ${String(after.SyncToken ?? 'none')} did not go up from ${String(before.SyncToken ?? 'none')}.`);
+  }
+  for (const field of ['TxnDate', 'PrivateNote', 'DepositToAccountRef', 'CurrencyRef'] as const) {
+    if (canonicalJson(before[field] ?? null) !== canonicalJson(after[field] ?? null)) reasons.push(`${field} changed.`);
+  }
+  const beforeTotal = before.TotalAmt == null || before.TotalAmt === '' ? null : Math.round(Number(before.TotalAmt) * 100);
+  const afterTotal = after.TotalAmt == null || after.TotalAmt === '' ? null : Math.round(Number(after.TotalAmt) * 100);
+  if (beforeTotal == null || afterTotal == null || beforeTotal !== afterTotal) {
+    reasons.push(`Deposit total is ${afterTotal == null ? 'missing' : afterTotal / 100}, expected ${beforeTotal == null ? 'missing' : beforeTotal / 100}.`);
+  }
+  const beforeLines = depositLines(before);
+  const afterLines = depositLines(after);
+  if (afterLines.length !== beforeLines.length) reasons.push(`Saved deposit has ${afterLines.length} lines; the update started with ${beforeLines.length}.`);
+  for (const line of beforeLines) {
+    const id = String(line.Id ?? '');
+    if (id === expected.lineId) {
+      if (afterLines.some((item) => String(item.Id ?? '') === id)) reasons.push(`Line ${id} was not replaced.`);
+      continue;
+    }
+    const savedLine = afterLines.find((item) => String(item.Id ?? '') === id);
+    if (!savedLine) reasons.push(`Line ${id} is missing after the update.`);
+    else if (canonicalJson(savedLine) !== canonicalJson(line)) reasons.push(`Line ${id} changed.`);
+  }
+  const links = afterLines.filter((line) => {
+    const linked = line.LinkedTxn as Array<{ TxnId?: string; TxnType?: string }> | undefined;
+    return (linked || []).some((item) => String(item.TxnId) === expected.paymentId && item.TxnType === 'Payment');
+  });
+  if (links.length !== 1) reasons.push(`Saved deposit does not link payment ${expected.paymentId} once.`);
+  else if (Math.round(Number(links[0].Amount) * 100) !== expected.amountCents) {
+    reasons.push(`Linked payment amount is ${String(links[0].Amount)}, expected ${expected.amountCents / 100}.`);
   }
   return { ok: reasons.length === 0, reasons };
 }

@@ -6,10 +6,11 @@
  * it restores the deposit first, then deletes the payment.
  */
 import { createHash } from 'node:crypto';
+import { readDepositClearedStatus, refuseReconciledDeposit } from './deposit-cleared.ts';
 import { auditRefusal, readWriteRealm, runQboPlan, writeRealmQuery, type QboWriteDeps } from './durable-write.ts';
 import { withQboBackoff } from './qbo-backoff.ts';
 import { describeQboWriteGate } from './write-gate.ts';
-import { buildPayment, depositPaymentProblem, findDepositSalesLine, parseBatchId, type QboPlan } from './write-payloads.ts';
+import { buildPayment, depositPaymentProblem, findDepositSalesLine, inspectUnappliedDepositLink, parseBatchId, type QboPlan } from './write-payloads.ts';
 
 function slug(value: string): string {
   const raw = value.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 50);
@@ -31,6 +32,9 @@ export type RelinkKeyParts = {
   amountCents: number;
   /** Set only when linking a payment that already exists. Omitted from the key otherwise, so create-path retries keep the same request id. */
   existingPaymentId?: string | null;
+  /** Set for a fully unapplied payment. Omitted otherwise so earlier keys stay stable. */
+  unappliedCents?: number | null;
+  expectedOldCustomerId?: string | null;
 };
 
 /**
@@ -55,6 +59,8 @@ export function relinkRequestId(step: 'relpay' | 'reldep', parts: RelinkKeyParts
     parts.customerId,
     parts.amountCents,
     ...(parts.existingPaymentId ? [parts.existingPaymentId] : []),
+    ...(parts.unappliedCents != null ? [parts.unappliedCents] : []),
+    ...(parts.expectedOldCustomerId ? [parts.expectedOldCustomerId] : []),
   ]);
   const hash = createHash('sha256').update(canonical).digest('hex').slice(0, 16);
   const line = parts.lineId ? `L${parts.lineId}` : 'Lacct';
@@ -414,7 +420,14 @@ async function linkExistingPayment(
     Line?: Array<{ LinkedTxn?: Array<{ TxnId?: unknown; TxnType?: string }> }>;
   };
   const payCustomer = String(payment?.CustomerRef?.value ?? '');
-  const invoiceDocNumbers = await paymentInvoiceDocNumbers(payment, deps);
+  const totalCents = Math.round(Number(payment.TotalAmt) * 100);
+  const unappliedCents = Number.isFinite(Number(payment.UnappliedAmt)) ? Math.round(Number(payment.UnappliedAmt) * 100) : null;
+  const fullyUnapplied = totalCents > 0 && unappliedCents === totalCents;
+  const expectedOldCustomerId = args.expectedOldCustomerId === undefined || args.expectedOldCustomerId === null || args.expectedOldCustomerId === ''
+    ? null
+    : String(args.expectedOldCustomerId).trim();
+  if (expectedOldCustomerId && !/^\d{1,20}$/.test(expectedOldCustomerId)) throw new Error('expectedOldCustomerId must be a QuickBooks id');
+  const invoiceDocNumbers = fullyUnapplied ? [] : await paymentInvoiceDocNumbers(payment, deps);
   const invoiceDocNumber = invoiceDocNumbers.join(', ');
   const paymentRefNum = payment.PaymentRefNum == null ? '' : String(payment.PaymentRefNum).trim();
   const preview = {
@@ -441,26 +454,66 @@ async function linkExistingPayment(
     note: 'The deposit total stays the same. The account line is replaced with the existing payment. No payment is created.',
   };
   const undepositedFundsAccountId = String((deps.env || process.env).QBO_UNDEPOSITED_FUNDS_ACCOUNT_ID || DEFAULT_UNDEPOSITED_FUNDS_ACCOUNT_ID).trim();
-  const problem = depositPaymentProblem(payment, amount, undepositedFundsAccountId);
-  if (problem) throw new Error(`${problem} Nothing was posted.`);
-  const aliasUsed = payCustomer !== lineCustomer;
-  if (aliasUsed && !aliases.includes(payCustomer)) {
-    throw new Error(
-      `Payment ${existingPaymentId} customer ${payCustomer || 'none'} is not deposit line ${String(line.Id ?? '')} customer ${lineCustomer}. ` +
-        'Pass customerAliasIds when that customer is the same person. Nothing was posted.'
-    );
+  const lineAccount = String((line.DepositLineDetail as { AccountRef?: { value?: unknown } } | undefined)?.AccountRef?.value ?? '');
+  const lineLinked = Array.isArray(line.LinkedTxn) ? line.LinkedTxn as unknown[] : [];
+  if (fullyUnapplied) {
+    if (lineLinked.length) throw new Error(`Deposit ${depositId} line ${String(line.Id ?? '')} is linked to a payment. Nothing was posted.`);
+    if (lineAccount !== '25') throw new Error(`Deposit ${depositId} line ${String(line.Id ?? '')} account is ${lineAccount || 'none'}, not 25 (4010 Sales). Nothing was posted.`);
+    if (Math.round(amount * 100) !== totalCents) {
+      throw new Error(`Payment ${existingPaymentId} amount ${totalCents / 100} is not deposit line ${String(line.Id ?? '')} amount ${amount}. Nothing was posted.`);
+    }
+    if (payCustomer !== lineCustomer) {
+      if (!expectedOldCustomerId) {
+        throw new Error(`Payment ${existingPaymentId} customer ${payCustomer} is not deposit line ${String(line.Id ?? '')} customer ${lineCustomer}. Pass expectedOldCustomerId. Nothing was posted.`);
+      }
+      if (expectedOldCustomerId !== lineCustomer) {
+        throw new Error(`expectedOldCustomerId ${expectedOldCustomerId} is not deposit line ${String(line.Id ?? '')} customer ${lineCustomer}. Nothing was posted.`);
+      }
+    } else if (expectedOldCustomerId && expectedOldCustomerId !== lineCustomer) {
+      throw new Error(`expectedOldCustomerId ${expectedOldCustomerId} is not deposit line ${String(line.Id ?? '')} customer ${lineCustomer}. Nothing was posted.`);
+    }
+    const txnDate = typeof deposit.TxnDate === 'string' ? deposit.TxnDate : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(txnDate)) throw new Error(`Deposit ${depositId} has no TxnDate, so its cleared status cannot be read. Nothing was posted.`);
+    refuseReconciledDeposit(await readDepositClearedStatus(depositId, txnDate, deps), depositId);
+    keyParts.unappliedCents = totalCents;
+    keyParts.expectedOldCustomerId = expectedOldCustomerId;
   }
-  if (aliasUsed) {
-    const tokens = [...invoiceDocNumbers, paymentRefNum].filter(Boolean);
-    const matched = tokens.some((token) => textHasToken(lineDescription, token));
-    if (!matched) {
+  const problem = depositPaymentProblem(payment, amount, undepositedFundsAccountId, fullyUnapplied ? totalCents / 100 : null);
+  if (problem) throw new Error(`${problem} Nothing was posted.`);
+  if (!fullyUnapplied) {
+    const aliasUsed = payCustomer !== lineCustomer;
+    if (aliasUsed && !aliases.includes(payCustomer)) {
       throw new Error(
-        `Payment ${existingPaymentId} customer ${payCustomer} is an alias of line customer ${lineCustomer}, ` +
-          `but neither invoice DocNumber ${invoiceDocNumber || 'none'} nor PaymentRefNum ${paymentRefNum || 'none'} ` +
-          `appears on the line "${lineDescription || '(no description)'}". Nothing was posted.`
+        `Payment ${existingPaymentId} customer ${payCustomer || 'none'} is not deposit line ${String(line.Id ?? '')} customer ${lineCustomer}. ` +
+          'Pass customerAliasIds when that customer is the same person. Nothing was posted.'
       );
     }
+    if (aliasUsed) {
+      const tokens = [...invoiceDocNumbers, paymentRefNum].filter(Boolean);
+      const matched = tokens.some((token) => textHasToken(lineDescription, token));
+      if (!matched) {
+        throw new Error(
+          `Payment ${existingPaymentId} customer ${payCustomer} is an alias of line customer ${lineCustomer}, ` +
+            `but neither invoice DocNumber ${invoiceDocNumber || 'none'} nor PaymentRefNum ${paymentRefNum || 'none'} ` +
+            `appears on the line "${lineDescription || '(no description)'}". Nothing was posted.`
+        );
+      }
+    }
   }
+  const linkChanges = {
+    lineId,
+    amount,
+    salesAccountId,
+    paymentId: existingPaymentId,
+    ...(fullyUnapplied ? {
+      unappliedAmount: totalCents / 100,
+      paymentCustomerId: payCustomer,
+      lineCustomerId: lineCustomer,
+      ...(expectedOldCustomerId ? { expectedOldCustomerId } : {}),
+    } : {}),
+  };
+  preview.changes = linkChanges;
+  preview.requestIds = { deposit: relinkRequestId('reldep', keyParts) };
   if (!confirm) return preview;
   const gate = describeQboWriteGate(deps.env || process.env);
   if (!gate.enabled) return { ...preview, ok: false, refused: true, error: gate.blockedReason };
@@ -471,7 +524,7 @@ async function linkExistingPayment(
     path: '/deposit',
     body: { Id: depositId },
     read: { path: `/deposit/${depositId}`, apply: 'relinkSalesLine' },
-    changes: { lineId, amount, salesAccountId, paymentId: existingPaymentId },
+    changes: linkChanges,
     reason: `relink deposit ${depositId} to payment ${existingPaymentId}`,
   };
   const depositResult = await runQboPlan(update, {
@@ -483,6 +536,10 @@ async function linkExistingPayment(
   if (wrote) {
     const saved = (depositResult.qbo || {}) as { SyncToken?: unknown; TotalAmt?: unknown; Line?: Array<Record<string, unknown>> };
     const problems = savedDepositProblems(deposit, saved, depositResult.ids.syncToken, existingPaymentId);
+    if (fullyUnapplied && line.Id != null) {
+      const checked = inspectUnappliedDepositLink(deposit, saved, { lineId: String(line.Id), paymentId: existingPaymentId, amountCents: totalCents });
+      if (!checked.ok) problems.push(...checked.reasons);
+    }
     if (problems.length) {
       throw new Error(
         `Deposit ${depositId} was not confirmed as updated (${problems.join('; ')}). ` +
