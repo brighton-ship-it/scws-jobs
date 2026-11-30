@@ -913,4 +913,65 @@ test('a TxnDate-only update keeps the tax, total, and linked payment', async () 
   assert.equal(changed.ok, false);
   assert.equal(changed.wrote, true);
   assert.match(changed.error || '', /TotalTax changed from 8.75 to 9/);
+  const staleDate = await runQboWrite('qbo_invoice', call, {
+    ...deps,
+    fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+      if (!init?.body) return json({ Invoice: invoice });
+      return json({ Invoice: { ...invoice, SyncToken: '5', TxnDate: '2026-11-01' } });
+    }) as typeof fetch,
+  });
+  assert.equal(staleDate.ok, false);
+  assert.equal(staleDate.wrote, true);
+  assert.match(staleDate.error || '', /Saved TxnDate is 2026-11-01, expected 2026-11-02/);
+  const first = { TxnId: '40001', TxnType: 'Payment' };
+  const second = { TxnId: '40002', TxnType: 'Payment' };
+  const reordered = await runQboWrite('qbo_invoice', call, {
+    ...deps,
+    fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+      if (!init?.body) return json({ Invoice: { ...invoice, LinkedTxn: [first, second] } });
+      return json({ Invoice: { ...invoice, SyncToken: '5', TxnDate: '2026-11-02', LinkedTxn: [second, first] } });
+    }) as typeof fetch,
+  });
+  assert.equal(reordered.ok, true, reordered.error);
+});
+
+test('a date-only update of invoice 4332 keeps an existing AST_TAX_OVERRIDE', async () => {
+  const invoice = {
+    Id: '4332',
+    SyncToken: '2',
+    TxnDate: '2026-10-01',
+    TotalAmt: 100,
+    LinkedTxn: [{ TxnId: '9001', TxnType: 'Payment' }],
+    Line: [{ Id: '1', Amount: 100, DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: { value: '23' }, TaxCodeRef: { value: 'TAX' } } }],
+    TxnTaxDetail: {
+      TxnTaxCodeRef: { value: '3' },
+      TotalTax: 0,
+      TaxReviewStatus: 'AST_TAX_OVERRIDE',
+      TaxLine: [{ TaxLineDetail: { TaxRateRef: { value: '3' }, NetAmountTaxable: 100 } }],
+    },
+  };
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    if (!init?.body) return json({ Invoice: invoice });
+    return json({ Invoice: { ...invoice, SyncToken: '3', TxnDate: '2026-11-02' } });
+  };
+  const deps = { env: SANDBOX, productionRealmId: '9130349321543166', accessToken: 'tok', audit: async () => {}, fetchImpl };
+  const result = await runQboWrite('qbo_invoice', {
+    id: '4332', syncToken: '2', txnDate: '2026-11-02', expectedTotal: 100, expectedTotalTax: 0, confirm: true, batchId: 'date-4332',
+  }, deps);
+  assert.equal(result.ok, true, result.error);
+  const freshOverride = {
+    ...invoice,
+    TxnTaxDetail: { ...invoice.TxnTaxDetail, TaxReviewStatus: undefined },
+  };
+  const introduced = await runQboWrite('qbo_invoice', {
+    id: '4332', syncToken: '2', txnDate: '2026-11-02', expectedTotal: 100, expectedTotalTax: 0, confirm: true, batchId: 'date-4332',
+  }, {
+    ...deps,
+    fetchImpl: (async (_url, init) => {
+      if (!init?.body) return json({ Invoice: freshOverride });
+      return json({ Invoice: { ...invoice, SyncToken: '3', TxnDate: '2026-11-02' } });
+    }) as typeof fetch,
+  });
+  assert.equal(introduced.ok, false);
+  assert.match(introduced.error || '', /became AST_TAX_OVERRIDE/);
 });

@@ -86,8 +86,9 @@ export type QboPlan = {
     totalAmt: number;
     /** Lines whose item was changed. The saved item must match, and the old income account must not remain. */
     itemChanges?: { lineId: string; itemId: string; previousAccountId: string | null }[];
-    /** TxnDate-only update: TotalAmt and TotalTax must not change, and LinkedTxn must stay as read. */
+    /** TxnDate-only update: TotalAmt and TotalTax must not change, LinkedTxn must stay as read, and the saved TxnDate must be this date. */
     keepLinkedTxn?: boolean;
+    txnDate?: string;
   };
   /** Deposit creates: entity references that must still be on the saved lines. */
   expectDepositEntities?: { value: string; type: string }[];
@@ -202,6 +203,18 @@ function dateField(value: unknown, field: string, required: boolean): string | u
   const s = String(value).trim();
   if (!DATE_RE.test(s)) throw new Error(`${field} must be YYYY-MM-DD`);
   return s;
+}
+
+/** YYYY-MM-DD that is a real day. 2026-13-01 and 2026-02-30 are refused. */
+function assertCalendarDate(value: string, field: string): void {
+  if (!DATE_RE.test(value)) throw new Error(`${field} must be YYYY-MM-DD`);
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(5, 7));
+  const day = Number(value.slice(8, 10));
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+    throw new Error(`${field} ${value} is not a real calendar date.`);
+  }
 }
 
 export const QBO_PRIVATE_NOTE_MAX = 4000;
@@ -638,6 +651,7 @@ function assertPreWriteInvoiceTotals(invoice: Record<string, unknown>, expectedT
 
 function buildInvoiceTxnDate(args: Record<string, unknown>, id: string, syncToken: string | undefined, txnDate: string): QboPlan {
   if (!syncToken) throw new Error('A TxnDate update needs syncToken: the SyncToken you read.');
+  assertCalendarDate(txnDate, 'txnDate');
   const expectedTotal = moneyAllowZero(args.expectedTotal, 'expectedTotal');
   const expectedTotalTax = moneyAllowZero(args.expectedTotalTax, 'expectedTotalTax');
   const live = args.liveInvoice && typeof args.liveInvoice === 'object' ? args.liveInvoice as Record<string, unknown> : null;
@@ -650,7 +664,7 @@ function buildInvoiceTxnDate(args: Record<string, unknown>, id: string, syncToke
     body: { Id: id, SyncToken: syncToken, sparse: true, TxnDate: txnDate },
     read: { path: `/invoice/${id}`, apply: 'syncToken' },
     changes: { expectedSyncToken: syncToken, txnDate, expectedTotal, expectedTotalTax, txnDateOnly: true },
-    expectInvoiceTotals: { totalTax: expectedTotalTax, totalAmt: expectedTotal, keepLinkedTxn: true },
+    expectInvoiceTotals: { totalTax: expectedTotalTax, totalAmt: expectedTotal, keepLinkedTxn: true, txnDate },
   };
 }
 
@@ -1595,8 +1609,20 @@ export function inspectSavedLineTax(json: unknown, expected: { totalTax: number;
   return { ok: status === 'ok', status, reasons, savedTaxCodeId, savedRateIds: rates.savedRateIds, savedTotalTax, taxReviewStatus, linesUnchanged };
 }
 
+function linkedTxnCanon(value: unknown): string {
+  const list = Array.isArray(value) ? value : [];
+  const sorted = [...list].sort((a, b) => {
+    const left = a && typeof a === 'object' ? a as { TxnId?: unknown; TxnType?: unknown } : {};
+    const right = b && typeof b === 'object' ? b as { TxnId?: unknown; TxnType?: unknown } : {};
+    const leftKey = `${String(left.TxnType ?? '')}\0${String(left.TxnId ?? '')}`;
+    const rightKey = `${String(right.TxnType ?? '')}\0${String(right.TxnId ?? '')}`;
+    return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
+  });
+  return canonicalJson(sorted);
+}
+
 /** Post-write check for an invoice line update. totalTax may be 0. TotalAmt is the invoice total. */
-export function inspectSavedInvoiceTotals(json: unknown, expected: { totalTax: number; totalAmt: number; itemChanges?: { lineId: string; itemId: string; previousAccountId: string | null }[] }, prior: unknown): SavedTaxInspection {
+export function inspectSavedInvoiceTotals(json: unknown, expected: { totalTax: number; totalAmt: number; itemChanges?: { lineId: string; itemId: string; previousAccountId: string | null }[]; keepLinkedTxn?: boolean; txnDate?: string }, prior: unknown): SavedTaxInspection {
   const saved = invoiceEntity(json);
   const before = invoiceEntity(prior);
   const detail = saved?.TxnTaxDetail || {};
@@ -1609,11 +1635,14 @@ export function inspectSavedInvoiceTotals(json: unknown, expected: { totalTax: n
   const amountRaw = saved?.TotalAmt;
   const savedTotalAmt = amountRaw == null || amountRaw === '' || !Number.isFinite(Number(amountRaw)) ? null : Math.round(Number(amountRaw) * 100) / 100;
   const taxReviewStatus = typeof detail.TaxReviewStatus === 'string' && detail.TaxReviewStatus ? detail.TaxReviewStatus : null;
+  const priorReview = typeof priorDetail.TaxReviewStatus === 'string' ? priorDetail.TaxReviewStatus : '';
   const codeReasons: string[] = [];
   if (!priorTaxCodeId || savedTaxCodeId !== priorTaxCodeId) {
     codeReasons.push(`TxnTaxCodeRef changed from ${priorTaxCodeId ?? 'none'} to ${savedTaxCodeId ?? 'none'}.`);
   }
-  if (taxReviewStatus === 'AST_TAX_OVERRIDE') codeReasons.push('TaxReviewStatus is AST_TAX_OVERRIDE.');
+  if (taxReviewStatus === 'AST_TAX_OVERRIDE' && !(expected.keepLinkedTxn && priorReview === 'AST_TAX_OVERRIDE')) {
+    codeReasons.push(expected.keepLinkedTxn ? 'TaxReviewStatus became AST_TAX_OVERRIDE.' : 'TaxReviewStatus is AST_TAX_OVERRIDE.');
+  }
   if (priorDetail.UseAutomatedSalesTax === false && detail.UseAutomatedSalesTax === true) {
     codeReasons.push('UseAutomatedSalesTax was turned on.');
   }
@@ -1650,7 +1679,11 @@ export function inspectSavedInvoiceTotals(json: unknown, expected: { totalTax: n
     if (priorAmt == null || savedTotalAmt == null || priorAmt !== savedTotalAmt) {
       amountReasons.push(`TotalAmt changed from ${priorAmt ?? 'missing'} to ${savedTotalAmt ?? 'missing'}.`);
     }
-    if (canonicalJson(before?.LinkedTxn ?? null) !== canonicalJson(saved?.LinkedTxn ?? null)) amountReasons.push('LinkedTxn changed.');
+    if (linkedTxnCanon(before?.LinkedTxn) !== linkedTxnCanon(saved?.LinkedTxn)) amountReasons.push('LinkedTxn changed.');
+    const savedDate = typeof saved?.TxnDate === 'string' ? saved.TxnDate.slice(0, 10) : '';
+    if (!expected.txnDate || savedDate !== expected.txnDate) {
+      amountReasons.push(`Saved TxnDate is ${savedDate || 'missing'}, expected ${expected.txnDate || 'missing'}.`);
+    }
   }
   const reasons = [...codeReasons, ...lineReasons, ...amountReasons];
   const status = !reasons.length ? 'ok' : codeReasons.length || lineReasons.length ? 'tax_code_changed' : 'tax_mismatch';

@@ -1063,6 +1063,8 @@ test('a TxnDate-only update sends no tax detail and binds the expected totals', 
   assert.throws(() => buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-11-02', expectedTotal: 100, expectedTotalTax: 8.75, liveInvoice: live }), /TotalAmt is 108.75/);
   assert.throws(() => buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-11-02', expectedTotal: 108.75, expectedTotalTax: 0, liveInvoice: live }), /TotalTax is 8.75/);
   assert.throws(() => buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-11-02' }), /expectedTotal is required/);
+  assert.throws(() => buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-13-01', expectedTotal: 108.75, expectedTotalTax: 8.75 }), /2026-13-01 is not a real calendar date/);
+  assert.throws(() => buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-02-30', expectedTotal: 108.75, expectedTotalTax: 8.75 }), /2026-02-30 is not a real calendar date/);
   const withDue = buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-11-02', dueDate: '2026-12-02', liveInvoice: live });
   assert.equal((withDue.body?.TxnTaxDetail as { TxnTaxCodeRef: { value: string } }).TxnTaxCodeRef.value, '3');
 });
