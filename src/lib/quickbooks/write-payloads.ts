@@ -1009,12 +1009,6 @@ export type DepositRetag = {
   newCustomerName: string;
 };
 
-function depositReconciled(deposit: Record<string, unknown>): boolean {
-  const flag = deposit.Reconciled ?? deposit.reconciled;
-  if (flag === true || flag === 'true') return true;
-  return typeof flag === 'string' && flag.trim().toLowerCase() === 'reconciled';
-}
-
 function depositLineCustomerId(line: Record<string, unknown>): string {
   const detail = line.DepositLineDetail as { Entity?: { value?: unknown; type?: unknown; Type?: unknown; EntityRef?: { value?: unknown } } } | undefined;
   const entity = detail?.Entity;
@@ -1044,7 +1038,9 @@ export function assertDepositTotalUnchanged(beforeCents: number, afterCents: num
  */
 export function retagDepositLineBody(deposit: Record<string, unknown>, change: DepositRetag): Record<string, unknown> {
   const id = String(deposit.Id ?? '');
-  if (depositReconciled(deposit)) throw new Error(`Deposit ${id} is reconciled. Nothing was posted.`);
+  if (change.newCustomerId === change.expectedOldCustomerId) {
+    throw new Error('newCustomerId must be a different customer from expectedOldCustomerId. Nothing was posted.');
+  }
   const lines = depositLines(deposit);
   const index = lines.findIndex((line) => String(line.Id ?? '') === change.lineId);
   if (index < 0) throw new Error(`Deposit ${id} has no line ${change.lineId}.`);
@@ -1059,6 +1055,10 @@ export function retagDepositLineBody(deposit: Record<string, unknown>, change: D
   if (!line.DepositLineDetail || typeof line.DepositLineDetail !== 'object') {
     throw new Error(`Deposit ${id} line ${change.lineId} is not an account line. Nothing was posted.`);
   }
+  const amountCents = depositLineCents(line);
+  if (amountCents <= 0) throw new Error(`Deposit ${id} line ${change.lineId} amount must be greater than 0. Nothing was posted.`);
+  const accountId = String((line.DepositLineDetail as { AccountRef?: { value?: unknown } }).AccountRef?.value ?? '');
+  if (accountId !== '25') throw new Error(`Deposit ${id} line ${change.lineId} account is ${accountId || 'none'}, not 25 (4010 Sales). Nothing was posted.`);
   const current = depositLineCustomerId(line);
   if (current !== change.expectedOldCustomerId) {
     throw new Error(`Deposit ${id} line ${change.lineId} customer is ${current || 'none'}, not ${change.expectedOldCustomerId}. Nothing was posted.`);
@@ -1091,8 +1091,15 @@ export function inspectRetaggedDeposit(
   const before = depositEntityOf(prior);
   const after = depositEntityOf(saved);
   const reasons: string[] = [];
-  if (String(after.TxnDate ?? '') !== String(before.TxnDate ?? '')) {
-    reasons.push(`TxnDate is ${String(after.TxnDate ?? 'none')}, expected ${String(before.TxnDate ?? 'none')}.`);
+  const beforeToken = Number(before.SyncToken);
+  const afterToken = Number(after.SyncToken);
+  if (!Number.isFinite(beforeToken) || !Number.isFinite(afterToken) || afterToken <= beforeToken) {
+    reasons.push(`SyncToken ${String(after.SyncToken ?? 'none')} did not go up from ${String(before.SyncToken ?? 'none')}.`);
+  }
+  for (const field of ['TxnDate', 'PrivateNote', 'DepositToAccountRef', 'CurrencyRef'] as const) {
+    if (canonicalJson(before[field] ?? null) !== canonicalJson(after[field] ?? null)) {
+      reasons.push(`${field} changed.`);
+    }
   }
   const beforeLines = depositLines(before);
   const afterLines = depositLines(after);
