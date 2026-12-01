@@ -49,6 +49,8 @@ import {
 } from './tech-assignment.ts';
 import { jobberClientProperties, type JobberProperties } from '../jobber/quotes.ts';
 import { decideBookingArea, type ServiceAreaResult } from './service-area.ts';
+import { LATE_TECH_INSTRUCTION, LATE_TECH_SPOKEN, bookedWindowPassedToday } from './late-tech.ts';
+import { parseServiceStreet } from './service-street.ts';
 
 const FORBIDDEN_SARAH_JOB = /\b(drill|drilling|pump|quote|estimate|rehab|rehabilitation|crew)\b/i;
 
@@ -102,6 +104,8 @@ export type BookServiceCallInput = WeekendNeedInput & {
   differentProblem?: boolean | string | null;
   /** Recent work. Prefixes the title and zeros the service-call line. No invoice. */
   repeatVisit?: boolean | string | null;
+  /** Caller lines from this call. Used when the tech is already late. */
+  callerSaid?: string | null;
 };
 
 export type BookedVisit = {
@@ -129,6 +133,12 @@ export type BookServiceCallResult = {
   assignedTechName?: string;
   clientId?: string;
   clientCreated?: boolean;
+  /** Jobber property the visit was created on. */
+  propertyId?: string;
+  /** How many properties that client has after this booking. Corrections require exactly one. */
+  propertyCount?: number | null;
+  /** Set when this call's visit window for today has already ended. */
+  techRunningLate?: boolean;
   error?: string;
   alreadyBooked?: boolean;
   recentBooking?: ScheduleVisit;
@@ -705,11 +715,28 @@ async function findOrCreateProperty(
   return propertyId;
 }
 
+function listedPropertyCount(properties: JobberClientNode['properties']): number | null {
+  if (!properties) return null;
+  if (Array.isArray(properties)) return properties.filter(Boolean).length;
+  if (Array.isArray(properties.nodes)) return properties.nodes.filter(Boolean).length;
+  return null;
+}
+
 export async function bookServiceCall(
   input: BookServiceCallInput,
   deps: BookServiceCallDeps = {}
 ): Promise<BookServiceCallResult> {
   const now = deps.now ?? new Date();
+  if (!parseServiceStreet(input.address)) {
+    const heard = (input.address || '').trim().slice(0, 80);
+    return blockedResult(
+      'invalid_address',
+      heard
+        ? `NOT BOOKED. "${heard}" has no house number and street name. Ask the caller for both. Spell the street name back and wait until they confirm it, then call book_job again with the house number and the street. Do not book this address.`
+        : 'NOT BOOKED. Ask the caller for the house number and the street name. Spell the street name back and wait until they confirm it, then call book_job again. Do not book without both.',
+      'Do not confirm a visit. The address has no house number and street name.',
+    );
+  }
   const booking = decideSarahBooking(now, input);
 
   if (!booking.mayBook) {
@@ -761,6 +788,13 @@ export async function bookServiceCall(
       const existing = await lookupUpcomingVisits(input.phone, deps);
       const recent = existing.lookupStatus === 'ok' ? findRecentBooking(existing.visits || [], now) : undefined;
       if (recent && !isDifferentAddress(input.address, recent.address)) {
+        if (bookedWindowPassedToday([recent], now)) {
+          return blockedResult('tech_running_late', LATE_TECH_SPOKEN, LATE_TECH_INSTRUCTION, {
+            techRunningLate: true,
+            alreadyBooked: true,
+            recentBooking: recent,
+          });
+        }
         return blockedResult('already_booked', alreadyBookedMessage(recent), VISIT_CONFIRMATION_RULE, {
           canConfirm: true,
           alreadyBooked: true,
@@ -861,6 +895,9 @@ export async function bookServiceCall(
     const { client, created, matchedBy } = await findOrCreateClient(input, token, fetchFn, version);
     const differs = addressMatchCallerDiffers(client, matchedBy, input) ? callerDiffersDetails(client, input) : null;
     const propertyId = await findOrCreateProperty(client, input, token, fetchFn, version);
+    const listed = listedPropertyCount(client.properties);
+    const madeProperty = !matchingPropertyId(client, input.address, input.city);
+    const propertyCount = created ? 1 : listed == null ? null : madeProperty ? listed + 1 : listed;
     const tech = assignShopTech(location);
 
     const repeatVisit = isRepeatVisitRequest(input);
@@ -1046,6 +1083,8 @@ export async function bookServiceCall(
       assignedTechName: chosen.technician || tech.name,
       clientId: client.id,
       clientCreated: created,
+      propertyId,
+      propertyCount,
       ...(differs ? { addressMatchReview: differs.review } : {}),
     };
   } catch (error: unknown) {

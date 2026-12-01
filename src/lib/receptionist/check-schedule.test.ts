@@ -19,6 +19,8 @@ import {
 import { speechConfirmsAppointment } from './appointment-confirmation.ts';
 
 const INCIDENT_NOW = new Date('2026-08-31T22:00:00.000Z');
+/** 11:30 AM PT, inside the 11 AM–12 PM visit used by the confirmation tests. */
+const DURING_VISIT = new Date('2026-08-31T18:30:00.000Z');
 const GUY_PHONE = '9499039486';
 const CLIENT_ID = 'Z2lkOi8vSm9iYmVyL0NsaWVudC8xNDYyMTg4NTI=';
 
@@ -140,7 +142,7 @@ describe('handleCheckSchedule', () => {
   it('confirms only facts from a real Jobber visit, including UserConnection techs', async () => {
     const { result } = await handleCheckSchedule(GUY_PHONE, {
       accessToken: 'test-token',
-      now: INCIDENT_NOW,
+      now: DURING_VISIT,
       fetchFn: mockJobber({
         client: guyClient,
         jobs: [
@@ -260,7 +262,7 @@ describe('handleCheckSchedule throttling', () => {
 
     const { result } = await handleCheckSchedule(GUY_PHONE, {
       accessToken: 'test-token',
-      now: INCIDENT_NOW,
+      now: DURING_VISIT,
       sleep: async (ms) => {
         sleeps.push(ms);
       },
@@ -323,7 +325,7 @@ describe('handleCheckSchedule throttling', () => {
     assert.match(visitsQuery, /visits\(first: 5, filter: \{ startAt: \{ after: \$startAfter, before: \$startBefore \} \}/);
     assert.match(visitsQuery, /assignedUsers\(first: 3\)/);
     assert.equal(visitsQuery.includes('assignedUsers {'), false);
-    const window = upcomingVisitWindow(INCIDENT_NOW);
+    const window = upcomingVisitWindow(DURING_VISIT);
     assert.equal(visitsVariables.startAfter, window.startAfter);
     assert.equal(visitsVariables.startBefore, window.startBefore);
     assert.deepEqual(sleeps, [1_000]);

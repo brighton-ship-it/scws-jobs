@@ -75,10 +75,13 @@ export async function POST(request: NextRequest) {
       jobberUrl: '',
       jobId: '',
     };
+    const lateTech = /tech running late, needs ETA/i.test(outcome.issue);
     const built = buildCallEmail({
       outcome,
       summary: 'The call-ended report from the phone system never arrived. This alert comes from what Mike saved during the call. Check the call log for the full transcript.',
       appUrl: process.env.NEXT_PUBLIC_APP_URL || 'https://scws-jobs.vercel.app',
+      urgent: lateTech,
+      vapiCallId: typeof row.vapi_call_id === 'string' ? row.vapi_call_id : null,
     });
     try {
       const delivery = await deliverMikeCallEmail(supabase, {

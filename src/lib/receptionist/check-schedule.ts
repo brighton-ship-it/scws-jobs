@@ -7,6 +7,7 @@
 
 import { getValidJobberAccessToken } from '../jobber/auth.ts';
 import { decideBookingArea } from './service-area.ts';
+import { applyLateArrival } from './late-tech.ts';
 import { isSameAsNoWaterEmergency, sameAsNoWaterBookingSuffix } from './mike-call-fixes.ts';
 import {
   ASSIGNED_USERS_PAGE,
@@ -35,6 +36,10 @@ export type ScheduleVisit = {
   time: string;
   /** When the Jobber job was created (only set when Jobber returned it). */
   jobCreatedAt?: string;
+  /** Jobber property id, when the visit query returned it. */
+  propertyId?: string | null;
+  /** True when Jobber says this visit is already done. */
+  completed?: boolean;
 };
 
 export type NextAppointment = {
@@ -96,6 +101,11 @@ export type ScheduleLookupResult = {
   shopClosedDates?: string[];
   /** Rule for Mike when shopClosedDates is set: never offer/book those days. */
   shopClosedNote?: string;
+  /** Arrival window already ended, or the caller says the tech has not shown. */
+  techRunningLate?: boolean;
+  sayExactly?: string;
+  nextTool?: string;
+  instruction?: string;
 };
 
 export type CheckScheduleInput = {
@@ -109,6 +119,8 @@ export type CheckScheduleInput = {
   needNow?: boolean | string;
   thisWeekend?: boolean | string;
   notes?: string;
+  /** Caller lines from this call. Used for the late-tech check. */
+  callerSaid?: string;
 };
 
 export type CheckScheduleDeps = {
@@ -154,6 +166,7 @@ const UPCOMING_VISITS_QUERY = `
           title
           createdAt
           property {
+            id
             address {
               street1
               city
@@ -165,6 +178,8 @@ const UPCOMING_VISITS_QUERY = `
               endAt
               allDay
               title
+              isComplete
+              completedAt
               assignedUsers(first: ${ASSIGNED_USERS_PAGE}) {
                 nodes {
                   name {
@@ -422,6 +437,7 @@ function collectVisits(jobs: any[], now: Date): ScheduleVisit[] {
         ? `${job.property.address.street1}, ${job.property.address.city}`
         : null;
 
+      const completed = Boolean(visit.isComplete || visit.completedAt);
       visits.push({
         startAt: visit.startAt,
         endAt: visit.endAt || null,
@@ -431,7 +447,9 @@ function collectVisits(jobs: any[], now: Date): ScheduleVisit[] {
         technicians: technicianNamesFromAssignedUsers(visit.assignedUsers),
         date,
         time,
+        ...(completed ? { completed: true } : {}),
         ...(job.createdAt ? { jobCreatedAt: job.createdAt } : {}),
+        ...(job.property?.id ? { propertyId: String(job.property.id) } : {}),
       });
     }
   }
@@ -639,7 +657,21 @@ export async function handleCheckSchedule(
   const input = asCheckScheduleInput(phoneOrInput);
 
   try {
-    const result = await lookupUpcomingVisits(input.phone, deps);
+    const lookedUp = await lookupUpcomingVisits(input.phone, deps);
+    const now = deps.now ?? new Date();
+    const callerText = [input.callerSaid, input.notes].filter((value) => typeof value === 'string' && value.trim()).join('\n');
+    const result = applyLateArrival(lookedUp, now, callerText);
+    if (result.techRunningLate) {
+      return {
+        result: {
+          ...result,
+          mayBook: false,
+          openSlots: [],
+          availableSlots: [],
+          bookingBlockReason: 'tech_running_late',
+        },
+      };
+    }
     if (!wantsOpenSlots(input)) {
       return { result };
     }

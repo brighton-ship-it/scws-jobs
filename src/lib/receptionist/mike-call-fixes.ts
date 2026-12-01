@@ -6,6 +6,8 @@
  * This file does not call Vapi.
  */
 
+import { MIKE_LATE_TECH_RULE } from './late-tech.ts';
+import { parseServiceStreet } from './service-street.ts';
 import { matchedTownName, normalizeServicePlace } from './service-area.ts';
 
 export const SPANISH_ONLY_LINE =
@@ -40,9 +42,9 @@ export const ADDRESS_ON_FILE_RULE =
 const INSERT_BEFORE = '## NEVER GO SILENT (hard rule)';
 
 /** Returned on lookupCustomer so the live assistant sees the rules before booking. */
-export const MIKE_CALL_RULES = [MIKE_LOST_PRESSURE_RULE, MIKE_SPANISH_RULE, MIKE_ADDRESS_CONFIRM_RULE].join('\n\n');
+export const MIKE_CALL_RULES = [MIKE_LOST_PRESSURE_RULE, MIKE_SPANISH_RULE, MIKE_ADDRESS_CONFIRM_RULE, MIKE_LATE_TECH_RULE].join('\n\n');
 
-const RULES = [MIKE_LOST_PRESSURE_RULE, MIKE_SPANISH_RULE, MIKE_ADDRESS_CONFIRM_RULE] as const;
+const RULES = [MIKE_LOST_PRESSURE_RULE, MIKE_SPANISH_RULE, MIKE_ADDRESS_CONFIRM_RULE, MIKE_LATE_TECH_RULE] as const;
 
 function headingOf(section: string): string {
   return section.split('\n')[0];
@@ -361,6 +363,22 @@ export type AddressDecision =
 
 export const ADDRESS_CONFIRM_RETRY_LIMIT = 2;
 
+function badStreetReject(): AddressDecision {
+  return {
+    ok: false,
+    result: {
+      booked: false,
+      canConfirm: false,
+      mayBook: false,
+      addressConfirmationRequired: true,
+      message:
+        'NOT BOOKED. That address has no house number and street name. Ask the caller for both. ' +
+        'Spell the street name back and wait until they confirm it, then call book_job again with the house number and the street. ' +
+        'Do not book a place name or a garbled street. Do not only leave a callback.',
+    },
+  };
+}
+
 function addressReject(why: string): AddressDecision {
   return {
     ok: false,
@@ -411,6 +429,14 @@ export function checkServiceAddressConfirmation(
   if (!address || !city) return addressReject('street and city are both required');
 
   const users = turns.filter((turn) => turn.role === 'user').map((turn) => turn.text);
+  const claimedTown = users.map(claimedServiceTown).find((town) => town && normalizeServicePlace(town) !== normalizeServicePlace(city));
+  if (!parseServiceStreet(address)) {
+    if (claimedTown) return addressReject(`the caller said ${claimedTown}, not ${city}`);
+    const houseAsks = turns.filter((turn) => turn.role === 'bot' && /house number/i.test(turn.text)).length;
+    if (houseAsks >= ADDRESS_CONFIRM_RETRY_LIMIT) return addressFallback();
+    return badStreetReject();
+  }
+
   const hasTranscript = users.length > 0;
   let asks = 0;
   let agreed = false;

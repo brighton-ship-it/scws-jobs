@@ -1216,6 +1216,25 @@ describe('duplicate-booking guard', () => {
     assert.notEqual(result.bookingBlockReason, 'already_booked');
   });
 
+  it('rejects Vienna Vienna Ortata and Out In before calling Jobber', async () => {
+    let called = false;
+    const fetchFn: typeof fetch = async () => {
+      called = true;
+      return new Response('{}');
+    };
+    for (const address of ['Vienna Vienna Ortata', 'Out In']) {
+      const { result } = await handleBookServiceCall(
+        { phone: '4157358236', name: 'David', address, city: address === 'Out In' ? 'Wildomar' : 'Temecula', startAt: slot().startAt },
+        { now: NOW, accessToken: 't', fetchFn },
+      );
+      assert.equal(result.booked, false, address);
+      assert.equal(result.bookingBlockReason, 'invalid_address');
+      assert.match(result.message, /house number/i);
+      assert.match(result.message, /spell the street/i);
+    }
+    assert.equal(called, false);
+  });
+
   it('checkSchedule returns the existing booking and no open slots', async () => {
     const calls: string[] = [];
     const { result } = await handleCheckSchedule(
