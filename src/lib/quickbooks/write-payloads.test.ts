@@ -99,7 +99,7 @@ test('invoice body never asks QuickBooks to email', () => {
   const update = buildInvoice({ id: '44', syncToken: '2', privateNote: 'follow up', batchId: 'oct-2026' });
   assert.equal(update.read?.apply, 'appendPrivateNote');
   assert.equal('PrivateNote' in (update.body || {}), false);
-  const untouched = buildInvoice({ id: '44', syncToken: '2', txnDate: '2026-10-02', batchId: 'oct-2026' });
+  const untouched = buildInvoice({ id: '44', syncToken: '2', txnDate: '2026-10-02', batchId: 'oct-2026', expectedTotal: 40, expectedTotalTax: 0 });
   assert.equal(untouched.read?.apply, 'syncToken');
   assert.equal('PrivateNote' in (untouched.body || {}), false);
   const appended = applyRead(update, { Invoice: { Id: '44', SyncToken: '9', PrivateNote: 'shop copy [batch:oct-2026]' } });
@@ -1044,4 +1044,27 @@ test('an invoice note with a syncToken resends the held tax code and ship addres
     if (mode === 'private_note') assert.equal(posted.PrivateNote, 'shop copy');
     else assert.equal((posted.CustomerMemo as { value: string }).value, 'shop copy');
   }
+});
+
+test('a TxnDate-only update sends no tax detail and binds the expected totals', () => {
+  const live = {
+    Id: '39170',
+    SyncToken: '4',
+    TotalAmt: 108.75,
+    TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, TotalTax: 8.75 },
+    ShipAddr: { Line1: '1 Main', City: 'Ramona', PostalCode: '92065' },
+  };
+  const plan = buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-11-02', expectedTotal: 108.75, expectedTotalTax: 8.75, liveInvoice: live });
+  assert.deepEqual(plan.body, { Id: '39170', SyncToken: '4', sparse: true, TxnDate: '2026-11-02' });
+  assert.equal(plan.body?.TxnTaxDetail, undefined);
+  assert.deepEqual(plan.changes, { expectedSyncToken: '4', txnDate: '2026-11-02', expectedTotal: 108.75, expectedTotalTax: 8.75, txnDateOnly: true });
+  const other = buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-11-02', expectedTotal: 100, expectedTotalTax: 8.75 });
+  assert.notEqual(resolveRequestId('qbo_invoice', idempotencyPayload(plan)), resolveRequestId('qbo_invoice', idempotencyPayload(other)));
+  assert.throws(() => buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-11-02', expectedTotal: 100, expectedTotalTax: 8.75, liveInvoice: live }), /TotalAmt is 108.75/);
+  assert.throws(() => buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-11-02', expectedTotal: 108.75, expectedTotalTax: 0, liveInvoice: live }), /TotalTax is 8.75/);
+  assert.throws(() => buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-11-02' }), /expectedTotal is required/);
+  assert.throws(() => buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-13-01', expectedTotal: 108.75, expectedTotalTax: 8.75 }), /2026-13-01 is not a real calendar date/);
+  assert.throws(() => buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-02-30', expectedTotal: 108.75, expectedTotalTax: 8.75 }), /2026-02-30 is not a real calendar date/);
+  const withDue = buildInvoice({ id: '39170', syncToken: '4', txnDate: '2026-11-02', dueDate: '2026-12-02', liveInvoice: live });
+  assert.equal((withDue.body?.TxnTaxDetail as { TxnTaxCodeRef: { value: string } }).TxnTaxCodeRef.value, '3');
 });
