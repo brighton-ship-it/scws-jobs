@@ -152,6 +152,20 @@ describe('unsent quote attributes', () => {
     assert.equal(attributes.propertyId, 'prop-1');
     assert.equal(attributes.taxRateId, 'sd-tax');
     assert.equal(attributes.salespersonId, 'brighton-1');
+    const withPayments = buildUnsentQuoteAttributes({
+      clientId: 'client-1',
+      propertyId: 'prop-1',
+      title: 'Pull well pump and evaluate',
+      message: 'Proposal to pull the well pump and evaluate the pumping system.',
+      taxRateId: 'sd-tax',
+      allowCardPayments: true,
+      allowAchPayments: false,
+    });
+    assert.equal(withPayments.taxRateId, 'sd-tax');
+    assert.equal(withPayments.allowClientHubCreditCardPayments, true);
+    assert.equal(withPayments.allowClientHubAchPayments, false);
+    assert.equal('allowPartialPayments' in withPayments, false);
+    assert.ok(!('transitionQuoteTo' in withPayments));
     assert.ok(!('transitionQuoteTo' in attributes));
     assert.ok(!('sentAt' in attributes));
     assertUnsentQuoteAttributes(attributes);

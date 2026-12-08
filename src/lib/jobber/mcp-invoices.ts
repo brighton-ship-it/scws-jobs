@@ -50,6 +50,14 @@ export type JobberInvoiceLine = {
   description?: string | null;
   quantity?: number | null;
   unitPrice?: number | null;
+  taxable?: boolean | null;
+};
+
+export type JobberInvoiceTaxRate = {
+  id?: string | null;
+  name?: string | null;
+  label?: string | null;
+  tax?: number | null;
 };
 
 export type JobberInvoiceJobNode = {
@@ -68,6 +76,9 @@ export type JobberInvoiceDetail = {
   createdAt?: string | null;
   clientHubUri?: string | null;
   jobberWebUri?: string | null;
+  taxRate?: JobberInvoiceTaxRate | null;
+  disableClientHubCreditCardPayments?: boolean | null;
+  disableClientHubAchPayments?: boolean | null;
   amounts?: JobberInvoiceAmounts | null;
   client?: JobberInvoiceClient | null;
   lineItems?: { nodes?: Array<JobberInvoiceLine | null> | null } | null;
@@ -102,6 +113,14 @@ export type JobberInvoiceSummary = {
   publicUrl: string | null;
   paymentUrl: string | null;
   jobberWebUri: string | null;
+  taxRate: {
+    id: string | null;
+    name: string | null;
+    label: string | null;
+    rate: number | null;
+  } | null;
+  allowCardPayments: boolean | null;
+  allowAchPayments: boolean | null;
   client: {
     id: string | null;
     name: string | null;
@@ -118,6 +137,7 @@ export type JobberInvoiceSummary = {
     description: string | null;
     quantity: number | null;
     unitPrice: number | null;
+    taxable: boolean | null;
   }>;
 };
 
@@ -157,6 +177,9 @@ type QueryShape = {
   paymentsTotal: boolean;
   clientHubUri: boolean;
   lineDescription: boolean;
+  lineTaxable: boolean;
+  taxRate: boolean;
+  clientHubPayments: boolean;
   lines: boolean;
   jobs: boolean;
   jobNumber: boolean;
@@ -368,8 +391,17 @@ function invoiceNodeFields(shape: QueryShape): string {
   const lines = shape.lines
     ? `
     lineItems(first: 40) {
-      nodes { id name ${shape.lineDescription ? 'description' : ''} quantity unitPrice }
+      nodes { id name ${shape.lineDescription ? 'description' : ''} quantity unitPrice ${shape.lineTaxable ? 'taxable' : ''} }
     }`
+    : '';
+  const taxRate = shape.taxRate
+    ? `
+    taxRate { id name label tax }`
+    : '';
+  const payments = shape.clientHubPayments
+    ? `
+    disableClientHubCreditCardPayments
+    disableClientHubAchPayments`
     : '';
   return `
     id
@@ -381,7 +413,7 @@ function invoiceNodeFields(shape: QueryShape): string {
     dueDate
     createdAt
     ${shape.clientHubUri ? 'clientHubUri' : ''}
-    jobberWebUri
+    jobberWebUri${taxRate}${payments}
     amounts {
       ${amounts}
     }
@@ -460,6 +492,18 @@ function applySchemaFallback(message: string, shape: QueryShape, filter: Invoice
   }
   if (shape.lineDescription && /InvoiceLineItem|field ['"]description['"]/i.test(message)) {
     shape.lineDescription = false;
+    changed = true;
+  }
+  if (shape.lineTaxable && /taxable/i.test(message)) {
+    shape.lineTaxable = false;
+    changed = true;
+  }
+  if (shape.taxRate && mentionsField(message, 'taxRate')) {
+    shape.taxRate = false;
+    changed = true;
+  }
+  if (shape.clientHubPayments && /disableClientHub/i.test(message)) {
+    shape.clientHubPayments = false;
     changed = true;
   }
   if (shape.edges && /field ['"]edges['"]/i.test(message)) {
@@ -613,6 +657,20 @@ export function summarizeInvoice(
     publicUrl,
     paymentUrl: publicUrl,
     jobberWebUri: invoice.jobberWebUri ?? null,
+    taxRate: invoice.taxRate?.id
+      ? {
+          id: invoice.taxRate.id ?? null,
+          name: invoice.taxRate.name ?? null,
+          label: invoice.taxRate.label ?? null,
+          rate: asNumber(invoice.taxRate.tax),
+        }
+      : null,
+    allowCardPayments:
+      typeof invoice.disableClientHubCreditCardPayments === 'boolean'
+        ? !invoice.disableClientHubCreditCardPayments
+        : null,
+    allowAchPayments:
+      typeof invoice.disableClientHubAchPayments === 'boolean' ? !invoice.disableClientHubAchPayments : null,
     client: invoice.client
       ? {
           id: invoice.client.id ?? null,
@@ -640,6 +698,7 @@ export function summarizeInvoice(
         description: line.description ?? null,
         quantity: line.quantity ?? null,
         unitPrice: line.unitPrice ?? null,
+        taxable: typeof line.taxable === 'boolean' ? line.taxable : null,
       }));
   }
   return summary;
@@ -653,6 +712,9 @@ function initialShape(input: SearchInvoicesInput): QueryShape {
     paymentsTotal: true,
     clientHubUri: true,
     lineDescription: true,
+    lineTaxable: true,
+    taxRate: true,
+    clientHubPayments: true,
     lines: Boolean(input.includeLineItems),
     jobs: Boolean(input.includeJobs),
     jobNumber: Boolean(input.includeJobs),

@@ -1,12 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  assertInvoiceEditKeepsDraft,
   assertInvoiceWriteDoesNotDeliver,
   assertNoInvoicePaymentOptions,
   buildInvoiceEditInput,
   buildUnsentInvoiceCreateInput,
   createInvoiceDraftFromJob,
   editInvoice,
+  invoiceCreatePaymentFieldRejected,
   parseInvoiceLineDrafts,
 } from './mcp-invoice-writes.ts';
 
@@ -119,14 +121,54 @@ describe('invoice write builders', () => {
     assert.equal(input.clientId, 'client-1');
     assert.equal(input.jobId, JOB_ID);
     assert.equal(input.message, 'Thanks for having us out. The service call is complete.');
-    assert.deepEqual(input.tax, { taxCalculationMethod: 'EXCLUSIVE' });
+    assert.deepEqual(input.tax, { taxCalculationMethod: 'EXCLUSIVE', taxRateId: 'sd-tax' });
     assert.deepEqual(input.dueDetails, {});
-    assert.equal(input.taxRateId, 'sd-tax');
+    assert.equal('taxRateId' in input, false);
     assert.equal('issuedDate' in input, false);
     assert.equal(JSON.stringify(input).includes('invoiceMarkAsSent'), false);
     assert.deepEqual(input.lineItems, [
       { name: 'Pump', quantity: 1, unitPrice: 100, taxable: true },
     ]);
+  });
+
+  it('maps card, ACH, and partial payment onto the create input and keeps the draft unissued', () => {
+    const input = buildUnsentInvoiceCreateInput({
+      clientId: 'client-1',
+      jobId: JOB_ID,
+      subject: 'Job 8801',
+      message: 'Payment is due upon receipt.',
+      lineItems: [
+        { name: 'Pump', quantity: 1, unitPrice: 100, taxable: true },
+        { name: 'Labor', quantity: 1, unitPrice: 50, taxable: false },
+      ],
+      taxRateId: 'riverside-tax',
+      allowCardPayments: true,
+      allowAchPayments: true,
+      allowPartialPayments: false,
+    });
+    assert.deepEqual(input.tax, { taxCalculationMethod: 'EXCLUSIVE', taxRateId: 'riverside-tax' });
+    assert.equal(input.allowClientHubCreditCardPayments, true);
+    assert.equal(input.allowClientHubAchPayments, true);
+    assert.equal(input.allowPartialPayments, false);
+    assert.equal('taxRateId' in input, false);
+    assert.equal('issuedDate' in input, false);
+    assert.equal('allowCardPayments' in input, false);
+    assert.deepEqual(input.lineItems, [
+      { name: 'Pump', quantity: 1, unitPrice: 100, taxable: true },
+      { name: 'Labor', quantity: 1, unitPrice: 50, taxable: false },
+    ]);
+  });
+
+  it('names a payment field Jobber rejected on InvoiceCreateInput', () => {
+    const message =
+      'Variable $input of type InvoiceCreateInput! was provided invalid value for allowPartialPayments (Field is not defined on InvoiceCreateInput)';
+    assert.equal(invoiceCreatePaymentFieldRejected(message), 'allowPartialPayments');
+    assert.equal(
+      invoiceCreatePaymentFieldRejected(
+        'Variable $input of type InvoiceCreateInput! was provided invalid value for taxRateId (Field is not defined on InvoiceCreateInput)'
+      ),
+      null
+    );
   });
 
   it('requires a non-empty client message on create', () => {
@@ -222,7 +264,38 @@ describe('editInvoice', () => {
     assert.equal(calls, 0);
   });
 
-  it('sends invoiceEdit with taxRateId only and does not mark the invoice sent', async () => {
+  it('refuses tax and payment edits on an unissued draft and does not call invoiceEdit', async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = String(init?.body || '');
+      bodies.push(body);
+      const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('invoice(id:')) {
+        return jsonResponse({
+          data: {
+            invoice: {
+              ...invoiceNode(),
+              invoiceNumber: '6165',
+              invoiceStatus: 'draft',
+              issuedDate: null,
+            },
+          },
+        });
+      }
+      return jsonResponse({ errors: [{ message: 'invoiceEdit must not be called' }] });
+    };
+    await assert.rejects(
+      () => editInvoice({ invoiceId: INVOICE_ID, taxRateId: 'sd-tax', allowCardPayments: true }, { fetchImpl, token: 'test' }),
+      /Refusing to change taxRateId, allowCardPayments on unissued invoice/
+    );
+    assert.equal(bodies.some((body) => body.includes('invoiceEdit')), false);
+    assert.throws(
+      () => assertInvoiceEditKeepsDraft({ invoiceNumber: '6165', issuedDate: null }, { allowPartialPayments: true }),
+      /allowPartialPayments/
+    );
+  });
+
+  it('sends invoiceEdit with taxRateId only after the invoice is already issued', async () => {
     const bodies: string[] = [];
     const fetchImpl: typeof fetch = async (_url, init) => {
       const body = String(init?.body || '');
@@ -282,6 +355,7 @@ describe('editInvoice', () => {
               ...invoiceNode(),
               invoiceNumber: '5897',
               invoiceStatus: 'draft',
+              issuedDate: null,
               message: 'Thanks for having us out.',
             },
           },
@@ -344,6 +418,7 @@ describe('createInvoiceDraftFromJob', () => {
               id: INVOICE_ID,
               invoiceNumber: '5810',
               invoiceStatus: 'draft',
+              issuedDate: null,
             },
           },
         });
@@ -357,6 +432,9 @@ describe('createInvoiceDraftFromJob', () => {
         message: 'Thanks for having us out. The service call is complete.',
         lineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }],
         taxRateId: 'sd-tax',
+        allowCardPayments: true,
+        allowAchPayments: false,
+        allowPartialPayments: true,
       },
       { fetchImpl, token: 'test' }
     );
@@ -365,11 +443,28 @@ describe('createInvoiceDraftFromJob', () => {
     assert.equal(result.invoice.jobberWebUri, 'https://secure.getjobber.com/invoices/5806');
     assert.equal(result.invoice.amounts.total, 17617.59);
     const create = JSON.parse(bodies.find((body) => body.includes('invoiceCreate')) || '{}') as {
-      variables?: { input?: { jobId?: string; clientId?: string; message?: string; lineItems?: Array<Record<string, unknown>> } };
+      variables?: {
+        input?: {
+          jobId?: string;
+          clientId?: string;
+          message?: string;
+          tax?: { taxCalculationMethod?: string; taxRateId?: string };
+          taxRateId?: string;
+          allowClientHubCreditCardPayments?: boolean;
+          allowClientHubAchPayments?: boolean;
+          allowPartialPayments?: boolean;
+          lineItems?: Array<Record<string, unknown>>;
+        };
+      };
     };
     assert.equal(create.variables?.input?.jobId, JOB_ID);
     assert.equal(create.variables?.input?.clientId, 'client-1');
     assert.equal(create.variables?.input?.message, 'Thanks for having us out. The service call is complete.');
+    assert.deepEqual(create.variables?.input?.tax, { taxCalculationMethod: 'EXCLUSIVE', taxRateId: 'sd-tax' });
+    assert.equal(create.variables?.input?.taxRateId, undefined);
+    assert.equal(create.variables?.input?.allowClientHubCreditCardPayments, true);
+    assert.equal(create.variables?.input?.allowClientHubAchPayments, false);
+    assert.equal(create.variables?.input?.allowPartialPayments, true);
     assert.equal('issuedDate' in (create.variables?.input || {}), false);
     assert.deepEqual(create.variables?.input?.lineItems, [
       { name: 'Pump', quantity: 1, unitPrice: 100, taxable: true },
@@ -436,6 +531,7 @@ describe('createInvoiceDraftFromJob', () => {
               id: INVOICE_ID,
               invoiceNumber: '5811',
               invoiceStatus: 'draft',
+              issuedDate: null,
             },
           },
         });
@@ -463,5 +559,86 @@ describe('createInvoiceDraftFromJob', () => {
       },
     ]);
     assert.ok(bodies.every((body) => !/saveToProductsAndServices|invoiceMarkAsSent|invoiceSend/.test(body)));
+  });
+
+  it('drops a payment field Jobber does not define and retries the unissued create', async () => {
+    const creates: Array<Record<string, unknown>> = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = String(init?.body || '');
+      const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('mutation') && query.includes('invoiceCreate')) {
+        const input = (JSON.parse(body) as { variables?: { input?: Record<string, unknown> } }).variables?.input || {};
+        creates.push(input);
+        if ('allowPartialPayments' in input) {
+          return jsonResponse({
+            errors: [
+              {
+                message:
+                  'Variable $input of type InvoiceCreateInput! was provided invalid value for allowPartialPayments (Field is not defined on InvoiceCreateInput)',
+              },
+            ],
+          });
+        }
+        return jsonResponse({
+          data: {
+            invoiceCreate: {
+              invoice: { id: INVOICE_ID, invoiceNumber: '9001', invoiceStatus: 'draft' },
+              userErrors: [],
+            },
+          },
+        });
+      }
+      if (query.includes('job(id:')) {
+        return jsonResponse({
+          data: {
+            job: {
+              id: JOB_ID,
+              jobNumber: 8801,
+              title: 'Pull pump',
+              jobStatus: 'active',
+              client: { id: 'client-1', name: 'Pat', firstName: 'Pat' },
+              property: { id: 'prop-1', address: { city: 'Ramona' } },
+              noteAttachments: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+            },
+          },
+        });
+      }
+      if (query.includes('invoice(id:')) {
+        return jsonResponse({
+          data: {
+            invoice: {
+              ...invoiceNode(),
+              invoiceNumber: '9001',
+              invoiceStatus: 'draft',
+              issuedDate: null,
+              amounts: { ...invoiceNode().amounts, taxAmount: 7.75, total: 107.75 },
+            },
+          },
+        });
+      }
+      return jsonResponse({ errors: [{ message: 'unexpected query' }] });
+    };
+
+    const result = await createInvoiceDraftFromJob(
+      {
+        jobId: JOB_ID,
+        message: 'Thanks for having us out.',
+        lineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }],
+        taxRateId: 'riverside-tax',
+        allowCardPayments: true,
+        allowPartialPayments: true,
+      },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(result.invoice.invoiceStatus, 'draft');
+    assert.equal(result.invoice.issuedDate, null);
+    assert.deepEqual(result.omittedPaymentFields, ['allowPartialPayments']);
+    assert.equal(creates.length, 2);
+    assert.equal(creates[0].allowPartialPayments, true);
+    assert.equal('allowPartialPayments' in creates[1], false);
+    assert.equal(creates[1].allowClientHubCreditCardPayments, true);
+    assert.deepEqual(creates[1].tax, { taxCalculationMethod: 'EXCLUSIVE', taxRateId: 'riverside-tax' });
+    assert.equal('issuedDate' in creates[1], false);
+    assert.equal('taxRateId' in creates[1], false);
   });
 });
