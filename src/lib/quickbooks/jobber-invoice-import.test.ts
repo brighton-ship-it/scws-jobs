@@ -27,7 +27,7 @@ import {
   type InvoiceTaxReport,
   type JobberInvoiceForQbo,
 } from './jobber-invoice-import.ts';
-import { COUNTY_RATE_ID_BY_TAX_CODE, COUNTY_RATE_IDS, countyNameForCity, taxCodeIdForCity } from './tax-codes.ts';
+import { COUNTY_RATE_ID_BY_TAX_CODE, COUNTY_RATE_IDS, countyNameForCity, countyNameForJobsite, countyNameForTaxCode, taxCodeIdForCity } from './tax-codes.ts';
 import { privateNoteWithBatch } from './write-payloads.ts';
 
 const HASH = 'a'.repeat(64);
@@ -954,6 +954,269 @@ test('preview no longer blocks a Yucaipa or La Quinta jobsite on the county map'
   assert.equal(q.status, 'create', q.reason || '');
   assert.equal(q.body.TxnTaxDetail.TxnTaxCodeRef.value, '59');
   assert.equal(q.tax.expectedCountyRateId, '25');
+});
+
+test('Joshua Tree and Caliente Springs resolve to their counties and tie tax to the cent', async () => {
+  assert.equal(countyNameForCity('Joshua Tree'), 'San Bernardino');
+  assert.equal(taxCodeIdForCity('Joshua Tree'), '31');
+  assert.equal(countyNameForCity('Caliente Springs'), 'Riverside');
+  assert.equal(taxCodeIdForCity('Caliente Springs'), '23');
+  assert.notEqual(taxCodeIdForCity('Caliente Springs'), '34');
+  assert.equal(countyNameForTaxCode('31'), 'San Bernardino');
+  assert.equal(countyNameForTaxCode('23'), 'Riverside');
+  assert.equal(countyNameForTaxCode('3'), 'San Diego');
+  assert.equal(countyNameForTaxCode('34'), 'Riverside');
+  assert.equal(countyNameForTaxCode('999'), null);
+  // A mapped city keeps its county when the explicit code is a different county.
+  assert.equal(countyNameForJobsite('Joshua Tree', { cdtfaVerified: true, explicitTaxCodeId: '23' }), 'San Bernardino');
+  assert.equal(countyNameForJobsite('Pinto Basin', { cdtfaVerified: true, explicitTaxCodeId: '31' }), 'San Bernardino');
+  assert.equal(countyNameForJobsite('Pinto Basin', { cdtfaVerified: true, explicitTaxCodeId: '23' }), 'Riverside');
+  assert.equal(countyNameForJobsite('Pinto Basin', { cdtfaVerified: false, explicitTaxCodeId: '31' }), null);
+  assert.equal(countyNameForJobsite('Pinto Basin', { cdtfaVerified: true }), null);
+  assert.equal(countyNameForJobsite('Pinto Basin', { cdtfaVerified: true, explicitTaxCodeId: '40' }), null);
+
+  const joshuaTreeWrongCounty = assessSavedTax({
+    requestedTxnTaxCodeId: '31',
+    city: 'Joshua Tree',
+    jobberTax: 30.57,
+    qbo: { TxnTaxDetail: taxLines(['3', '9', '25'], [6.25, 0.5, 1], 30.57) },
+  });
+  assert.equal(joshuaTreeWrongCounty.county, 'San Bernardino');
+  assert.equal(joshuaTreeWrongCounty.expectedCountyRateId, '26');
+  assert.equal(joshuaTreeWrongCounty.taxMismatch, true);
+  assert.match(joshuaTreeWrongCounty.taxMismatchReasons.join(' '), /do not include San Bernardino County rate 26/);
+  assert.match(joshuaTreeWrongCounty.taxMismatchReasons.join(' '), /include Riverside County rate 25/);
+
+  const fromCodeWrongCounty = assessSavedTax({
+    requestedTxnTaxCodeId: '23',
+    city: 'Pinto Basin',
+    jobberTax: 0,
+    holdTaxCode: true,
+    explicitTaxCodeId: '23',
+    qbo: { TxnTaxDetail: taxLines(['3', '7', '26'], [6.25, 0.5, 1], 0) },
+  });
+  assert.equal(fromCodeWrongCounty.county, 'Riverside');
+  assert.equal(fromCodeWrongCounty.expectedCountyRateId, '25');
+  assert.equal(fromCodeWrongCounty.taxMismatch, true);
+  assert.match(fromCodeWrongCounty.taxMismatchReasons.join(' '), /include San Bernardino County rate 26/);
+
+  const joshuaTree = {
+    invoiceNumber: '6147',
+    issuedDate: '2026-12-03T18:00:00Z',
+    dueDate: '2026-12-03T18:00:00Z',
+    message: null,
+    clientName: 'Al Sanderson',
+    city: 'Joshua Tree',
+    address: { line1: '5925 Wilson Dr', line2: null, city: 'Joshua Tree', province: 'CA', postalCode: '92252', country: 'US' },
+    lines: [
+      { name: 'Labor', description: 'labor', quantity: 1, unitPrice: 600, taxable: false },
+      { name: '231IN', description: '231IN', quantity: 1, unitPrice: 356.38, taxable: true },
+      { name: 'Pressure Switch', description: 'Pressure Switch', quantity: 1, unitPrice: 38.11, taxable: true },
+    ],
+    total: 1025.06,
+    taxAmount: 30.57,
+    paymentsTotal: 1025.06,
+  } satisfies JobberInvoiceForQbo;
+  const caliente = {
+    invoiceNumber: '6148',
+    issuedDate: '2026-12-07T18:00:00Z',
+    dueDate: '2026-12-07T18:00:00Z',
+    message: null,
+    clientName: 'Sky Valley Resort',
+    city: 'Caliente Springs',
+    address: { line1: '74711 Dillon Rd', line2: null, city: 'Caliente Springs', province: 'CA', postalCode: '92241', country: 'US' },
+    lines: [{ name: 'Labor', description: 'labor', quantity: 1, unitPrice: 1200, taxable: false }],
+    total: 1200,
+    taxAmount: 0,
+    paymentsTotal: 1200,
+  } satisfies JobberInvoiceForQbo;
+  const rateValues: Record<string, number> = { '3': 6.25, '4': 1, '5': 0.5, '7': 0.5, '9': 0.5, '25': 1, '26': 1 };
+  const qboQuery = async (sql: string) => {
+    if (sql.includes('SalesTaxRateList')) {
+      return {
+        QueryResponse: {
+          TaxCode: [
+            { Id: '3', SalesTaxRateList: { TaxRateDetail: [{ TaxRateRef: { value: '3' } }, { TaxRateRef: { value: '4' } }, { TaxRateRef: { value: '5' } }] } },
+            { Id: '23', SalesTaxRateList: { TaxRateDetail: [{ TaxRateRef: { value: '3' } }, { TaxRateRef: { value: '9' } }, { TaxRateRef: { value: '25' } }] } },
+            { Id: '31', SalesTaxRateList: { TaxRateDetail: [{ TaxRateRef: { value: '3' } }, { TaxRateRef: { value: '7' } }, { TaxRateRef: { value: '26' } }] } },
+          ],
+        },
+      };
+    }
+    if (sql.includes('TaxRate where Id')) {
+      const id = sql.match(/Id = '(\d+)'/)?.[1] || '';
+      return { QueryResponse: { TaxRate: [{ Id: id, RateValue: rateValues[id] }] } };
+    }
+    if (sql.includes('DocNumber')) return { QueryResponse: {} };
+    if (sql.includes('Al Sanderson')) return { QueryResponse: {} };
+    if (sql.includes('Sky Valley Resort')) return { QueryResponse: { Customer: [{ Id: '2271', DisplayName: 'Sky Valley Resort' }] } };
+    if (sql.includes('Item where Id')) {
+      const id = sql.match(/Id = '(\d+)'/)?.[1] || '';
+      return { QueryResponse: { Item: [{ Id: id, Name: 'item', Taxable: true, TaxClassificationRef: { value: 'EUC-99990202-V1-00020000', name: 'Taxable service' } }] } };
+    }
+    return { QueryResponse: {} };
+  };
+  let posts = 0;
+  const preview = await runJobberInvoiceImport(
+    {
+      invoiceNumbers: ['6147', '6148'],
+      payments: 'undeposited',
+      batchId: 'imp-1208-daily-f',
+      limit: 10,
+      createCustomers: true,
+      taxCodeByCity: { 'Joshua Tree': '31', 'Caliente Springs': '23' },
+      cdtfaVerifiedCities: ['Joshua Tree', 'Caliente Springs'],
+      itemIds: { Labor: '30', '231IN': '231', 'Pressure Switch': '38' },
+    },
+    { qboQuery, loadJobberInvoices: async () => [joshuaTree, caliente], fetchImpl: async () => { posts += 1; throw new Error('preview posted'); } }
+  );
+  assert.equal(posts, 0);
+  assert.equal(preview.ok, true);
+  assert.equal(preview.countyRateUnresolved, false);
+  assert.equal(preview.create, 2);
+  const rows = preview.invoices as Array<{
+    invoiceNumber: string;
+    status: string;
+    reason: string | null;
+    customerId: string | null;
+    customerCreate: { displayName: string } | null;
+    total: number;
+    taxAmount: number;
+    expectedTax: number | null;
+    expectedTaxableAmount: number;
+    tax: InvoiceTaxReport;
+    body: {
+      TxnTaxDetail: { UseAutomatedSalesTax?: boolean; TxnTaxCodeRef: { value: string }; TotalTax?: number };
+      ShipAddr: { Line1: string; City: string; PostalCode: string };
+      Line: Array<{ Amount: number; SalesItemLineDetail: { TaxCodeRef: { value: string } } }>;
+    };
+  }>;
+  const sanderson = rows.find((row) => row.invoiceNumber === '6147')!;
+  assert.equal(sanderson.status, 'create', sanderson.reason || '');
+  assert.equal(sanderson.customerId, null);
+  assert.deepEqual(sanderson.customerCreate, { displayName: 'Al Sanderson' });
+  assert.equal(sanderson.total, 1025.06);
+  assert.equal(sanderson.taxAmount, 30.57);
+  assert.equal(sanderson.expectedTaxableAmount, 394.49);
+  assert.equal(sanderson.expectedTax, 30.57);
+  assert.equal(sanderson.tax.county, 'San Bernardino');
+  assert.equal(sanderson.tax.expectedCountyRateId, '26');
+  assert.equal(sanderson.tax.countyRateUnresolved, false);
+  assert.equal(sanderson.body.TxnTaxDetail.TxnTaxCodeRef.value, '31');
+  assert.equal(sanderson.body.TxnTaxDetail.UseAutomatedSalesTax, false);
+  assert.equal('TotalTax' in sanderson.body.TxnTaxDetail, false);
+  assert.equal(sanderson.body.ShipAddr.Line1, '5925 Wilson Dr');
+  assert.equal(sanderson.body.ShipAddr.City, 'Joshua Tree');
+  assert.equal(sanderson.body.ShipAddr.PostalCode, '92252');
+  assert.deepEqual(sanderson.body.Line.map((line) => [line.Amount, line.SalesItemLineDetail.TaxCodeRef.value]), [
+    [600, 'NON'],
+    [356.38, 'TAX'],
+    [38.11, 'TAX'],
+  ]);
+  const resort = rows.find((row) => row.invoiceNumber === '6148')!;
+  assert.equal(resort.status, 'create', resort.reason || '');
+  assert.equal(resort.customerId, '2271');
+  assert.equal(resort.customerCreate, null);
+  assert.equal(resort.total, 1200);
+  assert.equal(resort.taxAmount, 0);
+  assert.equal(resort.expectedTaxableAmount, 0);
+  assert.equal(resort.expectedTax, 0);
+  assert.equal(resort.tax.county, 'Riverside');
+  assert.equal(resort.tax.expectedCountyRateId, '25');
+  assert.equal(resort.body.TxnTaxDetail.TxnTaxCodeRef.value, '23');
+  assert.equal(resort.body.TxnTaxDetail.UseAutomatedSalesTax, false);
+  assert.equal(resort.body.Line[0].SalesItemLineDetail.TaxCodeRef.value, 'NON');
+  assert.equal(resort.body.ShipAddr.Line1, '74711 Dillon Rd');
+  assert.equal(resort.body.ShipAddr.City, 'Caliente Springs');
+});
+
+test('an unmapped city resolves its county only from a CDTFA check plus an explicit tax code', async () => {
+  const job = (number: string): JobberInvoiceForQbo => ({
+    ...invoice,
+    invoiceNumber: number,
+    clientName: 'Test Client',
+    city: 'Pinto Basin',
+    address: { line1: '1 Basin Rd', line2: null, city: 'Pinto Basin', province: 'CA', postalCode: '92277', country: 'US' },
+    lines: [{ name: 'Labor', description: 'labor', quantity: 1, unitPrice: 100, taxable: false }],
+    total: 100,
+    taxAmount: 0,
+    paymentsTotal: 0,
+  });
+  const qboQuery = async (sql: string) => {
+    if (sql.includes('SalesTaxRateList')) {
+      return {
+        QueryResponse: {
+          TaxCode: [
+            { Id: '3', SalesTaxRateList: { TaxRateDetail: [{ TaxRateRef: { value: '4' } }] } },
+            { Id: '23', SalesTaxRateList: { TaxRateDetail: [{ TaxRateRef: { value: '25' } }] } },
+            { Id: '31', SalesTaxRateList: { TaxRateDetail: [{ TaxRateRef: { value: '26' } }] } },
+            { Id: '40', SalesTaxRateList: { TaxRateDetail: [{ TaxRateRef: { value: '13' } }] } },
+          ],
+        },
+      };
+    }
+    if (sql.includes('DocNumber')) return { QueryResponse: {} };
+    if (sql.includes('CustomerRef')) {
+      return { QueryResponse: { Invoice: [{ TxnTaxDetail: { TxnTaxCodeRef: { value: '31' } } }] } };
+    }
+    if (sql.includes("Id = '31'") || sql.includes("Id = '23'") || sql.includes("Id = '40'")) {
+      const id = sql.match(/Id = '(\d+)'/)?.[1];
+      return { QueryResponse: { TaxCode: [{ Id: id }] } };
+    }
+    if (sql.includes('DisplayName')) return { QueryResponse: {} };
+    return { QueryResponse: {} };
+  };
+  const run = (number: string, args: Record<string, unknown>) => runJobberInvoiceImport(
+    { invoiceNumbers: [number], createCustomers: true, ...args },
+    { qboQuery, loadJobberInvoices: async () => [job(number)], fetchImpl: async () => { throw new Error('preview posted'); } }
+  );
+  const codeOnly = await run('7001', { taxCodeByCity: { 'Pinto Basin': '31' } });
+  const codeRow = (codeOnly.invoices as Array<{ status: string; reason: string | null; tax: InvoiceTaxReport }>)[0];
+  assert.equal(codeOnly.countyRateUnresolved, true);
+  assert.equal(codeRow.status, 'blocked');
+  assert.equal(codeRow.tax.countyRateUnresolved, true);
+  assert.match(codeRow.reason || '', /Pinto Basin/);
+
+  const txnOnly = await run('7002', { txnTaxCodeId: '31' });
+  const txnRow = (txnOnly.invoices as Array<{ status: string; reason: string | null; tax: InvoiceTaxReport }>)[0];
+  assert.equal(txnOnly.countyRateUnresolved, true);
+  assert.equal(txnRow.status, 'blocked');
+  assert.match(txnRow.reason || '', /county rate/);
+
+  const cdtfaOnly = await run('7003', { cdtfaVerifiedCities: ['Pinto Basin'] });
+  const cdtfaRow = (cdtfaOnly.invoices as Array<{ status: string; reason: string | null; body: unknown }>)[0];
+  assert.equal(cdtfaRow.status, 'blocked');
+  assert.equal(cdtfaRow.body, null);
+  assert.match(cdtfaRow.reason || '', /No QuickBooks tax code/);
+
+  const priorCode = await run('7004', { cdtfaVerifiedCities: ['Pinto Basin'], customerIds: { 'Test Client': '15' } });
+  const priorRow = (priorCode.invoices as Array<{ status: string; reason: string | null; tax: InvoiceTaxReport }>)[0];
+  assert.equal(priorCode.countyRateUnresolved, true);
+  assert.equal(priorRow.status, 'blocked');
+  assert.match(priorRow.reason || '', /county rate/);
+
+  const unknownCounty = await run('7005', { cdtfaVerifiedCities: ['Pinto Basin'], taxCodeByCity: { 'Pinto Basin': '40' } });
+  const unknownRow = (unknownCounty.invoices as Array<{ status: string; reason: string | null }>)[0];
+  assert.equal(unknownCounty.countyRateUnresolved, true);
+  assert.equal(unknownRow.status, 'blocked');
+
+  const held = await run('7006', { cdtfaVerifiedCities: ['Pinto Basin'], taxCodeByCity: { 'Pinto Basin': '31' } });
+  const heldRow = (held.invoices as Array<{ status: string; reason: string | null; tax: InvoiceTaxReport; body: { TxnTaxDetail: { UseAutomatedSalesTax?: boolean; TxnTaxCodeRef: { value: string } } } }>)[0];
+  assert.equal(held.ok, true);
+  assert.equal(held.countyRateUnresolved, false);
+  assert.equal(heldRow.status, 'create', heldRow.reason || '');
+  assert.equal(heldRow.tax.county, 'San Bernardino');
+  assert.equal(heldRow.tax.expectedCountyRateId, '26');
+  assert.equal(heldRow.body.TxnTaxDetail.TxnTaxCodeRef.value, '31');
+  assert.equal(heldRow.body.TxnTaxDetail.UseAutomatedSalesTax, false);
+
+  const byTxn = await run('7007', { cdtfaVerifiedCities: ['Pinto Basin'], txnTaxCodeId: '23' });
+  const byTxnRow = (byTxn.invoices as Array<{ status: string; reason: string | null; tax: InvoiceTaxReport; body: { TxnTaxDetail: { TxnTaxCodeRef: { value: string } } } }>)[0];
+  assert.equal(byTxn.countyRateUnresolved, false);
+  assert.equal(byTxnRow.status, 'create', byTxnRow.reason || '');
+  assert.equal(byTxnRow.tax.county, 'Riverside');
+  assert.equal(byTxnRow.tax.expectedCountyRateId, '25');
+  assert.equal(byTxnRow.body.TxnTaxDetail.TxnTaxCodeRef.value, '23');
 });
 
 const testStreet = { line1: '123 Test St', line2: null, city: 'Testville', province: 'CA', postalCode: '00000', country: 'US' };
