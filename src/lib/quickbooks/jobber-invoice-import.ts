@@ -46,7 +46,7 @@
  */
 import { recordQboAudit, runQboPlan, writeRealmQuery, type QboAuditEntry, type QboWriteDeps } from './durable-write.ts';
 import { isQboRateLimit, withQboBackoff } from './qbo-backoff.ts';
-import { KNOWN_QBO_TAX_CODE_IDS, TAX_RATE_IDS_BY_TAX_CODE, countyNameForCity, normalizePlace, taxCodeIdForCity, taxCodeMissingReason, unknownTaxCodeReason, type CountyName } from './tax-codes.ts';
+import { KNOWN_QBO_TAX_CODE_IDS, TAX_RATE_IDS_BY_TAX_CODE, countyNameForJobsite, normalizePlace, taxCodeIdForCity, taxCodeMissingReason, unknownTaxCodeReason, type CountyName } from './tax-codes.ts';
 import { describeQboWriteGate } from './write-gate.ts';
 import { buildDeposit, parseBatchId, privateNoteWithBatch, type QboPlan } from './write-payloads.ts';
 
@@ -695,9 +695,9 @@ function savedTxnTax(qbo: unknown): { code: string | null; total: number | null;
   };
 }
 
-function countyBlockReason(city: string | null, ids?: CountyRateIds): string | null {
+function countyBlockReason(city: string | null, ids: CountyRateIds | undefined, county: CountyName | null): string | null {
   if (ids?.unresolvedReason) return ids.unresolvedReason;
-  if (!countyNameForCity(city)) {
+  if (!county) {
     return `No county rate for jobsite city ${city ? `"${city}"` : '(missing)'}. San Diego County is rate 4, Riverside County is rate 25 and San Bernardino County is rate 26.`;
   }
   return null;
@@ -723,11 +723,19 @@ export function assessSavedTax(input: {
   countyRates?: CountyRateIds;
   /** When set, the saved code, its exact rate set, and the override flag are checked too. */
   holdTaxCode?: boolean;
+  /**
+   * Tax code the caller passed (txnTaxCodeId or taxCodeByCity), not one copied
+   * from an older invoice. With holdTaxCode, an unmapped city uses this code's county.
+   */
+  explicitTaxCodeId?: string | null;
   /** CDTFA tax stays on the invoice. The customer total is brought back to Jobber with a non-taxable absorbed line. */
   absorb?: { expectedQboTax: number; jobberTax: number; jobberTotal: number } | null;
 }): InvoiceTaxReport {
   const ids = input.countyRates || fixedCountyRateIds();
-  const county = countyNameForCity(input.city);
+  const county = countyNameForJobsite(input.city, {
+    cdtfaVerified: input.holdTaxCode === true,
+    explicitTaxCodeId: input.explicitTaxCodeId,
+  });
   const others = otherCountyRates(county, ids);
   const expectedCountyRateId = county && !ids.unresolvedReason ? countyRateIdFor(county, ids) : null;
   const base: InvoiceTaxReport = {
@@ -1159,6 +1167,8 @@ type InvoiceBuildOptions = {
   discountItemId?: string | null;
   batchId?: string | null;
   holdTaxCode?: boolean;
+  /** Caller-supplied tax code. An unmapped CDTFA city takes its county from this code. */
+  explicitTaxCodeId?: string | null;
   absorb?: AbsorbTaxShortfall | null;
   discountTaxable?: boolean | null;
   taxRate?: number | null;
@@ -1371,6 +1381,8 @@ export function classifyJobberInvoice(
       jobberTax: invoice.taxAmount,
       qbo: null,
       countyRates: options.countyRates,
+      holdTaxCode: options.holdTaxCode,
+      explicitTaxCodeId: options.explicitTaxCodeId,
     }),
   };
   if (existingDocNumbers.has(invoice.invoiceNumber)) {
@@ -1386,7 +1398,11 @@ export function classifyJobberInvoice(
     const reason = [addressReason, taxText].filter(Boolean).join(' ');
     return { ...base, status: 'blocked', reason, body: null };
   }
-  const countyBlocked = countyBlockReason(invoice.city, options.countyRates);
+  const county = countyNameForJobsite(invoice.city, {
+    cdtfaVerified: options.holdTaxCode === true,
+    explicitTaxCodeId: options.explicitTaxCodeId,
+  });
+  const countyBlocked = countyBlockReason(invoice.city, options.countyRates, county);
   if (countyBlocked) {
     return {
       ...base,
@@ -1787,6 +1803,7 @@ export async function runJobberInvoiceImport(
       }
       const tax = await taxForInvoice(invoice, customerId, overrideId, overrideExists, cityOverrides, customerTax, qbo);
       const holdTaxCode = shouldHoldAutomatedSalesTax(invoice.city, cdtfaCities);
+      const explicitTaxCodeId = explicitTaxCodeForCity(invoice.city, overrideId, cityOverrides);
       const loadedRate = explicitTaxRate != null ? { rate: explicitTaxRate, percents: null } : await cachedCombinedTaxRate(tax.id, qbo, rateCache);
       const taxRate = loadedRate.rate;
       const forceNonTaxableLineIndexes = forceNonTaxableLineIds ? resolveForceNonTaxableLineIndexes(invoice.lines, forceNonTaxableLineIds) : null;
@@ -1798,7 +1815,7 @@ export async function runJobberInvoiceImport(
         items,
         tax.id,
         tax.reason,
-        { taxOverride, discountItemId, createCustomer: createCustomers && !customerId && !ambiguousCustomer, batchId, countyRates, holdTaxCode, absorb, discountTaxable, taxRate, negativeLinesNonTaxable, forceNonTaxableLineIndexes, forceTaxableLineIndexes }
+        { taxOverride, discountItemId, createCustomer: createCustomers && !customerId && !ambiguousCustomer, batchId, countyRates, holdTaxCode, explicitTaxCodeId, absorb, discountTaxable, taxRate, negativeLinesNonTaxable, forceNonTaxableLineIndexes, forceTaxableLineIndexes }
       );
       if (ambiguousCustomer) {
         plan = { ...plan, status: 'blocked', reason: `More than one QuickBooks customer is named "${invoice.clientName}". Pass customerIds.`, body: null, customerCreate: null };
@@ -1989,6 +2006,7 @@ export async function runJobberInvoiceImport(
         qbo: invoiceResult.qbo,
         countyRates,
         holdTaxCode: row.holdTaxCode,
+        explicitTaxCodeId: explicitTaxCodeForCity(row.city, overrideId, cityOverrides),
         absorb: row.absorb ? { expectedQboTax: row.absorb.expectedQboTax, jobberTax: row.absorb.jobberTax, jobberTotal: row.total } : null,
       });
     }
@@ -2084,6 +2102,17 @@ function idMap(value: unknown): Record<string, string> {
     if (typeof id === 'string' && id.trim() && key.trim()) out[key.trim()] = id.trim();
   }
   return out;
+}
+
+/** txnTaxCodeId, or the taxCodeByCity entry for this city. A code copied from an older invoice is not explicit. */
+function explicitTaxCodeForCity(city: string | null, overrideId: string | null, cityOverrides: Record<string, string>): string | null {
+  if (overrideId) return overrideId;
+  if (!city) return null;
+  const key = normalizePlace(city);
+  for (const [name, id] of Object.entries(cityOverrides)) {
+    if (normalizePlace(name) === key && String(id).trim()) return String(id).trim();
+  }
+  return null;
 }
 
 function cityOverrideMap(value: unknown): Record<string, string> {

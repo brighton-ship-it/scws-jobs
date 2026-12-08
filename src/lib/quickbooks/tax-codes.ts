@@ -98,6 +98,8 @@ const RIVERSIDE_COUNTY = [
   'homeland', 'romoland', 'nuevo', 'anza', 'aguanga', 'idyllwild', 'idyllwild pine cove', 'pine cove',
   'mountain center', 'gilman hot springs', 'sage', 'whitewater', 'la quinta', 'desert hot springs', 'indio',
   'thousand palms',
+  // Unincorporated Riverside (Sky Valley, Desert Hot Springs ZIP). Not the city code.
+  'caliente springs',
 ];
 
 /**
@@ -115,6 +117,8 @@ const SAN_BERNARDINO_COUNTY = [
   'san bernardino', 'yucaipa', 'fawnskin', 'oak glen', 'lake arrowhead', 'running springs', 'crestline',
   'twin peaks', 'blue jay', 'cedar glen', 'big bear city', 'angelus oaks', 'forest falls', 'mentone',
   'upland', 'highland', 'twentynine palms',
+  // Unincorporated San Bernardino. Not Yucca Valley.
+  'joshua tree',
 ];
 
 const SAN_BERNARDINO_CITY_CODES: Record<string, string> = {
@@ -156,6 +160,34 @@ export function countyNameForCity(city: string | null | undefined): CountyName |
   if ((SAN_DIEGO_COUNTY as readonly string[]).includes(key)) return 'San Diego';
   if ((SAN_BERNARDINO_COUNTY as readonly string[]).includes(key)) return 'San Bernardino';
   return null;
+}
+
+const COUNTY_BY_RATE_ID: Record<string, CountyName> = {
+  '4': 'San Diego',
+  '25': 'Riverside',
+  '26': 'San Bernardino',
+};
+
+/** County of a tax code we already know, from the county rate that code must carry. */
+export function countyNameForTaxCode(taxCodeId: string | null | undefined): CountyName | null {
+  if (!taxCodeId) return null;
+  const rateId = COUNTY_RATE_ID_BY_TAX_CODE[String(taxCodeId).trim()];
+  return rateId ? COUNTY_BY_RATE_ID[rateId] || null : null;
+}
+
+/**
+ * A mapped city keeps its county. An unmapped city resolves only when the caller
+ * verified it with CDTFA and supplied a tax code whose county is known. A tax
+ * code alone, or a CDTFA city without that code, stays unresolved.
+ */
+export function countyNameForJobsite(
+  city: string | null | undefined,
+  options?: { cdtfaVerified?: boolean; explicitTaxCodeId?: string | null }
+): CountyName | null {
+  const mapped = countyNameForCity(city);
+  if (mapped) return mapped;
+  if (!options?.cdtfaVerified) return null;
+  return countyNameForTaxCode(options.explicitTaxCodeId);
 }
 
 export function taxCodeMissingReason(city: string | null | undefined): string {

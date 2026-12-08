@@ -36,6 +36,22 @@ const PRIVATE_NOTE_ENTITIES = [
 
 const ATTACHABLE_ENTITIES = [...PRIVATE_NOTE_ENTITIES, 'Customer', 'Vendor'] as const;
 
+/**
+ * QuickBooks rejects a sparse update that omits these, with
+ * "Required parameter <field> is missing", even when the only change is PrivateNote.
+ * Confirm copies them from the live transaction. Lines, amounts, and every other field stay put.
+ * Invoice is handled separately so the tax hold is resent and CustomerRef is not.
+ */
+const SPARSE_NOTE_REQUIRED_FIELDS: Record<string, readonly string[]> = {
+  Bill: ['VendorRef'],
+  Purchase: ['PaymentType', 'AccountRef'],
+  BillPayment: ['VendorRef', 'PayType', 'CheckPayment', 'CreditCardPayment'],
+  Deposit: ['DepositToAccountRef'],
+  Payment: ['CustomerRef'],
+  CreditMemo: ['CustomerRef'],
+  SalesReceipt: ['CustomerRef'],
+};
+
 const ENTITY_PATH: Record<string, string> = {
   Invoice: 'invoice',
   Payment: 'payment',
@@ -948,10 +964,27 @@ export function buildAttachNote(args: Record<string, unknown>): QboPlan {
     if (syncToken) plan.changes = { expectedSyncToken: syncToken };
     const live = args.liveInvoice && typeof args.liveInvoice === 'object' ? args.liveInvoice as Record<string, unknown> : null;
     if (live) holdLiveInvoiceTax(plan, body, live);
-  } else if (!syncToken) {
+  } else if (!syncToken || SPARSE_NOTE_REQUIRED_FIELDS[entityType]) {
+    // A passed syncToken used to skip the read. A Bill then posted without VendorRef and QuickBooks returned 400.
     plan.read = { path: `/${pathName}/${entityId}`, apply: 'privateNote' };
   }
   return plan;
+}
+
+function copySparseNoteFields(entityType: string, body: Record<string, unknown>, entity: Record<string, unknown>): void {
+  const fields = SPARSE_NOTE_REQUIRED_FIELDS[entityType];
+  if (!fields) return;
+  for (const field of fields) {
+    if (body[field] != null && body[field] !== '') continue;
+    const value = entity[field];
+    if (value == null || value === '') continue;
+    if (typeof value === 'object') {
+      if (Array.isArray(value) || Object.keys(value as Record<string, unknown>).length === 0) continue;
+      body[field] = { ...(value as Record<string, unknown>) };
+    } else {
+      body[field] = value;
+    }
+  }
 }
 
 /**
@@ -1238,6 +1271,7 @@ export function applyRead(plan: QboPlan, fetched: Record<string, unknown>): Reco
   if (plan.entity === 'Invoice' && plan.action === 'update' && plan.read?.apply !== 'void') {
     holdLiveInvoiceTax(plan, body, entity);
   }
+  if (plan.read?.apply === 'privateNote') copySparseNoteFields(plan.entity, body, entity);
   return body;
 }
 

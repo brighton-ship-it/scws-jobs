@@ -1046,6 +1046,127 @@ test('an invoice note with a syncToken resends the held tax code and ship addres
   }
 });
 
+test('a note on a Bill resends VendorRef, and other sparse updates resend only their required refs', () => {
+  const bill = buildAttachNote({ entityType: 'Bill', entityId: '88', syncToken: '4', note: 'shop copy' });
+  assert.equal(bill.read?.apply, 'privateNote');
+  assert.equal(bill.read?.path, '/bill/88');
+  assert.deepEqual(bill.body, { Id: '88', SyncToken: '4', sparse: true, PrivateNote: 'shop copy' });
+  const postedBill = applyRead(bill, {
+    Bill: {
+      Id: '88',
+      SyncToken: '4',
+      VendorRef: { value: '56', name: 'Home Depot' },
+      APAccountRef: { value: '33' },
+      TotalAmt: 40,
+      Line: [{ Id: '1', Amount: 40, DetailType: 'AccountBasedExpenseLineDetail' }],
+      PrivateNote: 'old',
+    },
+  });
+  assert.deepEqual(postedBill, {
+    Id: '88',
+    SyncToken: '4',
+    sparse: true,
+    PrivateNote: 'shop copy',
+    VendorRef: { value: '56', name: 'Home Depot' },
+  });
+
+  const purchase = buildAttachNote({ entityType: 'Purchase', entityId: '12', syncToken: '1', note: 'coded' });
+  const postedPurchase = applyRead(purchase, {
+    Purchase: {
+      Id: '12',
+      SyncToken: '1',
+      PaymentType: 'CreditCard',
+      AccountRef: { value: '35', name: 'Visa' },
+      EntityRef: { value: '56', name: 'Home Depot' },
+      Credit: true,
+      TotalAmt: 10,
+      Line: [{ Amount: 10 }],
+    },
+  });
+  assert.deepEqual(postedPurchase, {
+    Id: '12',
+    SyncToken: '1',
+    sparse: true,
+    PrivateNote: 'coded',
+    PaymentType: 'CreditCard',
+    AccountRef: { value: '35', name: 'Visa' },
+  });
+
+  const billPayment = buildAttachNote({ entityType: 'BillPayment', entityId: '70', syncToken: '2', note: 'paid' });
+  const postedPayment = applyRead(billPayment, {
+    BillPayment: {
+      Id: '70',
+      SyncToken: '2',
+      VendorRef: { value: '56' },
+      PayType: 'Check',
+      CheckPayment: { BankAccountRef: { value: '35' }, PrintStatus: 'PrintComplete' },
+      TotalAmt: 40,
+      Line: [{ Amount: 40 }],
+    },
+  });
+  assert.deepEqual(postedPayment, {
+    Id: '70',
+    SyncToken: '2',
+    sparse: true,
+    PrivateNote: 'paid',
+    VendorRef: { value: '56' },
+    PayType: 'Check',
+    CheckPayment: { BankAccountRef: { value: '35' }, PrintStatus: 'PrintComplete' },
+  });
+
+  const cardPayment = buildAttachNote({ entityType: 'BillPayment', entityId: '71', syncToken: '0', note: 'card' });
+  const postedCard = applyRead(cardPayment, {
+    BillPayment: {
+      Id: '71',
+      SyncToken: '3',
+      VendorRef: { value: '56' },
+      PayType: 'CreditCard',
+      CreditCardPayment: { CCAccountRef: { value: '41' } },
+      TotalAmt: 15,
+      Line: [{ Amount: 15 }],
+    },
+  });
+  assert.equal((postedCard.CreditCardPayment as { CCAccountRef: { value: string } }).CCAccountRef.value, '41');
+  assert.equal('CheckPayment' in postedCard, false);
+  assert.equal('Line' in postedCard, false);
+  assert.equal('TotalAmt' in postedCard, false);
+
+  const deposit = buildAttachNote({ entityType: 'Deposit', entityId: '9', syncToken: '1', note: 'dep' });
+  const postedDeposit = applyRead(deposit, {
+    Deposit: { Id: '9', SyncToken: '1', DepositToAccountRef: { value: '35' }, TotalAmt: 10, Line: [{ Amount: 10 }] },
+  });
+  assert.deepEqual((postedDeposit.DepositToAccountRef as { value: string }).value, '35');
+  assert.equal('Line' in postedDeposit, false);
+
+  for (const entityType of ['Payment', 'CreditMemo', 'SalesReceipt'] as const) {
+    const plan = buildAttachNote({ entityType, entityId: '4', syncToken: '1', note: 'cust' });
+    const posted = applyRead(plan, { [entityType]: { Id: '4', SyncToken: '1', CustomerRef: { value: '15', name: 'Ada' }, TotalAmt: 10, Line: [{ Amount: 10 }] } });
+    assert.deepEqual(posted.CustomerRef, { value: '15', name: 'Ada' });
+    assert.equal(posted.PrivateNote, 'cust');
+    assert.equal('Line' in posted, false);
+    assert.equal('TotalAmt' in posted, false);
+  }
+
+  const journal = buildAttachNote({ entityType: 'JournalEntry', entityId: '9', syncToken: '1', note: 'memo' });
+  assert.equal(journal.read, undefined);
+  assert.deepEqual(journal.body, { Id: '9', SyncToken: '1', sparse: true, PrivateNote: 'memo' });
+
+  const ship = { Line1: '420 Pile Street', City: 'Ramona', CountrySubDivisionCode: 'CA', PostalCode: '92065' };
+  const live = {
+    Id: '44',
+    SyncToken: '2',
+    CustomerRef: { value: '15' },
+    PrivateNote: 'old',
+    ShipAddr: ship,
+    ShipFromAddr: ship,
+    TxnTaxDetail: { TxnTaxCodeRef: { value: '3' }, TaxLine: ['3', '4', '5'].map((id) => ({ TaxLineDetail: { TaxRateRef: { value: id } } })) },
+  };
+  const invoiceNote = buildAttachNote({ entityType: 'Invoice', entityId: '44', syncToken: '2', note: 'shop copy', liveInvoice: live });
+  const postedInvoice = applyRead(invoiceNote, { Invoice: live });
+  assert.equal(postedInvoice.PrivateNote, 'shop copy');
+  assert.equal('CustomerRef' in postedInvoice, false);
+});
+
 test('a TxnDate-only update sends no tax detail and binds the expected totals', () => {
   const live = {
     Id: '39170',

@@ -496,6 +496,50 @@ test('audit TxnDate comes from the response, then the prior read, and is omitted
   assert.equal(auditTxnDate('Item', { response: { Item: { Id: '1', TxnDate: '2026-10-01' } }, body: { TxnDate: '2026-10-01' } }), null);
 });
 
+test('confirming a bill note resends VendorRef and does not send lines or the amount', async () => {
+  const posted: Record<string, unknown>[] = [];
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    if ((init?.method || 'GET') === 'GET') {
+      return json({
+        Bill: {
+          Id: '88',
+          SyncToken: '4',
+          VendorRef: { value: '56', name: 'Home Depot' },
+          TotalAmt: 40.11,
+          Line: [{ Id: '1', Amount: 40.11, DetailType: 'AccountBasedExpenseLineDetail', AccountBasedExpenseLineDetail: { AccountRef: { value: '80' } } }],
+          PrivateNote: 'old',
+        },
+      });
+    }
+    posted.push(JSON.parse(String(init?.body)));
+    return json({ Bill: { Id: '88', SyncToken: '5', VendorRef: { value: '56' }, PrivateNote: 'shop copy', TotalAmt: 40.11 } });
+  };
+  const preview = await runQboWrite(
+    'qbo_attach_note',
+    { entityType: 'Bill', entityId: '88', syncToken: '4', note: 'shop copy' },
+    { fetchImpl, env: SANDBOX, productionRealmId: '9130349321543166', accessToken: 'tok', audit: async () => {} }
+  );
+  assert.equal(preview.ok, true);
+  assert.equal(preview.wrote, false);
+  assert.equal(preview.http.body?.PrivateNote, 'shop copy');
+  assert.equal(preview.http.body && 'VendorRef' in preview.http.body, false);
+
+  const result = await runQboWrite(
+    'qbo_attach_note',
+    { entityType: 'Bill', entityId: '88', syncToken: '4', note: 'shop copy', confirm: true, batchId: 'bill-note' },
+    { fetchImpl, env: SANDBOX, productionRealmId: '9130349321543166', accessToken: 'tok', audit: async () => {} }
+  );
+  assert.equal(result.wrote, true, result.error);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(posted, [{
+    Id: '88',
+    SyncToken: '4',
+    sparse: true,
+    PrivateNote: 'shop copy',
+    VendorRef: { value: '56', name: 'Home Depot' },
+  }]);
+});
+
 test('a sparse invoice update stores TxnDate from the read when the body omits it', async () => {
   const audits: QboAuditEntry[] = [];
   const fetchImpl: typeof fetch = async (_url, init) => {
