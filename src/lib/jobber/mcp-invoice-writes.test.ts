@@ -125,6 +125,9 @@ describe('invoice write builders', () => {
     assert.deepEqual(input.dueDetails, {});
     assert.equal('taxRateId' in input, false);
     assert.equal('issuedDate' in input, false);
+    assert.equal(input.allowClientHubCreditCardPayments, true);
+    assert.equal(input.allowClientHubAchPayments, true);
+    assert.equal(input.allowPartialPayments, true);
     assert.equal(JSON.stringify(input).includes('invoiceMarkAsSent'), false);
     assert.deepEqual(input.lineItems, [
       { name: 'Pump', quantity: 1, unitPrice: 100, taxable: true },
@@ -171,6 +174,51 @@ describe('invoice write builders', () => {
     );
   });
 
+  it('refuses a payload with neither taxRateId nor noTax', () => {
+    assert.throws(
+      () =>
+        buildUnsentInvoiceCreateInput({
+          clientId: 'client-1',
+          jobId: JOB_ID,
+          subject: 'Job 8801',
+          message: 'Thanks for having us out.',
+          lineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }],
+        }),
+      /requires taxRateId/
+    );
+    assert.throws(
+      () =>
+        buildUnsentInvoiceCreateInput({
+          clientId: 'client-1',
+          jobId: JOB_ID,
+          subject: 'Job 8801',
+          message: 'Thanks for having us out.',
+          lineItems: [{ name: 'Labor', quantity: 1, unitPrice: 100, taxable: false }],
+          taxRateId: 'sd-tax',
+          noTax: true,
+        }),
+      /cannot set both/
+    );
+  });
+
+  it('omits the tax rate when noTax is explicit', () => {
+    const input = buildUnsentInvoiceCreateInput({
+      clientId: 'client-1',
+      jobId: JOB_ID,
+      subject: 'Labor only',
+      message: 'Labor only. No tax.',
+      lineItems: [{ name: 'Labor', quantity: 1, unitPrice: 100, taxable: false }],
+      noTax: true,
+      allowCardPayments: false,
+    });
+    assert.deepEqual(input.tax, { taxCalculationMethod: 'EXCLUSIVE' });
+    assert.equal('taxRateId' in (input.tax as object), false);
+    assert.equal(input.allowClientHubCreditCardPayments, false);
+    assert.equal(input.allowClientHubAchPayments, true);
+    assert.equal(input.allowPartialPayments, true);
+    assert.equal('issuedDate' in input, false);
+  });
+
   it('requires a non-empty client message on create', () => {
     assert.throws(
       () =>
@@ -208,6 +256,7 @@ describe('invoice write builders', () => {
       subject: 'Job 8801',
       message: 'Thanks for choosing Southern California Well Service!',
       lineItems: lines,
+      noTax: true,
     });
     assert.deepEqual(input.lineItems, [
       {
@@ -395,6 +444,18 @@ describe('createInvoiceDraftFromJob', () => {
           },
         });
       }
+      if (query.includes('taxRates')) {
+        return jsonResponse({
+          data: {
+            taxRates: {
+              nodes: [
+                { id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 },
+                { id: 'riverside-tax', name: 'Riverside county', label: 'Riverside county (7.75%)', tax: 7.75 },
+              ],
+            },
+          },
+        });
+      }
       if (query.includes('job(id:')) {
         return jsonResponse({
           data: {
@@ -540,7 +601,7 @@ describe('createInvoiceDraftFromJob', () => {
     };
 
     const result = await createInvoiceDraftFromJob(
-      { jobId: JOB_ID, message: 'Thanks for choosing Southern California Well Service!' },
+      { jobId: JOB_ID, message: 'Thanks for choosing Southern California Well Service!', noTax: true },
       { fetchImpl, token: 'test' }
     );
     assert.equal(result.invoice.invoiceNumber, '5811');
@@ -584,6 +645,18 @@ describe('createInvoiceDraftFromJob', () => {
             invoiceCreate: {
               invoice: { id: INVOICE_ID, invoiceNumber: '9001', invoiceStatus: 'draft' },
               userErrors: [],
+            },
+          },
+        });
+      }
+      if (query.includes('taxRates')) {
+        return jsonResponse({
+          data: {
+            taxRates: {
+              nodes: [
+                { id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 },
+                { id: 'riverside-tax', name: 'Riverside county', label: 'Riverside county (7.75%)', tax: 7.75 },
+              ],
             },
           },
         });
@@ -640,5 +713,51 @@ describe('createInvoiceDraftFromJob', () => {
     assert.deepEqual(creates[1].tax, { taxCalculationMethod: 'EXCLUSIVE', taxRateId: 'riverside-tax' });
     assert.equal('issuedDate' in creates[1], false);
     assert.equal('taxRateId' in creates[1], false);
+  });
+
+  it('refuses a create with no tax choice and does not call Jobber', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    await assert.rejects(
+      () =>
+        createInvoiceDraftFromJob(
+          {
+            jobId: JOB_ID,
+            message: 'Thanks for having us out.',
+            lineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }],
+          },
+          { fetchImpl, token: 'test' }
+        ),
+      /requires taxRateId/
+    );
+    assert.equal(calls, 0);
+  });
+
+  it('refuses an unknown taxRateId before invoiceCreate', async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      bodies.push(String(init?.body || ''));
+      return jsonResponse({
+        data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 }] } },
+      });
+    };
+    await assert.rejects(
+      () =>
+        createInvoiceDraftFromJob(
+          {
+            jobId: JOB_ID,
+            message: 'Thanks for having us out.',
+            lineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }],
+            taxRateId: 'not-a-rate',
+          },
+          { fetchImpl, token: 'test' }
+        ),
+      /not in the Jobber tax rate list/
+    );
+    assert.ok(bodies.some((body) => body.includes('taxRates')));
+    assert.ok(bodies.every((body) => !body.includes('invoiceCreate')));
   });
 });

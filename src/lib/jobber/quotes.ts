@@ -307,11 +307,13 @@ export function buildUnsentQuoteAttributes(input: {
   message: string;
   salespersonId?: string | null;
   taxRateId?: string | null;
+  noTax?: boolean | null;
   lineItems?: QuoteLineDraft[];
   allowCardPayments?: boolean | null;
   allowAchPayments?: boolean | null;
 }): Record<string, unknown> {
   const propertyId = resolveQuoteCreatePropertyId(input.propertyId);
+  const taxRateId = assertDraftTaxChoice(input, 'quote');
   const attributes: Record<string, unknown> = {
     clientId: input.clientId,
     propertyId,
@@ -320,14 +322,10 @@ export function buildUnsentQuoteAttributes(input: {
   };
   if (input.salespersonId) attributes.salespersonId = input.salespersonId;
   // QuoteCreateAttributes.taxRateId is a top-level EncodedId (2025-01-20 introspection).
-  // Unlike invoices, it is not nested under tax.
-  if (input.taxRateId) attributes.taxRateId = input.taxRateId;
-  if (typeof input.allowCardPayments === 'boolean') {
-    attributes.allowClientHubCreditCardPayments = input.allowCardPayments;
-  }
-  if (typeof input.allowAchPayments === 'boolean') {
-    attributes.allowClientHubAchPayments = input.allowAchPayments;
-  }
+  // Unlike invoices, it is not nested under tax. noTax omits it on purpose.
+  if (taxRateId) attributes.taxRateId = taxRateId;
+  attributes.allowClientHubCreditCardPayments = defaultClientHubPayment(input.allowCardPayments);
+  attributes.allowClientHubAchPayments = defaultClientHubPayment(input.allowAchPayments);
   if (input.lineItems) attributes.lineItems = toJobberLineItems(input.lineItems);
   // Drafts stay unsent. Never set transitionQuoteTo or sentAt.
   // Never put GP FLAG math on message — that is the client-facing email body.
@@ -557,6 +555,50 @@ export async function fetchTaxRates(deps?: JobberDeps): Promise<JobberTaxRate[]>
   return ((result.data?.taxRates?.nodes || []) as JobberTaxRate[]).filter((rate) => Boolean(rate?.id));
 }
 
+/**
+ * A draft create must name a list_tax_rates id or pass noTax. Omitting both
+ * used to save a $0-tax draft. Both together is refused so one choice is explicit.
+ * Returns the trimmed tax rate id, or null when noTax is set.
+ */
+export function assertDraftTaxChoice(
+  input: { taxRateId?: string | null; noTax?: boolean | null },
+  document: 'invoice' | 'quote'
+): string | null {
+  const taxRateId = input.taxRateId?.trim() || '';
+  const noTax = input.noTax === true;
+  const label = document === 'invoice' ? 'create_invoice_draft' : 'create_quote_draft';
+  if (noTax && taxRateId) {
+    throw new Error(
+      `${label} cannot set both taxRateId and noTax. Pass taxRateId from list_tax_rates, or noTax: true for a genuinely untaxed draft.`
+    );
+  }
+  if (!noTax && !taxRateId) {
+    throw new Error(
+      `${label} requires taxRateId from list_tax_rates, or noTax: true when the draft is genuinely untaxed (labor-only, or drilling footage plus mobilization). Refusing to create a $0-tax draft. Nothing was sent to Jobber.`
+    );
+  }
+  return taxRateId || null;
+}
+
+/** Read-only. Throws before a create when the id is not in Jobber's tax rate list. */
+export async function assertTaxRateExists(taxRateId: string, deps?: JobberDeps): Promise<void> {
+  const wanted = taxRateId.trim();
+  const rates = await fetchTaxRates(deps);
+  if (rates.some((rate) => rate.id === wanted)) return;
+  const names = rates
+    .map((rate) => rate.label?.trim() || rate.name?.trim() || rate.id)
+    .filter((name): name is string => Boolean(name))
+    .slice(0, 8);
+  const hint = names.length ? ` Known rates include ${names.join(', ')}.` : '';
+  throw new Error(
+    `taxRateId ${wanted} is not in the Jobber tax rate list. Call list_tax_rates and pass one of those ids.${hint} Nothing was created.`
+  );
+}
+
+export function defaultClientHubPayment(value: boolean | null | undefined): boolean {
+  return value !== false;
+}
+
 export async function listTaxRates(
   query: string | null | undefined,
   deps?: JobberDeps
@@ -677,6 +719,7 @@ export async function createUnsentQuote(
     message: string;
     salespersonId?: string | null;
     taxRateId?: string | null;
+    noTax?: boolean | null;
     lineItems: QuoteLineDraft[];
     internalNote?: string | null;
     allowCardPayments?: boolean | null;
@@ -684,6 +727,8 @@ export async function createUnsentQuote(
   },
   deps?: JobberDeps
 ): Promise<JobberQuoteSummary> {
+  const taxRateId = assertDraftTaxChoice(input, 'quote');
+  if (taxRateId) await assertTaxRateExists(taxRateId, deps);
   if (mentionsGpFlag(input.message)) {
     throw new Error('Customer-facing quote message must not contain GP FLAG math');
   }
