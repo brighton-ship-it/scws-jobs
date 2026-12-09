@@ -87,7 +87,7 @@ describe('JOBBER_MCP_TOOLS', () => {
     assert.ok(names.includes('create_products'));
     assert.ok(names.includes('list_products'));
     assert.equal(names.includes('delete_product'), false);
-    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.18.0');
+    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.18.1');
     for (const qboWrite of [
       'qbo_journal_entry',
       'qbo_deposit',
@@ -278,6 +278,7 @@ describe('callJobberMcpTool', () => {
         propertyId: 'prop-1',
         title: 'Pull well pump and evaluate',
         message: 'Proposal to pull the well pump and evaluate the pumping system.',
+        noTax: true,
         lineItems: [{ name: 'BT2', quantity: 1, unitPrice: 600, taxable: false }],
       },
       { fetchImpl, token: 'test' }
@@ -354,6 +355,7 @@ describe('callJobberMcpTool', () => {
         clientId: 'client-1',
         title: 'Pull well pump and evaluate',
         message: 'Proposal to pull the well pump and evaluate the pumping system.',
+        noTax: true,
         lineItems: [{ name: 'BT2', quantity: 1, unitPrice: 600, taxable: false }],
       },
       { fetchImpl, token: 'test' }
@@ -393,6 +395,7 @@ describe('callJobberMcpTool', () => {
         clientId: 'client-1',
         title: 'Pull well pump and evaluate',
         message: 'Proposal to pull the well pump and evaluate the pumping system.',
+        noTax: true,
         lineItems: [{ name: 'BT2', quantity: 1, unitPrice: 600, taxable: false }],
       },
       { fetchImpl, token: 'test' }
@@ -813,6 +816,7 @@ describe('callJobberMcpTool', () => {
         propertyId: 'prop-1',
         title: 'Pump options',
         message: 'Choose a pump.',
+        noTax: true,
         lineItems: [
           {
             name: 'Goulds 25GBC',
@@ -930,6 +934,7 @@ describe('callJobberMcpTool', () => {
         propertyId: 'prop-1',
         title: 'Pull well pump and evaluate',
         message: 'Proposal to pull the well pump and evaluate the pumping system.',
+        noTax: true,
         lineItems: [{ name: 'BT2', quantity: 1, unitPrice: 600, taxable: false }],
       },
       { fetchImpl, token: 'test' }
@@ -1580,6 +1585,26 @@ describe('callJobberMcpTool', () => {
     };
     assert.deepEqual(edit.variables?.input, { message: clientMessage });
     assert.ok(bodies.every((body) => !/invoiceMarkAsSent|invoiceSend|sendInvoice/.test(body)));
+  });
+
+  it('refuses create_invoice_draft without taxRateId or noTax and does not call Jobber', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    const result = await callJobberMcpTool(
+      'create_invoice_draft',
+      {
+        jobId: 'Z2lkOi8vSm9iYmVyL0pvYi84ODAx',
+        message: 'Thanks for having us out.',
+        lineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }],
+      },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /requires taxRateId/);
+    assert.equal(calls, 0);
   });
 
   it('requires message on create_invoice_draft', async () => {

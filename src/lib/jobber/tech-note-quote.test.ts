@@ -37,7 +37,14 @@ function jobberFetch(job: Record<string, unknown>) {
     }
     if (q.includes('JobberTaxRates')) {
       return jsonResponse({
-        data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego County' }] } },
+        data: {
+          taxRates: {
+            nodes: [
+              { id: 'sd-tax', name: 'San Diego County' },
+              { id: 'riv-tax', name: 'Riverside county' },
+            ],
+          },
+        },
       });
     }
     if (q.includes('JobberUsers')) {
