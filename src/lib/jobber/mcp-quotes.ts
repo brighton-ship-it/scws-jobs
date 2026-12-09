@@ -478,12 +478,20 @@ export function buildDraftQuoteEditAttributes(input: {
   message?: string | null;
   taxRateId?: string | null;
   salespersonId?: string | null;
+  allowCardPayments?: boolean | null;
+  allowAchPayments?: boolean | null;
 }): Record<string, unknown> {
   const attributes: Record<string, unknown> = {};
   if (input.title?.trim()) attributes.title = input.title.trim();
   if (input.message != null) attributes.message = input.message;
   if (input.taxRateId?.trim()) attributes.taxRateId = input.taxRateId.trim();
   if (input.salespersonId?.trim()) attributes.salespersonId = input.salespersonId.trim();
+  if (typeof input.allowCardPayments === 'boolean') {
+    attributes.allowClientHubCreditCardPayments = input.allowCardPayments;
+  }
+  if (typeof input.allowAchPayments === 'boolean') {
+    attributes.allowClientHubAchPayments = input.allowAchPayments;
+  }
   assertUnsentQuoteAttributes(attributes);
   if ('transitionQuoteTo' in attributes || 'sentAt' in attributes) {
     throw new Error('Draft edit must not send the quote');
@@ -743,6 +751,8 @@ export async function updateUnsentQuoteDraft(
     message?: string | null;
     taxRateId?: string | null;
     salespersonId?: string | null;
+    allowCardPayments?: boolean | null;
+    allowAchPayments?: boolean | null;
     addLineItems?: QuoteLineDraft[];
     updateLineItems?: QuoteLineItemEdit[];
     removeLineItemIds?: string[];

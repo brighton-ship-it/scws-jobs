@@ -308,6 +308,8 @@ export function buildUnsentQuoteAttributes(input: {
   salespersonId?: string | null;
   taxRateId?: string | null;
   lineItems?: QuoteLineDraft[];
+  allowCardPayments?: boolean | null;
+  allowAchPayments?: boolean | null;
 }): Record<string, unknown> {
   const propertyId = resolveQuoteCreatePropertyId(input.propertyId);
   const attributes: Record<string, unknown> = {
@@ -317,7 +319,15 @@ export function buildUnsentQuoteAttributes(input: {
     message: input.message,
   };
   if (input.salespersonId) attributes.salespersonId = input.salespersonId;
+  // QuoteCreateAttributes.taxRateId is a top-level EncodedId (2025-01-20 introspection).
+  // Unlike invoices, it is not nested under tax.
   if (input.taxRateId) attributes.taxRateId = input.taxRateId;
+  if (typeof input.allowCardPayments === 'boolean') {
+    attributes.allowClientHubCreditCardPayments = input.allowCardPayments;
+  }
+  if (typeof input.allowAchPayments === 'boolean') {
+    attributes.allowClientHubAchPayments = input.allowAchPayments;
+  }
   if (input.lineItems) attributes.lineItems = toJobberLineItems(input.lineItems);
   // Drafts stay unsent. Never set transitionQuoteTo or sentAt.
   // Never put GP FLAG math on message — that is the client-facing email body.
@@ -669,6 +679,8 @@ export async function createUnsentQuote(
     taxRateId?: string | null;
     lineItems: QuoteLineDraft[];
     internalNote?: string | null;
+    allowCardPayments?: boolean | null;
+    allowAchPayments?: boolean | null;
   },
   deps?: JobberDeps
 ): Promise<JobberQuoteSummary> {

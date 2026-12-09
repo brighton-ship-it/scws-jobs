@@ -11,6 +11,24 @@
  *   (EXCLUSIVE | INCLUSIVE), and a non-empty lineItems list (name at minimum).
  *   jobId is an accepted optional argument. issuedDate is omitted so the
  *   create stays unissued.
+ * - taxRateId is NOT a field of InvoiceCreateInput. A live create on
+ *   2026-12-08 returned: Variable $input of type InvoiceCreateInput! was
+ *   provided invalid value for taxRateId (Field is not defined on
+ *   InvoiceCreateInput). The rate goes on the nested tax input:
+ *   tax: { taxCalculationMethod, taxRateId }. TaxInputType requires
+ *   taxCalculationMethod and optionally taxRateId (list_tax_rates id).
+ * - Client Hub card and ACH, and allowPartialPayments, are sent on create
+ *   when the caller sets them (same names as InvoiceEditInput, except card
+ *   and ACH use the allowClientHub* names). If Jobber says one of those
+ *   three is not defined on InvoiceCreateInput, that field is removed and
+ *   create is retried. issuedDate is still omitted, so the retry cannot
+ *   issue the invoice. A follow-up invoiceEdit is not used for this.
+ * - invoiceEdit of taxRateId or those payment settings on an invoice with
+ *   no issuedDate has issued the draft (issuedDate set, status
+ *   awaiting_payment, due the same day): invoices 6039 and 6041 on
+ *   2026-11-09, and 6165 on 2026-12-08. Message-only edits did not.
+ *   edit_invoice therefore refuses those fields while issuedDate is empty.
+ *   The same fields may still be edited after the invoice is already issued.
  * - InvoiceCreationLineItemInput does not define saveToProductsAndServices.
  *   A live invoiceCreate on the 2025-04-16 pin rejects that field
  *   ("Field is not defined on InvoiceCreationLineItemInput"). Quote create
@@ -47,10 +65,9 @@ import {
   jobberGraphql,
   jobberUserErrors,
 } from './client.ts';
-import { getInvoice } from './mcp-invoices.ts';
+import { getInvoice, type JobberInvoiceSummary } from './mcp-invoices.ts';
 import { getJob } from './mcp-jobs.ts';
 import type { JobberDeps } from './quotes.ts';
-import type { JobberInvoiceSummary } from './mcp-invoices.ts';
 
 export const INVOICE_TAX_METHODS = ['EXCLUSIVE', 'INCLUSIVE'] as const;
 export type InvoiceTaxMethod = (typeof INVOICE_TAX_METHODS)[number];
@@ -68,6 +85,22 @@ export const REJECTED_INVOICE_ACTION_FIELDS = [
 
 const DELIVERY_MUTATION =
   /invoiceMarkAsSent|invoiceSend|sendInvoice|quoteSend|emailCreate|\bsms\b|clientHubMessage|workObjectSend|transitionQuoteTo/i;
+
+/**
+ * Payment settings copied onto InvoiceCreateInput. Card and ACH use the
+ * InvoiceEditInput names. allowPartialPayments is the same on both inputs
+ * in the 2025-01-20 InvoiceEditInput introspection; it is not on the public
+ * quote create input. If a live InvoiceCreateInput rejects one of these,
+ * create drops that field and retries. taxRateId is not in this list: it
+ * belongs inside tax, and dropping it would recreate a $0-tax draft.
+ */
+export const INVOICE_CREATE_PAYMENT_FIELDS = [
+  'allowClientHubCreditCardPayments',
+  'allowClientHubAchPayments',
+  'allowPartialPayments',
+] as const;
+
+export type InvoiceCreatePaymentField = (typeof INVOICE_CREATE_PAYMENT_FIELDS)[number];
 
 const INVOICE_EDIT = `
   mutation McpInvoiceEdit($invoiceId: EncodedId!, $input: InvoiceEditInput!) {
@@ -217,6 +250,9 @@ export function buildInvoiceEditInput(input: {
   if (typeof input.allowPartialPayments === 'boolean') {
     attributes.allowPartialPayments = input.allowPartialPayments;
   }
+  if ('issuedDate' in attributes) {
+    throw new Error('Invoice edits must not set issuedDate');
+  }
   if (!Object.keys(attributes).length) {
     throw new Error(
       'edit_invoice needs message, taxRateId, allowCardPayments, allowAchPayments, or allowPartialPayments.'
@@ -235,6 +271,9 @@ export function buildUnsentInvoiceCreateInput(input: {
   taxCalculationMethod?: InvoiceTaxMethod;
   dueDate?: string | null;
   invoiceNet?: number | null;
+  allowCardPayments?: boolean | null;
+  allowAchPayments?: boolean | null;
+  allowPartialPayments?: boolean | null;
 }): Record<string, unknown> {
   if (!input.lineItems.length) {
     throw new Error('lineItems is required to create a Jobber invoice draft');
@@ -250,21 +289,75 @@ export function buildUnsentInvoiceCreateInput(input: {
   const dueDetails: Record<string, unknown> = {};
   if (input.dueDate?.trim()) dueDetails.dueDate = input.dueDate.trim();
   if (input.invoiceNet != null) dueDetails.invoiceNet = input.invoiceNet;
+  const tax: Record<string, unknown> = { taxCalculationMethod: method };
+  // TaxInputType.taxRateId. A top-level taxRateId is rejected:
+  // "Field is not defined on InvoiceCreateInput".
+  const taxRateId = input.taxRateId?.trim();
+  if (taxRateId) tax.taxRateId = taxRateId;
   const attributes: Record<string, unknown> = {
     clientId: input.clientId,
     jobId: input.jobId,
     subject: input.subject,
     message,
     dueDetails,
-    tax: { taxCalculationMethod: method },
+    tax,
     lineItems: input.lineItems.map(linePayload),
   };
-  if (input.taxRateId?.trim()) attributes.taxRateId = input.taxRateId.trim();
+  if (typeof input.allowCardPayments === 'boolean') {
+    attributes.allowClientHubCreditCardPayments = input.allowCardPayments;
+  }
+  if (typeof input.allowAchPayments === 'boolean') {
+    attributes.allowClientHubAchPayments = input.allowAchPayments;
+  }
+  if (typeof input.allowPartialPayments === 'boolean') {
+    attributes.allowPartialPayments = input.allowPartialPayments;
+  }
   // Unissued draft. Never set issuedDate, and never call invoiceMarkAsSent.
-  if ('issuedDate' in attributes) {
-    throw new Error('Invoice drafts must not set issuedDate');
+  if ('issuedDate' in attributes || 'taxRateId' in attributes) {
+    throw new Error('Invoice drafts must not set issuedDate or a top-level taxRateId');
   }
   return attributes;
+}
+
+/**
+ * GraphQL-Ruby reports the bad key as
+ * "invalid value for allowPartialPayments (Field is not defined on InvoiceCreateInput)".
+ * Only the three payment fields may be stripped. taxRateId is nested and must not
+ * be dropped or the draft is saved with $0 tax.
+ */
+export function invoiceCreatePaymentFieldRejected(message: string): InvoiceCreatePaymentField | null {
+  const named = message.match(/invalid value for ([A-Za-z0-9_.]+)/);
+  const field = (named?.[1] || '').split('.').pop() || '';
+  if ((INVOICE_CREATE_PAYMENT_FIELDS as readonly string[]).includes(field)) {
+    return field as InvoiceCreatePaymentField;
+  }
+  return null;
+}
+
+export function isUnissuedInvoice(invoice: { issuedDate?: string | null }): boolean {
+  return !invoice.issuedDate;
+}
+
+export function assertInvoiceEditKeepsDraft(
+  invoice: { id?: string; invoiceNumber?: string | number | null; issuedDate?: string | null },
+  input: {
+    taxRateId?: string | null;
+    allowCardPayments?: boolean | null;
+    allowAchPayments?: boolean | null;
+    allowPartialPayments?: boolean | null;
+  }
+): void {
+  if (!isUnissuedInvoice(invoice)) return;
+  const financial: string[] = [];
+  if (input.taxRateId?.trim()) financial.push('taxRateId');
+  if (typeof input.allowCardPayments === 'boolean') financial.push('allowCardPayments');
+  if (typeof input.allowAchPayments === 'boolean') financial.push('allowAchPayments');
+  if (typeof input.allowPartialPayments === 'boolean') financial.push('allowPartialPayments');
+  if (!financial.length) return;
+  const label = invoice.invoiceNumber ?? invoice.id ?? 'draft';
+  throw new Error(
+    `Refusing to change ${financial.join(', ')} on unissued invoice ${label}. invoiceEdit of tax or Client Hub payment settings sets issuedDate and moves the draft to awaiting_payment. Set taxRateId, allowCardPayments, allowAchPayments, and allowPartialPayments on create_invoice_draft. A message-only edit does not issue the draft.`
+  );
 }
 
 function asFiniteNumber(value: unknown): number | null {
@@ -384,6 +477,7 @@ export async function editInvoice(
     },
     deps
   );
+  assertInvoiceEditKeepsDraft(existing, input);
   const edited = await graphql(INVOICE_EDIT, { invoiceId: existing.id, input: attributes }, deps);
   assertNoJobberErrors(edited, 'invoiceEdit');
   const payload = edited.data?.invoiceEdit;
@@ -428,9 +522,16 @@ export async function createInvoiceDraftFromJob(
     taxCalculationMethod?: InvoiceTaxMethod;
     dueDate?: string | null;
     invoiceNet?: number | null;
+    allowCardPayments?: boolean | null;
+    allowAchPayments?: boolean | null;
+    allowPartialPayments?: boolean | null;
   },
   deps?: JobberDeps
-): Promise<{ invoice: JobberInvoiceSummary; invoiceStatus: string | null }> {
+): Promise<{
+  invoice: JobberInvoiceSummary;
+  invoiceStatus: string | null;
+  omittedPaymentFields: InvoiceCreatePaymentField[];
+}> {
   const job = await getJob({ jobId: input.jobId, jobNumber: input.jobNumber }, deps);
   const clientId = job.client?.id?.trim();
   if (!clientId) throw new Error(`Job ${job.jobNumber ?? job.id} has no client id`);
@@ -452,8 +553,26 @@ export async function createInvoiceDraftFromJob(
     taxCalculationMethod: input.taxCalculationMethod,
     dueDate: input.dueDate,
     invoiceNet: input.invoiceNet,
+    allowCardPayments: input.allowCardPayments,
+    allowAchPayments: input.allowAchPayments,
+    allowPartialPayments: input.allowPartialPayments,
   });
-  const created = await graphql(INVOICE_CREATE, { input: attributes }, deps);
+  const omittedPaymentFields: InvoiceCreatePaymentField[] = [];
+  let payloadInput = attributes;
+  let created = await graphql(INVOICE_CREATE, { input: payloadInput }, deps);
+  for (let attempt = 0; attempt < INVOICE_CREATE_PAYMENT_FIELDS.length && created.errors?.length; attempt += 1) {
+    const message = created.errors.map((error) => error.message || '').join(' ');
+    const rejected = invoiceCreatePaymentFieldRejected(message);
+    if (!rejected || !(rejected in payloadInput) || omittedPaymentFields.includes(rejected)) break;
+    omittedPaymentFields.push(rejected);
+    const next = { ...payloadInput };
+    delete next[rejected];
+    payloadInput = next;
+    if ('issuedDate' in payloadInput || 'taxRateId' in payloadInput) {
+      throw new Error('Invoice drafts must not set issuedDate or a top-level taxRateId');
+    }
+    created = await graphql(INVOICE_CREATE, { input: payloadInput }, deps);
+  }
   assertNoJobberErrors(created, 'invoiceCreate');
   const payload = created.data?.invoiceCreate;
   const message = userErrorText(payload);
@@ -461,5 +580,10 @@ export async function createInvoiceDraftFromJob(
   const invoiceId = payload?.invoice?.id as string | undefined;
   if (!invoiceId) throw new Error('Jobber invoiceCreate returned no invoice');
   const invoice = await getInvoice({ invoiceId, includeLineItems: true }, deps);
-  return { invoice, invoiceStatus: invoice.invoiceStatus };
+  if (invoice.issuedDate) {
+    throw new Error(
+      `Jobber invoice ${invoice.invoiceNumber ?? invoiceId} was issued during create (issuedDate ${invoice.issuedDate}, status ${invoice.invoiceStatus ?? 'unknown'}). invoiceMarkAsSent was not called.`
+    );
+  }
+  return { invoice, invoiceStatus: invoice.invoiceStatus, omittedPaymentFields };
 }

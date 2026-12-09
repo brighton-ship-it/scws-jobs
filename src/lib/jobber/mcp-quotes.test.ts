@@ -30,6 +30,15 @@ describe('draft quote edit safety', () => {
     );
     assert.ok(!('transitionQuoteTo' in attributes));
     assert.ok(!('sentAt' in attributes));
+    const withPayments = buildDraftQuoteEditAttributes({
+      allowCardPayments: true,
+      allowAchPayments: false,
+    });
+    assert.deepEqual(withPayments, {
+      allowClientHubCreditCardPayments: true,
+      allowClientHubAchPayments: false,
+    });
+    assert.equal('allowPartialPayments' in withPayments, false);
   });
 
   it('refuses GP FLAG on the customer-facing message', () => {

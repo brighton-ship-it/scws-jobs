@@ -87,7 +87,7 @@ describe('JOBBER_MCP_TOOLS', () => {
     assert.ok(names.includes('create_products'));
     assert.ok(names.includes('list_products'));
     assert.equal(names.includes('delete_product'), false);
-    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.17.0');
+    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.18.0');
     for (const qboWrite of [
       'qbo_journal_entry',
       'qbo_deposit',
@@ -1423,7 +1423,41 @@ describe('callJobberMcpTool', () => {
     assert.equal(calls, 0);
   });
 
-  it('sets taxRateId with invoiceEdit and does not send line-item fields', async () => {
+  it('refuses tax and payment edits on an unissued draft', async () => {
+    const invoiceId = 'Z2lkOi8vSm9iYmVyL0ludm9pY2UvNTc2NA';
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      bodies.push(String(init?.body || ''));
+      return jsonResponse({
+        data: {
+          invoice: {
+            id: invoiceId,
+            invoiceNumber: '5764',
+            subject: 'Well',
+            invoiceStatus: 'draft',
+            issuedDate: null,
+            dueDate: null,
+            createdAt: '2026-09-01T00:00:00Z',
+            clientHubUri: null,
+            jobberWebUri: 'https://secure.getjobber.com/invoices/5764',
+            amounts: { total: 100, paymentsTotal: 0, invoiceBalance: 100 },
+            client: { id: 'c1', name: 'Pat', emails: [] },
+            lineItems: { nodes: [{ id: 'li-1', name: 'Pump', description: null, quantity: 1, unitPrice: 100, taxable: true }] },
+          },
+        },
+      });
+    };
+    const result = await callJobberMcpTool(
+      'edit_invoice',
+      { invoiceId, taxRateId: 'sd-tax', allowCardPayments: true, allowAchPayments: true, allowPartialPayments: false },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /unissued invoice 5764/);
+    assert.equal(bodies.some((body) => body.includes('invoiceEdit')), false);
+  });
+
+  it('sets taxRateId with invoiceEdit after the invoice is issued and does not send line-item fields', async () => {
     const invoiceId = 'Z2lkOi8vSm9iYmVyL0ludm9pY2UvNTc2NA';
     const bodies: string[] = [];
     const fetchImpl: typeof fetch = async (_url, init) => {
@@ -1446,15 +1480,15 @@ describe('callJobberMcpTool', () => {
             id: invoiceId,
             invoiceNumber: '5764',
             subject: 'Well',
-            invoiceStatus: 'draft',
-            issuedDate: null,
-            dueDate: null,
+            invoiceStatus: 'awaiting_payment',
+            issuedDate: '2026-09-01T00:00:00Z',
+            dueDate: '2026-09-15T00:00:00Z',
             createdAt: '2026-09-01T00:00:00Z',
             clientHubUri: null,
             jobberWebUri: 'https://secure.getjobber.com/invoices/5764',
             amounts: { total: 100, paymentsTotal: 0, invoiceBalance: 100 },
             client: { id: 'c1', name: 'Pat', emails: [] },
-            lineItems: { nodes: [{ id: 'li-1', name: 'Pump', description: null, quantity: 1, unitPrice: 100 }] },
+            lineItems: { nodes: [{ id: 'li-1', name: 'Pump', description: null, quantity: 1, unitPrice: 100, taxable: true }] },
           },
         },
       });

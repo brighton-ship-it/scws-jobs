@@ -8,6 +8,7 @@ import {
   isOverdueInvoice,
   isUnpaidInvoice,
   searchInvoices,
+  summarizeInvoice,
   type JobberInvoiceDetail,
 } from './mcp-invoices.ts';
 
@@ -398,6 +399,37 @@ describe('searchInvoices', () => {
   });
 });
 
+describe('summarizeInvoice tax and payments', () => {
+  it('returns line taxable and inverts Client Hub disable flags', () => {
+    const summary = summarizeInvoice(
+      {
+        ...OPEN_INVOICE,
+        taxRate: { id: 'riverside', name: 'Riverside county', label: 'Riverside county (7.75%)', tax: 7.75 },
+        disableClientHubCreditCardPayments: false,
+        disableClientHubAchPayments: true,
+        lineItems: {
+          nodes: [
+            { id: 'li-1', name: 'Pump', description: 'Pull', quantity: 1, unitPrice: 500, taxable: true },
+            { id: 'li-2', name: 'Labor', description: 'Labor', quantity: 1, unitPrice: 100, taxable: false },
+          ],
+        },
+      },
+      { includeLineItems: true }
+    );
+    assert.equal(summary.taxRate?.id, 'riverside');
+    assert.equal(summary.taxRate?.rate, 7.75);
+    assert.equal(summary.allowCardPayments, true);
+    assert.equal(summary.allowAchPayments, false);
+    assert.deepEqual(
+      summary.lineItems?.map((line) => [line.name, line.taxable]),
+      [
+        ['Pump', true],
+        ['Labor', false],
+      ]
+    );
+  });
+});
+
 describe('getInvoice', () => {
   it('loads one invoice by encoded id, including the line summary and emails', async () => {
     const { fetchImpl, bodies } = mockFetch([
@@ -420,12 +452,18 @@ describe('getInvoice', () => {
     assert.equal(invoice.amounts.total, 500);
     assert.equal(invoice.balance, 400);
     assert.equal(invoice.lineItems?.[0]?.name, 'Pump');
+    assert.equal(invoice.lineItems?.[0]?.taxable, null);
+    assert.equal(invoice.allowCardPayments, null);
+    assert.equal(invoice.taxRate, null);
     assert.equal(invoice.jobNumbers, undefined);
     assert.equal(invoice.jobIds, undefined);
     assert.equal(invoice.publicUrl, OPEN_INVOICE.clientHubUri);
     const query =
       (JSON.parse(bodies.find((body) => body.includes('McpInvoiceById')) || '{}') as { query?: string }).query ||
       '';
+    assert.match(query, /\btaxable\b/);
+    assert.match(query, /taxRate \{ id name label tax \}/);
+    assert.match(query, /disableClientHubCreditCardPayments/);
     assert.match(query, /query McpInvoiceById/);
     assert.equal(/jobs\s*\(first:/.test(query), false);
     assert.equal(/\bmutation\b/.test(query), false);
