@@ -7,9 +7,9 @@ import { notifyNewCall } from '@/lib/messaging/discord';
 import { notifyCall } from '@/lib/notifications';
 import { handleSendPayEmail, handleSendPayLink, paymentHostForLog } from '@/lib/receptionist/pay-link';
 import { authorizeVapiWebhook } from '@/lib/receptionist/vapi-webhook-auth';
-import { handleCheckSchedule } from '@/lib/receptionist/check-schedule';
+import { handleCheckSchedule, resolveReceptionistJobberToken } from '@/lib/receptionist/check-schedule';
 import { handleBookServiceCall } from '@/lib/receptionist/book-service-call';
-import { buildCallEmail, extractCallOutcome } from '@/lib/receptionist/call-email';
+import { buildCallEmail, callSidFromRecordingFallback, extractCallOutcome, twilioCallSidFromVapi } from '@/lib/receptionist/call-email';
 import { deliverMikeCallEmail } from '@/lib/phone-calls/missed-alert';
 import { diversionNumbers, jobberClientLine, leadSourceLine, resolveLeadSource, vapiAnsweredNumber, type RecordingHint } from '@/lib/receptionist/lead-source';
 import { formatDurationLabel, resolveCallDurationSec } from '@/lib/receptionist/call-duration';
@@ -39,7 +39,11 @@ import {
   isOfficeAlertTool,
   omitOfficeDedupeColumns,
   resolveOfficeToolBatch,
+  CALLBACK_SPOKEN_MESSAGE,
 } from '@/lib/receptionist/office-callback';
+import { bookingRowForBookedJob, endOfCallLeadAction, shouldRecordBookedJob } from '@/lib/receptionist/booked-job-record';
+import { decideAddressCorrection, updateBookedPropertyAddress, type AddressAudit } from '@/lib/receptionist/address-correction';
+import { etaCallbackOwner, lateTechCallbackAlert, mikeCallTaskPlan, withLateTechCallback } from '@/lib/receptionist/late-tech';
 import { BOOK_TOOL_NAMES, checkBookingConsent, consentTurnsFromVapiBody } from '@/lib/receptionist/booking-consent';
 import { buildMissedServiceFlag, isMissingNeedsCallbackColumn } from '@/lib/receptionist/missed-service-flag';
 import { callerTownContext, rememberLookupCaller, withTownGuard } from '@/lib/receptionist/town-guard';
@@ -392,17 +396,26 @@ export async function POST(request: NextRequest) {
         notesText,
       ].filter(Boolean).join('\n');
       
-      await supabase.from('booking_requests').insert({
-        service_type: missedService.flag ? missedService.serviceType : (serviceNeeded || 'Phone Inquiry'),
-        customer_name: customerName || `Caller: ${formatPhone(phone)}`,
-        phone: phone,
-        address: address || '',
-        city: city || '',
-        notes: bookingNotes,
-        status: 'pending',
-        customer_id: customerId,
-        source: 'phone' as any,
-      } as any);
+      const jobLead = call.id
+        ? await supabase.from('booking_requests').select('id, notes').eq('service_type', 'Job').eq('vapi_call_id', call.id).limit(1)
+        : { data: [] as Array<{ id: string; notes: string | null }> };
+      const jobRow = Array.isArray(jobLead.data) ? jobLead.data[0] : null;
+      if (endOfCallLeadAction(Boolean(jobRow)) === 'update' && jobRow?.id) {
+        const notes = [typeof jobRow.notes === 'string' ? jobRow.notes : '', bookingNotes].filter(Boolean).join('\n');
+        await supabase.from('booking_requests').update({ notes }).eq('id', jobRow.id);
+      } else {
+        await supabase.from('booking_requests').insert({
+          service_type: missedService.flag ? missedService.serviceType : (serviceNeeded || 'Phone Inquiry'),
+          customer_name: customerName || `Caller: ${formatPhone(phone)}`,
+          phone: phone,
+          address: address || '',
+          city: city || '',
+          notes: bookingNotes,
+          status: 'pending',
+          customer_id: customerId,
+          source: 'phone' as any,
+        } as any);
+      }
     }
 
     // 📞 Add to customer communication timeline (if customer exists)
@@ -420,13 +433,14 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // 🎯 AUTO-CREATE TASK - Assign to Brighton
+    // Log only. This app task (ETA and ordinary end-of-call) is not the follow-up.
+    // The real follow-up is the Mike callback alert email. An hourly ops job turns
+    // that email into a Jobber task for Brian Schroeder or Damian Famania.
+    // New drilling, deepening, or abandoning a well is labeled for Damian. Everything else is labeled for Brian.
+    // Nothing here writes to Jobber.
     let taskCreated = false;
+    const lateWindow = await lateWindowForCall(call.id);
     try {
-      const taskTitle = isUrgent 
-        ? `⚠️ URGENT: Call back ${customerName || formatPhone(phone)}`
-        : `📞 Follow up: ${customerName || formatPhone(phone)}`;
-      
       const taskDescription = [
         `Mike received call at ${startTime.toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`,
         '',
@@ -440,17 +454,27 @@ export async function POST(request: NextRequest) {
         customerId ? `Customer: ${process.env.NEXT_PUBLIC_APP_URL || 'https://scws-jobs.vercel.app'}/customers/${customerId}` : '',
       ].filter(Boolean).join('\n');
 
-      // Get Brighton's user ID
-      const { data: brightonUser } = await supabase
-        .from('users')
-        .select('id')
-        .eq('email', 'travis@scwellservice.com')
-        .single();
+      const owner = etaCallbackOwner(lateWindow?.service || serviceNeeded || summary);
+      const byEmail = await supabase.from('users').select('id').eq('email', owner.email).maybeSingle();
+      const byName = byEmail.data?.id
+        ? null
+        : await supabase.from('users').select('id').eq('name', owner.name).maybeSingle();
+      const plan = mikeCallTaskPlan({
+        owner,
+        customerLabel: customerName || formatPhone(phone),
+        userIdByEmail: byEmail.data?.id || null,
+        userIdByName: byName?.data?.id || null,
+        late: Boolean(lateWindow),
+        urgent: isUrgent,
+      });
+      const taskAssigneeId = plan.assignedTo;
+      const thisTitle = plan.title;
+      const thisDescription = `For ${plan.forWhom}\n${taskDescription}`;
 
       const { error: taskError } = await supabase.from('tasks').insert({
-        title: taskTitle,
-        description: taskDescription,
-        assigned_to: brightonUser?.id || null,
+        title: thisTitle,
+        description: thisDescription,
+        assigned_to: taskAssigneeId,
         due_date: new Date().toISOString().split('T')[0],
         status: 'pending',
         priority: isUrgent ? 'urgent' : 'high',
@@ -513,9 +537,20 @@ export async function POST(request: NextRequest) {
       outcome.emergency = true;
       outcome.kind = outcome.booked ? 'booked' : 'emergency';
     }
+    const lateAlert = lateTechCallbackAlert({
+      late: Boolean(lateWindow),
+      issue: outcome.issue,
+      callback: outcome.callback,
+    });
+    outcome.issue = lateAlert.issue;
+    if (lateAlert.callback && !outcome.emergency) {
+      outcome.callback = true;
+      if (!outcome.booked) outcome.kind = 'callback';
+    }
     // Where the lead came from: the dialed number (SIP Diversion) plus any Twilio
     // tracking-line recording for this caller just before Mike answered.
     let leadLine: string | null = null;
+    let twilioCallSid = twilioCallSidFromVapi(message.call || body.call || call);
     try {
       const vapiCall = message.call || body.call || call;
       let recordings: RecordingHint[] = [];
@@ -523,13 +558,14 @@ export async function POST(request: NextRequest) {
         const t = startTime.getTime();
         const { data: recRows } = await (supabase as any)
           .from('inbound_call_recordings')
-          .select('tracking_number, source, started_at')
+          .select('tracking_number, source, started_at, call_sid')
           .eq('caller_number', `+1${phone.slice(-10)}`)
           .gte('started_at', new Date(t - 10 * 60_000).toISOString())
           .lte('started_at', new Date(t + 2 * 60_000).toISOString())
           .order('started_at', { ascending: false })
           .limit(5);
         recordings = (recRows || []) as RecordingHint[];
+        if (!twilioCallSid) twilioCallSid = callSidFromRecordingFallback(recordings);
       }
       leadLine = callbackAttempt
         ? 'Lead source: Mike callback (outbound call)'
@@ -546,7 +582,9 @@ export async function POST(request: NextRequest) {
       fallbackPhone: phone,
       fallbackAddress: address,
       fallbackIssue: serviceNeeded,
-      urgent: isUrgent,
+      urgent: isUrgent || lateAlert.urgent,
+      callSid: twilioCallSid,
+      vapiCallId: call.id,
       autoFlagged: missedService.flag,
       summary,
       transcript,
@@ -691,13 +729,13 @@ async function handleVapiTools(body: any) {
   }
   const executed: Array<{ id: string | null; body: { result: unknown } } | undefined> = new Array(calls.length);
   const consentTurns = consentTurnsFromVapiBody(body);
+  const callerText = consentTurns.filter((turn) => turn.role === 'user').map((turn) => turn.text).join('\n');
   const officeIndexes: number[] = [];
 
   for (let i = 0; i < calls.length; i++) {
     const call = calls[i];
     const params = call.params || {};
     call.params = params;
-    const callerText = consentTurns.filter((turn) => turn.role === 'user').map((turn) => turn.text).join('\n');
     const spanish = callerNeedsSpanish(callerText);
     console.log(`[Receptionist] Function call: ${call.name}${testCall ? ' (test call)' : ''}`, JSON.stringify(redactToolLog(params)));
     // Spanish, address, and consent gates run before test simulation so test calls exercise them too.
@@ -708,6 +746,13 @@ async function handleVapiTools(body: any) {
     }
     if (spanish && call.name === 'createCallback') {
       Object.assign(params, withSpanishSpeakerFlag(params));
+    }
+    if (call.name === 'checkSchedule' || BOOK_TOOL_NAMES.has(call.name)) {
+      if (!params.callerSaid) params.callerSaid = callerText;
+    }
+    if ((call.name === 'createCallback' || call.name === 'flagEmergency') && callId) {
+      const late = await lateWindowForCall(callId);
+      if (late) Object.assign(params, withLateTechCallback(params, late.service));
     }
     if (BOOK_TOOL_NAMES.has(call.name)) {
       const address = checkServiceAddressConfirmation(params, consentTurns);
@@ -761,14 +806,29 @@ async function handleVapiTools(body: any) {
           sendAlert: async () => ({ success: true }),
         },
       });
-      officeIndexes.forEach((index, offset) => {
+      for (let offset = 0; offset < officeIndexes.length; offset++) {
+        const index = officeIndexes[offset];
         const outcome = outcomes[offset];
         const officeCall = calls[index];
         if (officeCall.name === 'createCallback' && officeCall.params?.spanishSpeaker === true && outcome?.body?.result && typeof outcome.body.result === 'object') {
           outcome.body.result = spanishSpeechResult(outcome.body.result as Record<string, unknown>);
         }
+        if (!testCall && officeCall.name === 'createCallback' && outcome?.body?.result && typeof outcome.body.result === 'object') {
+          const applied = await applyExplicitAddressCorrection({
+            vapiCallId: callId,
+            correctedAddress: textParam(officeCall.params?.correctedAddress),
+            addressConfirmed: textParam(officeCall.params?.addressConfirmed),
+            city: textParam(officeCall.params?.city) || null,
+            postalCode: textParam(officeCall.params?.postalCode) || textParam(officeCall.params?.zip) || null,
+            turns: consentTurns,
+          });
+          if (applied) {
+            const prior = outcome.body.result as Record<string, unknown>;
+            outcome.body.result = { ...prior, ...applied };
+          }
+        }
         executed[index] = outcome;
-      });
+      }
     } catch (error: any) {
       console.error('Office alert batch failed:', error);
       for (const index of officeIndexes) {
@@ -788,7 +848,37 @@ async function handleVapiTools(body: any) {
     const params = call.params || {};
     const phone = phoneForCallbackTool(params.phone, callPhone);
     try {
-      executed[i] = { id: call.id, body: await executeTool(call.name, params, phone, callId) };
+      const correcting = /^(true|yes|1)$/i.test(String(params.correctAddress ?? params.isCorrection ?? ''));
+      if (!testCall && BOOK_TOOL_NAMES.has(call.name) && callId && correcting) {
+        const existingJob = await loadBookedJobRow(callId);
+        if (existingJob) {
+          const applied = await applyExplicitAddressCorrection({
+            vapiCallId: callId,
+            correctedAddress: textParam(params.correctedAddress) || textParam(params.address),
+            addressConfirmed: textParam(params.addressConfirmed),
+            city: textParam(params.city) || null,
+            postalCode: textParam(params.postalCode) || textParam(params.zip) || null,
+            turns: consentTurns,
+          });
+          if (applied) {
+            executed[i] = { id: call.id, body: { result: applied } };
+            continue;
+          }
+        }
+      }
+      const body = await executeTool(call.name, params, phone, callId);
+      executed[i] = { id: call.id, body };
+      await rememberLateWindow(callId, body.result);
+      if (BOOK_TOOL_NAMES.has(call.name)) {
+        await recordSuccessfulBook({
+          testCall,
+          callId,
+          toolCallId: call.id,
+          params,
+          phone,
+          result: body.result,
+        });
+      }
     } catch (error: any) {
       console.error(`Function call error (${call.name}):`, error);
       executed[i] = {
@@ -829,6 +919,7 @@ async function executeTool(name: string, params: any, phone: string, callId: str
         needNow: params.needNow,
         thisWeekend: params.thisWeekend,
         notes: params.notes,
+        callerSaid: typeof params.callerSaid === 'string' ? params.callerSaid : undefined,
       }));
 
     case 'bookJob':
@@ -853,6 +944,7 @@ async function executeTool(name: string, params: any, phone: string, callId: str
           needNow: params.needNow,
           thisWeekend: params.thisWeekend,
           notes: params.notes || params.reason,
+          callerSaid: params.callerSaid,
           repeatVisit: params.repeatVisit,
           differentProblem: params.differentProblem ?? params.secondJob,
         },
@@ -989,6 +1081,235 @@ async function loadOfficeAlertCandidates(identity: OfficeRequestIdentity): Promi
   }
 
   return [...found.values()];
+}
+
+async function recordSuccessfulBook(input: {
+  testCall: boolean;
+  callId: string | null;
+  toolCallId: string | null;
+  params: Record<string, unknown>;
+  phone: string;
+  result: unknown;
+}) {
+  if (!shouldRecordBookedJob({ testCall: input.testCall, result: input.result })) return;
+  const result = input.result && typeof input.result === 'object' ? input.result as Record<string, unknown> : {};
+  const visit = result.visit && typeof result.visit === 'object' ? result.visit as Record<string, unknown> : {};
+  const text = (value: unknown) => typeof value === 'string' ? value : '';
+  const row = bookingRowForBookedJob({
+    phone: input.phone || text(input.params.phone),
+    name: text(input.params.name) || text(input.params.callerName) || text(input.params.customerName),
+    address: text(input.params.address),
+    city: text(input.params.city),
+    vapiCallId: input.callId,
+    toolCallId: input.toolCallId,
+    jobId: text(visit.jobId) || null,
+    propertyId: text(result.propertyId) || null,
+    clientId: text(result.clientId) || null,
+    propertyCount: typeof result.propertyCount === 'number' ? result.propertyCount : null,
+  });
+  try {
+    const saved = await insertOfficeBooking(row);
+    if (saved.error) console.error('[Receptionist] booked-job row failed:', saved.error);
+  } catch (error) {
+    console.error('[Receptionist] booked-job row failed:', error instanceof Error ? error.message : error);
+  }
+}
+
+function textParam(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+async function loadBookedJobRow(vapiCallId: string | null): Promise<{ vapiCallId: string; notes: string; address: string; city: string } | null> {
+  if (!vapiCallId) return null;
+  const supabase = createServiceClient();
+  const byCall = await supabase
+    .from('booking_requests')
+    .select('notes, address, city, vapi_call_id')
+    .eq('service_type', 'Job')
+    .eq('vapi_call_id', vapiCallId)
+    .order('created_at', { ascending: false })
+    .limit(1);
+  const row = Array.isArray(byCall.data) ? byCall.data[0] : null;
+  if (byCall.error || !row) return null;
+  return {
+    vapiCallId: typeof row.vapi_call_id === 'string' ? row.vapi_call_id : vapiCallId,
+    notes: typeof row.notes === 'string' ? row.notes : '',
+    address: typeof row.address === 'string' ? row.address : '',
+    city: typeof row.city === 'string' ? row.city : '',
+  };
+}
+
+async function rememberLateWindow(vapiCallId: string | null, result: unknown) {
+  if (!vapiCallId || !result || typeof result !== 'object') return;
+  const row = result as Record<string, unknown>;
+  if (row.techRunningLate !== true && row.bookingBlockReason !== 'tech_running_late') return;
+  const visit = row.recentBooking && typeof row.recentBooking === 'object'
+    ? row.recentBooking as Record<string, unknown>
+    : Array.isArray(row.visits) ? row.visits[0] as Record<string, unknown> : null;
+  const service = visit && typeof visit.service === 'string' ? visit.service : null;
+  try {
+    const supabase = createServiceClient();
+    const { error } = await supabase.from('audit_logs').insert({
+      action: 'mike_late_window',
+      table_name: 'receptionist_calls',
+      new_data: { vapiCallId, service, passed: true },
+    });
+    if (error) console.error('[Receptionist] late-window record failed:', error.message);
+  } catch (error) {
+    console.error('[Receptionist] late-window record failed:', error instanceof Error ? error.message : error);
+  }
+}
+
+async function lateWindowForCall(vapiCallId: string | null): Promise<{ service: string | null } | null> {
+  if (!vapiCallId) return null;
+  try {
+    const supabase = createServiceClient();
+    const { data, error } = await supabase
+      .from('audit_logs')
+      .select('new_data')
+      .eq('action', 'mike_late_window')
+      .filter('new_data->>vapiCallId', 'eq', vapiCallId)
+      .order('created_at', { ascending: false })
+      .limit(1);
+    if (error || !data?.length) return null;
+    const payload = data[0]?.new_data as { service?: string } | null;
+    return { service: typeof payload?.service === 'string' ? payload.service : null };
+  } catch {
+    return null;
+  }
+}
+
+async function storeAddressAudit(audit: AddressAudit) {
+  const supabase = createServiceClient();
+  const { error } = await supabase.from('audit_logs').insert({
+    action: audit.action,
+    table_name: 'jobber_property',
+    old_data: {
+      vapiCallId: audit.vapiCallId,
+      jobId: audit.jobId,
+      propertyId: audit.propertyId,
+      clientId: audit.clientId,
+      ...audit.before,
+    },
+    new_data: {
+      vapiCallId: audit.vapiCallId,
+      jobId: audit.jobId,
+      propertyId: audit.propertyId,
+      clientId: audit.clientId,
+      ...audit.after,
+    },
+  });
+  if (error) console.error('[Receptionist] address audit failed:', error.message);
+  const note = [
+    'address_correction',
+    `jobber_job_id: ${audit.jobId || ''}`,
+    `jobber_property_id: ${audit.propertyId}`,
+    `jobber_client_id: ${audit.clientId}`,
+    `before_street: ${audit.before.street1 || ''}`,
+    `after_street: ${audit.after.street1 || ''}`,
+  ].join('\n');
+  const current = await supabase
+    .from('booking_requests')
+    .select('id, notes')
+    .eq('service_type', 'Job')
+    .eq('vapi_call_id', audit.vapiCallId)
+    .limit(1);
+  const row = Array.isArray(current.data) ? current.data[0] : null;
+  if (!row?.id) return;
+  const notes = [typeof row.notes === 'string' ? row.notes : '', note].filter(Boolean).join('\n');
+  await supabase.from('booking_requests').update({
+    notes,
+    address: (audit.after.street1 || '').slice(0, 500),
+    ...(audit.after.city ? { city: audit.after.city.slice(0, 100) } : {}),
+  }).eq('id', row.id);
+}
+
+async function readBackAlreadyGiven(vapiCallId: string | null, street: string): Promise<boolean> {
+  if (!vapiCallId || !street) return false;
+  try {
+    const supabase = createServiceClient();
+    const { data, error } = await supabase
+      .from('audit_logs')
+      .select('new_data')
+      .eq('action', 'mike_address_readback')
+      .filter('new_data->>vapiCallId', 'eq', vapiCallId)
+      .order('created_at', { ascending: false })
+      .limit(5);
+    if (error || !data?.length) return false;
+    const wanted = street.toLowerCase();
+    return data.some((row) => String((row.new_data as { street?: string } | null)?.street || '').toLowerCase() === wanted);
+  } catch {
+    return false;
+  }
+}
+
+async function rememberReadBack(vapiCallId: string | null, street: string) {
+  if (!vapiCallId || !street) return;
+  try {
+    const supabase = createServiceClient();
+    const { error } = await supabase.from('audit_logs').insert({
+      action: 'mike_address_readback',
+      table_name: 'jobber_property',
+      new_data: { vapiCallId, street },
+    });
+    if (error) console.error('[Receptionist] address read-back record failed:', error.message);
+  } catch (error) {
+    console.error('[Receptionist] address read-back record failed:', error instanceof Error ? error.message : error);
+  }
+}
+
+async function applyExplicitAddressCorrection(input: {
+  vapiCallId: string | null;
+  correctedAddress: string;
+  addressConfirmed: string;
+  city: string | null;
+  postalCode: string | null;
+  turns?: Array<{ role: string; text: string }>;
+}): Promise<Record<string, unknown> | null> {
+  if (!input.correctedAddress) return null;
+  const row = await loadBookedJobRow(input.vapiCallId);
+  const readBackSeen = await readBackAlreadyGiven(input.vapiCallId, input.correctedAddress);
+  const decision = decideAddressCorrection({
+    vapiCallId: input.vapiCallId,
+    row,
+    correctedAddress: input.correctedAddress,
+    addressConfirmed: input.addressConfirmed,
+    city: input.city,
+    postalCode: input.postalCode,
+    readBackSeen,
+    turns: input.turns,
+  });
+  if (decision.action === 'none') return null;
+  if (decision.action === 'read_back') {
+    await rememberReadBack(input.vapiCallId, input.correctedAddress);
+    return { booked: false, addressUpdated: false, addressConfirmationRequired: true, message: decision.message };
+  }
+  if (decision.action === 'refuse') {
+    return { booked: false, addressUpdated: false, addressCorrectionRefused: decision.reason, message: decision.message };
+  }
+  try {
+    const token = await resolveReceptionistJobberToken(null);
+    if (!token.ok) {
+      console.error('[Receptionist] address correction skipped:', token.error);
+      return { booked: false, addressUpdated: false, message: 'NOT UPDATED. Call createCallback with the corrected street.' };
+    }
+    const audit = await updateBookedPropertyAddress(decision.plan, { token: token.token });
+    await storeAddressAudit(audit);
+    return {
+      booked: true,
+      addressUpdated: true,
+      updatedAddress: audit.after.street1,
+      message: `I've updated the job address to ${[audit.after.street1, audit.after.street2].filter(Boolean).join(', ')}. ${CALLBACK_SPOKEN_MESSAGE}`,
+    };
+  } catch (error) {
+    console.error('[Receptionist] address correction failed:', error instanceof Error ? error.message : error);
+    return {
+      booked: false,
+      addressUpdated: false,
+      addressCorrectionRefused: 'client_mismatch',
+      message: 'NOT UPDATED. The property does not match this client. Call createCallback with the corrected street.',
+    };
+  }
 }
 
 async function insertOfficeBooking(row: {

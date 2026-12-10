@@ -26,6 +26,7 @@ import {
   withSpanishSpeakerFlag,
 } from './mike-call-fixes.ts';
 import { isCallerUrgent } from './caller-urgency.ts';
+import { LATE_TECH_HEADING } from './late-tech.ts';
 
 const PROMPT = `Hey, this is Mike with Southern California Well Service. Just a heads up, this call's recorded. What's going on with your well?
 Voice stays on the current assistant voice. Routing stays on the shop leg, then Mike.
@@ -139,7 +140,7 @@ test('booking confirms street and city even for an existing customer', () => {
   assert.equal(onFileNotEnough.ok, false);
 
   const confirmed = checkServiceAddressConfirmation(
-    { address: 'S Citrus Ave', city: 'Escondido', addressConfirmed: 'yes' },
+    { address: '100 S Citrus Ave', city: 'Escondido', addressConfirmed: 'yes' },
     [
       { role: 'bot', text: 'Just to confirm, the well is at S Citrus Ave in Escondido?' },
       { role: 'user', text: 'Yes, that is the one.' },
@@ -148,7 +149,7 @@ test('booking confirms street and city even for an existing customer', () => {
   assert.equal(confirmed.ok, true);
 
   const southSpelling = checkServiceAddressConfirmation(
-    { address: 'South Citrus Avenue', city: 'Escondido' },
+    { address: '100 South Citrus Avenue', city: 'Escondido' },
     [
       { role: 'bot', text: 'Just to confirm, the well is at S Citrus Ave in Escondido?' },
       { role: 'user', text: 'Yes.' },
@@ -180,7 +181,7 @@ test('booking confirms street and city even for an existing customer', () => {
   assert.equal(streetAbbrev.ok, true);
 
   const laterTown = checkServiceAddressConfirmation(
-    { address: 'S Citrus Ave', city: 'Escondido' },
+    { address: '100 S Citrus Ave', city: 'Escondido' },
     [
       { role: 'bot', text: 'Just to confirm, the well is at S Citrus Ave in Escondido?' },
       { role: 'user', text: 'Yes.' },
@@ -211,6 +212,8 @@ test('prompt patch leaves greeting, voice, and routing alone and stays idempoten
   assert.match(once, new RegExp(LOST_PRESSURE_HEADING.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.match(once, new RegExp(SPANISH_HEADING.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.match(once, new RegExp(ADDRESS_CONFIRM_HEADING.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(once, new RegExp(LATE_TECH_HEADING.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(once, /Do not guess or invent an ETA/);
   assert.equal(once.includes(SPANISH_ONLY_LINE), true);
   assert.match(once, /Hey, this is Mike with Southern California Well Service\. Just a heads up, this call's recorded\./);
   assert.match(once, /Routing stays on the shop leg, then Mike\./);

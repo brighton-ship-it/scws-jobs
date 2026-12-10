@@ -7,6 +7,7 @@
  * (see /api/cron/receptionist-alert-fallback) pages the office for an
  * emergency/callback if the end-of-call report never arrives.
  */
+import { callDashboardUrl } from '../phone-calls/missed-alert.ts';
 import { formatPhoneDisplay, joinUniqueTexts } from './office-callback.ts';
 import { isSameAsNoWaterEmergency } from './mike-call-fixes.ts';
 
@@ -269,7 +270,58 @@ export type CallEmailInput = {
   clientLine?: string | null;
   /** Service caller hung up with no booking and no callback. One extra line only. */
   autoFlagged?: boolean;
+  /** Twilio CallSid for the ops calls page. Urgent callbacks only. */
+  callSid?: string | null;
+  /** Vapi call id. Urgent callbacks only. */
+  vapiCallId?: string | null;
 };
+
+const TWILIO_CALL_SID = /^CA[0-9a-f]{32}$/i;
+
+function sidText(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return TWILIO_CALL_SID.test(trimmed) ? trimmed : null;
+}
+
+/**
+ * Recording fallback for a CallSid. The query is already limited to this caller
+ * from 10 minutes before the call to 2 minutes after. Use it only when that
+ * window has exactly one row. A repeat caller with two rows gets no CallSid.
+ */
+export function callSidFromRecordingFallback(rows: Array<{ call_sid?: string | null }> | null | undefined): string | null {
+  if (!rows || rows.length !== 1) return null;
+  return sidText(rows[0]?.call_sid);
+}
+
+/** Twilio CallSid on a Vapi call, when the provider id is a CallSid. */
+export function twilioCallSidFromVapi(call: unknown): string | null {
+  const record = call && typeof call === 'object' && !Array.isArray(call) ? call as Record<string, unknown> : null;
+  if (!record) return null;
+  const transport = record.transport && typeof record.transport === 'object' ? record.transport as Record<string, unknown> : null;
+  const details = record.phoneCallProviderDetails && typeof record.phoneCallProviderDetails === 'object'
+    ? record.phoneCallProviderDetails as Record<string, unknown>
+    : null;
+  const twilio = details?.twilio && typeof details.twilio === 'object' ? details.twilio as Record<string, unknown> : null;
+  return sidText(record.phoneCallProviderId)
+    || sidText(transport?.callSid)
+    || sidText(details?.callSid)
+    || sidText(twilio?.callSid)
+    || sidText(record.callSid);
+}
+
+/** Lines the hourly ops job uses to open the call and dedupe on CallSid. */
+export function urgentCallbackCallLines(input: { callSid?: string | null; vapiCallId?: string | null }): string[] {
+  const callSid = sidText(input.callSid);
+  const vapiCallId = (input.vapiCallId || '').trim();
+  const lines: string[] = [];
+  if (callSid) {
+    lines.push(`Call: ${callDashboardUrl(callSid)}`);
+    lines.push(`Twilio CallSid: ${callSid}`);
+  }
+  if (vapiCallId) lines.push(`Vapi call id: ${vapiCallId}`);
+  return lines;
+}
 
 export function buildCallEmail(input: CallEmailInput): { subject: string; text: string } {
   const { outcome } = input;
@@ -294,6 +346,9 @@ export function buildCallEmail(input: CallEmailInput): { subject: string; text: 
     `Issue: ${issue || 'Not given'}`,
     input.timeLabel ? `Call time: ${input.timeLabel}${input.durationLabel ? ` (${input.durationLabel})` : ''}` : null,
     input.urgent ? '⚠️ Caller sounded urgent.' : null,
+    ...(input.urgent && outcome.callback && !outcome.booked && !outcome.emergency
+      ? urgentCallbackCallLines({ callSid: input.callSid, vapiCallId: input.vapiCallId })
+      : []),
     outcome.booked ? `Jobber: ${outcome.jobberUrl || '(job created; link unavailable)'}` : null,
     '',
     'SUMMARY:',

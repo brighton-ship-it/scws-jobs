@@ -151,10 +151,16 @@ export function officeRequestFromTool(
   params: Record<string, unknown>,
   callPhone?: string,
 ): OfficeRequest {
-  const flagged = toolName === 'flagEmergency'
-    || flagParam(params, ['isEmergency', 'emergency', 'urgent']) === true;
   const phone = textParam(params, ['phone', 'callerPhone', 'customerPhone', 'phoneNumber'])
     || (callPhone || '').trim();
+  const reason = joinUniqueTexts([
+    textParam(params, ['reason', 'issue', 'description', 'notes', 'summary', 'problem']),
+    textParam(params, ['message']),
+    textParam(params, ['details']),
+  ]);
+  // flagEmergency stays an emergency even when the reason also asks for an ETA.
+  const flagged = toolName === 'flagEmergency'
+    || flagParam(params, ['isEmergency', 'emergency', 'urgent']) === true;
   return {
     kind: flagged ? 'emergency' : 'callback',
     name: textParam(params, ['name', 'callerName', 'customerName', 'customer_name', 'fullName']),
@@ -164,11 +170,7 @@ export function officeRequestFromTool(
     city: textParam(params, ['city', 'town']),
     // First matching reason field, plus message/details even when an earlier field matched.
     // Identical text is kept once so createCallback.message and flagEmergency.details are not dropped.
-    reason: joinUniqueTexts([
-      textParam(params, ['reason', 'issue', 'description', 'notes', 'summary', 'problem']),
-      textParam(params, ['message']),
-      textParam(params, ['details']),
-    ]),
+    reason,
     repeatCaller: flagParam(params, ['repeatCaller', 'repeat_caller', 'isRepeatCaller']),
   };
 }
@@ -184,6 +186,9 @@ export function alertSubject(request: OfficeRequest): string {
   if (request.kind === 'emergency') {
     const issue = (request.reason || 'emergency').replace(/\s+/g, ' ').slice(0, 80);
     return `🚨 Mike EMERGENCY: ${who} – ${issue}`;
+  }
+  if (/tech running late/i.test(request.reason)) {
+    return `URGENT Mike callback: ${who} – tech running late, needs ETA`;
   }
   return `📞 Mike callback: ${who}`;
 }
