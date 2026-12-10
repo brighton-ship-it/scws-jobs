@@ -21,6 +21,7 @@ import {
   depositPaymentProblem,
   inspectSavedLineTax,
   buildAttachNote,
+  buildPayment,
 } from './write-payloads.ts';
 
 const lines = [
@@ -233,6 +234,19 @@ test('a deposit payment is refused unless it is still the same amount in Undepos
   assert.match(depositPaymentProblem({ ...ready, LinkedTxn: [{ TxnType: 'Deposit' }] }, 393.4, '36') || '', /already linked/);
   assert.match(depositPaymentProblem({ ...ready, UnappliedAmt: 10 }, 393.4, '36') || '', /unapplied/);
   assert.match(depositPaymentProblem({ ...ready, TotalAmt: 100 }, 393.4, '36') || '', /amount changed/);
+});
+
+test('unappliedOnly creates a customer payment with no invoice lines in account 36', () => {
+  const plan = buildPayment({ customerId: '16472', totalAmt: 15200, txnDate: '2026-11-20', unappliedOnly: true });
+  assert.equal(plan.body?.Line, undefined);
+  assert.deepEqual(plan.body?.DepositToAccountRef, { value: '36' });
+  assert.deepEqual(plan.body?.CustomerRef, { value: '16472' });
+  assert.equal(plan.body?.TotalAmt, 15200);
+  assert.deepEqual(plan.changes, { unappliedOnly: true, customerId: '16472', totalAmt: 15200, depositToAccountId: '36' });
+  assert.throws(() => buildPayment({ customerId: '16472', totalAmt: 15200 }), /applications must be a non-empty array/);
+  assert.throws(() => buildPayment({ customerId: '16472', totalAmt: 15200, unappliedOnly: true, applications: [{ invoiceId: '1', amount: 15200 }] }), /cannot be combined/);
+  assert.throws(() => buildPayment({ totalAmt: 15200, unappliedOnly: true }), /customerId/);
+  assert.throws(() => buildPayment({ customerId: '16472', totalAmt: 15200, unappliedOnly: true, depositToAccountId: '29' }), /account 36/);
 });
 
 test('allowUnapplied matches payment 39649 only to the cent', () => {
