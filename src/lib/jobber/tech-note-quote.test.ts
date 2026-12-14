@@ -222,6 +222,37 @@ describe('createTechNoteQuote', () => {
     assert.equal(result.quote.id, 'quote-existing');
   });
 
+  it('fails closed when the county lookup finds no tax rate and does not create a draft', async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = String(init?.body || '');
+      bodies.push(body);
+      const q = (JSON.parse(body || '{}') as { query?: string }).query || '';
+      if (q.includes('JobsSearch') || q.includes('JobById')) {
+        return jsonResponse({ data: { jobs: { nodes: [ramonaJob] }, job: ramonaJob } });
+      }
+      if (q.includes('JobberTaxRates')) {
+        return jsonResponse({ data: { taxRates: { nodes: [{ id: 'orange-tax', name: 'Orange County' }] } } });
+      }
+      if (q.includes('mutation') && q.includes('QuoteCreate')) {
+        return jsonResponse({ errors: [{ message: 'quoteCreate must not be called' }] });
+      }
+      return jsonResponse({ data: {} });
+    };
+    await assert.rejects(
+      () =>
+        createTechNoteQuote(
+          {
+            jobNumber: 8801,
+            techNotes: 'pump already out of the well, set 2hp 10 gpm 300 ft 230 volt single phase',
+          },
+          { fetchImpl, token: 'test', env: {} }
+        ),
+      /requires taxRateId/
+    );
+    assert.ok(bodies.every((body) => !body.includes('QuoteCreate')));
+  });
+
   it('uses Goulds GS + CentriPro on a set-only replace; Anza stays CentriPro', async () => {
     const ramona = jobberFetch(ramonaJob);
     const ramonaResult = await createTechNoteQuote(

@@ -256,7 +256,7 @@ describe('invoice write builders', () => {
       subject: 'Job 8801',
       message: 'Thanks for choosing Southern California Well Service!',
       lineItems: lines,
-      noTax: true,
+      taxRateId: 'sd-tax',
     });
     assert.deepEqual(input.lineItems, [
       {
@@ -350,6 +350,11 @@ describe('editInvoice', () => {
       const body = String(init?.body || '');
       bodies.push(body);
       const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('taxRates')) {
+        return jsonResponse({
+          data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 }] } },
+        });
+      }
       if (query.includes('mutation') && query.includes('invoiceEdit')) {
         return jsonResponse({
           data: {
@@ -713,6 +718,72 @@ describe('createInvoiceDraftFromJob', () => {
     assert.deepEqual(creates[1].tax, { taxCalculationMethod: 'EXCLUSIVE', taxRateId: 'riverside-tax' });
     assert.equal('issuedDate' in creates[1], false);
     assert.equal('taxRateId' in creates[1], false);
+  });
+
+  it('refuses noTax when a passed line is taxable and does not call Jobber', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    await assert.rejects(
+      () =>
+        createInvoiceDraftFromJob(
+          {
+            jobId: JOB_ID,
+            message: 'Thanks for having us out.',
+            noTax: true,
+            lineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }],
+          },
+          { fetchImpl, token: 'test' }
+        ),
+      /cannot use noTax when a line is taxable \(Pump\)/
+    );
+    assert.equal(calls, 0);
+  });
+
+  it('refuses noTax when a copied job line is taxable and does not call invoiceCreate', async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = String(init?.body || '');
+      bodies.push(body);
+      const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('McpJobLinesForInvoice')) {
+        return jsonResponse({
+          data: {
+            job: {
+              id: JOB_ID,
+              lineItems: { nodes: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }] },
+            },
+          },
+        });
+      }
+      if (query.includes('job(id:') || query.includes('McpJobById')) {
+        return jsonResponse({
+          data: {
+            job: {
+              id: JOB_ID,
+              jobNumber: 8801,
+              title: 'Pull pump',
+              jobStatus: 'active',
+              client: { id: 'client-1', name: 'Pat', firstName: 'Pat' },
+              property: { id: 'prop-1', address: { city: 'Ramona' } },
+              noteAttachments: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+            },
+          },
+        });
+      }
+      return jsonResponse({ errors: [{ message: 'invoiceCreate must not be called' }] });
+    };
+    await assert.rejects(
+      () =>
+        createInvoiceDraftFromJob(
+          { jobId: JOB_ID, message: 'Thanks for having us out.', noTax: true },
+          { fetchImpl, token: 'test' }
+        ),
+      /cannot use noTax when a line is taxable \(Pump\)/
+    );
+    assert.ok(bodies.every((body) => !body.includes('invoiceCreate')));
   });
 
   it('refuses a create with no tax choice and does not call Jobber', async () => {

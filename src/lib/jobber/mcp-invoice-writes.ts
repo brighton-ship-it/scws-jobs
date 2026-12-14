@@ -69,6 +69,7 @@ import { getInvoice, type JobberInvoiceSummary } from './mcp-invoices.ts';
 import { getJob } from './mcp-jobs.ts';
 import {
   assertDraftTaxChoice,
+  assertNoTaxLinesAreUntaxed,
   assertTaxRateExists,
   defaultClientHubPayment,
   type JobberDeps,
@@ -289,6 +290,7 @@ export function buildUnsentInvoiceCreateInput(input: {
     throw new Error('message is required (customer-facing client message on the invoice)');
   }
   const taxRateId = assertDraftTaxChoice(input, 'invoice');
+  if (input.noTax === true) assertNoTaxLinesAreUntaxed(input.lineItems, 'invoice');
   const method = input.taxCalculationMethod || 'EXCLUSIVE';
   if (!INVOICE_TAX_METHODS.includes(method)) {
     throw new Error('taxCalculationMethod must be EXCLUSIVE or INCLUSIVE');
@@ -478,6 +480,7 @@ export async function editInvoice(
     deps
   );
   assertInvoiceEditKeepsDraft(existing, input);
+  if (input.taxRateId?.trim()) await assertTaxRateExists(input.taxRateId, deps);
   const edited = await graphql(INVOICE_EDIT, { invoiceId: existing.id, input: attributes }, deps);
   assertNoJobberErrors(edited, 'invoiceEdit');
   const payload = edited.data?.invoiceEdit;
@@ -534,6 +537,9 @@ export async function createInvoiceDraftFromJob(
   omittedPaymentFields: InvoiceCreatePaymentField[];
 }> {
   const taxRateId = assertDraftTaxChoice(input, 'invoice');
+  if (input.noTax === true && input.lineItems?.length) {
+    assertNoTaxLinesAreUntaxed(input.lineItems, 'invoice');
+  }
   if (taxRateId) await assertTaxRateExists(taxRateId, deps);
   const job = await getJob({ jobId: input.jobId, jobNumber: input.jobNumber }, deps);
   const clientId = job.client?.id?.trim();
@@ -542,6 +548,7 @@ export async function createInvoiceDraftFromJob(
   if (!lineItems.length) {
     throw new Error('Pass lineItems. This job has no line items the API can copy onto an invoice.');
   }
+  if (input.noTax === true) assertNoTaxLinesAreUntaxed(lineItems, 'invoice');
   const subject =
     input.subject?.trim() ||
     (job.title?.trim() ? job.title.trim() : '') ||

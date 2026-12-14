@@ -8,12 +8,14 @@
  * defaults to true; taskEdit and taskDelete are not called), notes, tax
  * rates, and catalog cost reads plus a one-product price/cost/visibility
  * edit. Nothing sends, emails, or texts a client. jobComplete does not
- * exist. Products are not deleted. Per-invoice card / ACH / partial payment
- * toggles are not in Jobber's API.
+ * exist. Products are not deleted. Per-invoice card, ACH, and partial payment
+ * toggles are set on invoice create and stay off the send path.
  */
 
 import { mentionsGpFlag } from '../jobber/gross-profit.ts';
 import {
+  assertDraftTaxChoice,
+  assertNoTaxLinesAreUntaxed,
   createUnsentQuote,
   findBrightonSalespersonId,
   summarizeJobberSalesperson,
@@ -89,7 +91,7 @@ import { isQboWriteTool } from '../quickbooks/write-payloads.ts';
 import { callQboWriteTool, QBO_WRITE_MCP_TOOLS } from './qbo-write-tools.ts';
 
 export const JOBBER_MCP_SERVER_NAME = 'scws-jobber';
-export const JOBBER_MCP_SERVER_VERSION = '1.18.1';
+export const JOBBER_MCP_SERVER_VERSION = '1.18.2';
 
 export const FORBIDDEN_JOBBER_MCP_TOOLS = [
   'send_quote',
@@ -143,7 +145,7 @@ export const FORBIDDEN_JOBBER_MCP_TOOLS = [
 export const JOBBER_MCP_INSTRUCTIONS = [
   'Shared SCWS Jobber gateway. Quote and invoice creates stay unsent. close_job marks a job closed. cancel_job, cancel_visit, and reschedule_visit are guarded (explicit ids, reason, refuse invoiced/paid/completed unless force, dryRun, audit log). create_client, create_property, edit_property, create_request, create_job, create_visit, create_note, and create_task write records. create_task and edit_property dryRun default to true. edit_property calls propertyEdit for the address only and cannot set a primary property. Nothing emails, texts, or notifies a client.',
   'Never send, approve, or convert quotes. delete_quote_draft removes an unsent draft only, via quoteDelete or via quoteArchive when quoteDelete is not in the schema, and refuses sent, approved, converted, and archived quotes. Never send or mark an invoice sent. Never call jobComplete (removed). Never collect a payment. Never touch payroll. Never turn on a notify, reminder, or booking-confirmation flag.',
-  'create_invoice_draft requires taxRateId from list_tax_rates, or noTax: true for a genuinely untaxed draft. It refuses before calling Jobber when neither is set, so it cannot save a silent $0-tax draft. taxRateId is sent as tax.taxRateId. allowCardPayments, allowAchPayments, and allowPartialPayments default to true; pass false to turn one off. issuedDate is omitted. edit_invoice refuses tax and those payment settings while issuedDate is empty. A message-only edit stays a draft. create_quote_draft has the same tax choice and defaults card and ACH to true. Quotes have no partial-payment field. Invoice line items cannot be edited. Never send, mark sent, record, or collect a payment.',
+  'create_invoice_draft requires taxRateId from list_tax_rates, or noTax: true for a genuinely untaxed draft. noTax is refused when any line is taxable, including lines copied from the job. It refuses before invoiceCreate, so it cannot understate tax. taxRateId is sent as tax.taxRateId and is checked against the tax rate list. allowCardPayments, allowAchPayments, and allowPartialPayments default to true; pass false to turn one off. issuedDate is omitted. edit_invoice refuses tax and those payment settings while issuedDate is empty, and checks taxRateId against the tax rate list before invoiceEdit. A message-only edit stays a draft. create_quote_draft has the same tax choice and defaults card and ACH to true. update_quote_draft checks taxRateId the same way and refuses marking a taxable line non-taxable unless noTax is true. Quotes have no partial-payment field. Invoice line items cannot be edited. Never send, mark sent, record, or collect a payment.',
   'Customer-facing title/message must not include GP FLAG math.',
   'create_client refuses when the same email or full name already exists unless force=true. Look up an existing client before creating a draft.',
   'list_users returns team member ids. Pass those ids as assigneeIds. Assessment and visit times are America/Los_Angeles.',
@@ -448,7 +450,7 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'create_quote_draft',
     description:
-      'Create an UNSENT Jobber quote draft. Never sends to the customer. Requires an existing clientId and a propertyId (or a client with exactly one property). Requires taxRateId from list_tax_rates, or noTax: true for a genuinely untaxed draft (labor-only, or drilling footage plus mobilization). Refuses before quoteCreate when neither is set. taxRateId is QuoteCreateAttributes.taxRateId (top-level, not nested) and must be an id from list_tax_rates. allowCardPayments and allowAchPayments default to true; pass false to turn one off. Quotes have no partial-payment field. Line taxable is sent. Nothing is emailed or texted.',
+      'Create an UNSENT Jobber quote draft. Never sends to the customer. Requires an existing clientId and a propertyId (or a client with exactly one property). Requires taxRateId from list_tax_rates, or noTax: true for a genuinely untaxed draft (labor-only, or drilling footage plus mobilization). Refuses before quoteCreate when neither is set, and refuses noTax when any line is taxable. taxRateId is QuoteCreateAttributes.taxRateId (top-level, not nested) and must be an id from list_tax_rates. allowCardPayments and allowAchPayments default to true; pass false to turn one off. Quotes have no partial-payment field. Line taxable is sent. Nothing is emailed or texted.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -471,7 +473,7 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
         noTax: {
           type: 'boolean',
           description:
-            'Explicitly create an untaxed draft (labor-only, or drilling footage plus mobilization). Required when taxRateId is omitted. Cannot be combined with taxRateId.',
+            'Explicitly create an untaxed draft (labor-only, or drilling footage plus mobilization). Required when taxRateId is omitted. Refused when any line is taxable. Cannot be combined with taxRateId.',
         },
         allowCardPayments: {
           type: 'boolean',
@@ -495,7 +497,7 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'update_quote_draft',
     description:
-      'Update an UNSENT draft quote: title, message, salesperson, add line items, edit existing line items, and/or delete line items. Refuses sent, approved, converted, and any non-draft quote. Never sends the quote. salespersonId is sent on quoteEdit; the tool re-reads the quote and errors if Jobber did not change the salesperson. Line edits use quoteEditLineItems (lineItemId plus only the fields you pass). Deletes use quoteDeleteLineItems and refuse to remove every line.',
+      'Update an UNSENT draft quote: title, message, salesperson, add line items, edit existing line items, and/or delete line items. Refuses sent, approved, converted, and any non-draft quote. Never sends the quote. taxRateId is checked against list_tax_rates before quoteEdit. Marking a taxable line non-taxable requires noTax: true. salespersonId is sent on quoteEdit; the tool re-reads the quote and errors if Jobber did not change the salesperson. Line edits use quoteEditLineItems (lineItemId plus only the fields you pass). Deletes use quoteDeleteLineItems and refuse to remove every line.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -506,7 +508,13 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
         message: { type: 'string' },
         taxRateId: {
           type: 'string',
-          description: 'Jobber tax rate id from list_tax_rates. Refuses if the quote was already sent.',
+          description:
+            'Jobber tax rate id from list_tax_rates. Checked against the tax rate list before quoteEdit. Refuses if the quote was already sent.',
+        },
+        noTax: {
+          type: 'boolean',
+          description:
+            'Required to mark a taxable line non-taxable (taxable: false on updateLineItems). Does not remove the quote tax rate by itself.',
         },
         allowCardPayments: {
           type: 'boolean',
@@ -688,7 +696,7 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'edit_invoice',
     description:
-      'Edit an existing Jobber invoice via invoiceEdit. Sets optional message (client-facing body). taxRateId and Client Hub settings allowCardPayments, allowAchPayments, and allowPartialPayments are applied only when the invoice already has an issuedDate. On an unissued draft those fields are refused: invoiceEdit of tax or payment settings has set issuedDate and moved drafts to awaiting_payment. Set them on create_invoice_draft instead. A message-only edit stays a draft. addLineItems, updateLineItems, and removeLineItemIds are rejected. Does not send, email, text, mark sent, record, or collect a payment.',
+      'Edit an existing Jobber invoice via invoiceEdit. Sets optional message (client-facing body). taxRateId and Client Hub settings allowCardPayments, allowAchPayments, and allowPartialPayments are applied only when the invoice already has an issuedDate. taxRateId is checked against list_tax_rates before invoiceEdit. On an unissued draft those fields are refused: invoiceEdit of tax or payment settings has set issuedDate and moved drafts to awaiting_payment. Set them on create_invoice_draft instead. A message-only edit stays a draft. Invoice line items cannot be edited, so a line cannot be marked non-taxable here. addLineItems, updateLineItems, and removeLineItemIds are rejected. Does not send, email, text, mark sent, record, or collect a payment.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -774,7 +782,7 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
         noTax: {
           type: 'boolean',
           description:
-            'Explicitly create an untaxed draft (labor-only, or drilling footage plus mobilization). Required when taxRateId is omitted. Cannot be combined with taxRateId.',
+            'Explicitly create an untaxed draft (labor-only, or drilling footage plus mobilization). Required when taxRateId is omitted. Refused when any line is taxable, including lines copied from the job. Cannot be combined with taxRateId.',
         },
         allowCardPayments: {
           type: 'boolean',
@@ -1598,6 +1606,11 @@ export async function callJobberMcpTool(
         if (mentionsGpFlag(title)) {
           throw new Error('Quote title must not contain GP FLAG math');
         }
+        const lineItems = parseLineItems(args.lineItems, 'lineItems');
+        const noTax = optionalBoolean(args, 'noTax');
+        const taxRateId = optionalString(args, 'taxRateId');
+        assertDraftTaxChoice({ taxRateId, noTax }, 'quote');
+        if (noTax === true) assertNoTaxLinesAreUntaxed(lineItems, 'quote');
         const clientId = requiredString(args, 'clientId');
         let propertyId = optionalString(args, 'propertyId');
         if (!propertyId) {
@@ -1613,11 +1626,11 @@ export async function callJobberMcpTool(
             title,
             message,
             salespersonId,
-            taxRateId: optionalString(args, 'taxRateId'),
-            noTax: optionalBoolean(args, 'noTax'),
+            taxRateId,
+            noTax,
             allowCardPayments: optionalBoolean(args, 'allowCardPayments'),
             allowAchPayments: optionalBoolean(args, 'allowAchPayments'),
-            lineItems: parseLineItems(args.lineItems, 'lineItems'),
+            lineItems,
             internalNote: optionalString(args, 'internalNote'),
           },
           deps
@@ -1651,6 +1664,7 @@ export async function callJobberMcpTool(
             salespersonId: optionalString(args, 'salespersonId'),
             allowCardPayments: optionalBoolean(args, 'allowCardPayments'),
             allowAchPayments: optionalBoolean(args, 'allowAchPayments'),
+            noTax: optionalBoolean(args, 'noTax'),
             addLineItems,
             updateLineItems,
             removeLineItemIds,

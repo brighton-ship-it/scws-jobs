@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   assertDraftQuoteLineEdits,
   assertQuoteIsDraftUnsent,
+  assertQuoteTaxLineFlips,
   assertQuoteUnchangedExceptSalesperson,
   buildDraftQuoteEditAttributes,
   buildSalespersonOnlyEditAttributes,
@@ -531,6 +532,19 @@ describe('draft quote line edits', () => {
     assert.deepEqual(deleteBody.variables?.lineItemIds, ['li-1']);
     assert.ok(bodies.every((body) => !quoteEditUsedForbiddenFields(body)));
     assert.equal(bodies.some((body) => body.includes('saveToProductsAndServices') && body.includes('quoteEditLineItems')), false);
+  });
+
+  it('refuses marking a taxable line non-taxable unless noTax is set', () => {
+    assert.throws(
+      () => assertQuoteTaxLineFlips(DRAFT_LINES.lineItems.nodes, [{ lineItemId: 'li-1', taxable: false }], false),
+      /cannot mark a taxable line non-taxable/
+    );
+    assert.doesNotThrow(() =>
+      assertQuoteTaxLineFlips(DRAFT_LINES.lineItems.nodes, [{ lineItemId: 'li-2', taxable: false }], false)
+    );
+    assert.doesNotThrow(() =>
+      assertQuoteTaxLineFlips(DRAFT_LINES.lineItems.nodes, [{ lineItemId: 'li-1', taxable: false }], true)
+    );
   });
 
   it('refuses line edits on a sent quote before any line mutation', async () => {

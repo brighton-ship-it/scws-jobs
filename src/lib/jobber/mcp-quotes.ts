@@ -22,6 +22,7 @@ import { assertNoClientNotification, assertWriteDoesNotDeliver } from './mcp-not
 import { searchJobberProducts, type ProductSearchResult } from './products.ts';
 import {
   assertQuoteSalespersonApplied,
+  assertTaxRateExists,
   assertUnsentQuoteAttributes,
   jobberSalespersonId,
   searchClients,
@@ -473,6 +474,32 @@ export function parseQuoteLineEdits(value: unknown): QuoteLineItemEdit[] {
   });
 }
 
+/**
+ * Setting taxable: false on a line that is not already non-taxable drops tax.
+ * noTax must be explicit. Checked before quoteEdit or line mutations.
+ */
+export function assertQuoteTaxLineFlips(
+  lines: Array<{ id?: string | null; name?: string | null; taxable?: boolean | null } | null | undefined>,
+  updates: Array<{ lineItemId: string; taxable?: boolean; name?: string }>,
+  noTax: boolean
+): void {
+  if (noTax) return;
+  const flips = updates.filter((update) => update.taxable === false).filter((update) => {
+    const line = lines.find((item) => item?.id === update.lineItemId);
+    return line?.taxable !== false;
+  });
+  if (!flips.length) return;
+  const names = flips
+    .map((update) => {
+      const line = lines.find((item) => item?.id === update.lineItemId);
+      return line?.name?.trim() || update.name?.trim() || update.lineItemId;
+    })
+    .join(', ');
+  throw new Error(
+    `update_quote_draft cannot mark a taxable line non-taxable without noTax: true (${names}). Nothing was changed.`
+  );
+}
+
 export function buildDraftQuoteEditAttributes(input: {
   title?: string | null;
   message?: string | null;
@@ -753,6 +780,7 @@ export async function updateUnsentQuoteDraft(
     salespersonId?: string | null;
     allowCardPayments?: boolean | null;
     allowAchPayments?: boolean | null;
+    noTax?: boolean | null;
     addLineItems?: QuoteLineDraft[];
     updateLineItems?: QuoteLineItemEdit[];
     removeLineItemIds?: string[];
@@ -774,6 +802,8 @@ export async function updateUnsentQuoteDraft(
       addCount: input.addLineItems?.length || 0,
     });
   }
+  if (input.taxRateId?.trim()) await assertTaxRateExists(input.taxRateId, deps);
+  assertQuoteTaxLineFlips(existing.lineItems?.nodes || [], updates, input.noTax === true);
 
   const attributes = buildDraftQuoteEditAttributes(input);
   if (Object.keys(attributes).length) {

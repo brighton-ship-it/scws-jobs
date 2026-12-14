@@ -87,7 +87,7 @@ describe('JOBBER_MCP_TOOLS', () => {
     assert.ok(names.includes('create_products'));
     assert.ok(names.includes('list_products'));
     assert.equal(names.includes('delete_product'), false);
-    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.18.1');
+    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.18.2');
     for (const qboWrite of [
       'qbo_journal_entry',
       'qbo_deposit',
@@ -791,6 +791,12 @@ describe('callJobberMcpTool', () => {
           ? jsonResponse({ data: { users: { nodes: [{ id: 'brighton-1', name: 'Brighton' }] } } })
           : null,
       (query) =>
+        query.includes('JobberTaxRates')
+          ? jsonResponse({
+              data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 }] } },
+            })
+          : null,
+      (query) =>
         query.includes('QuoteCreate') && query.includes('mutation')
           ? jsonResponse({
               data: {
@@ -816,7 +822,7 @@ describe('callJobberMcpTool', () => {
         propertyId: 'prop-1',
         title: 'Pump options',
         message: 'Choose a pump.',
-        noTax: true,
+        taxRateId: 'sd-tax',
         lineItems: [
           {
             name: 'Goulds 25GBC',
@@ -900,6 +906,29 @@ describe('callJobberMcpTool', () => {
     assert.equal(body.quote.lineItems[0]?.optional, true);
     assert.equal(body.quote.lineItems[0]?.recommended, false);
     assert.deepEqual(body.quote.salesperson, { id: 'brighton-1', name: 'Brighton Scala' });
+  });
+
+  it('refuses noTax when a quote line is taxable and does not call quoteCreate', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    const result = await callJobberMcpTool(
+      'create_quote_draft',
+      {
+        clientId: 'client-1',
+        propertyId: 'prop-1',
+        title: 'Pump options',
+        message: 'Choose a pump.',
+        noTax: true,
+        lineItems: [{ name: 'Goulds 25GBC', quantity: 1, unitPrice: 899, taxable: true }],
+      },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /cannot use noTax when a line is taxable \(Goulds 25GBC\)/);
+    assert.equal(calls, 0);
   });
 
   it('defaults salesperson to the known Brighton id when the user lookup errors', async () => {
@@ -1469,6 +1498,11 @@ describe('callJobberMcpTool', () => {
       const body = String(init?.body || '');
       bodies.push(body);
       const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('taxRates')) {
+        return jsonResponse({
+          data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 }] } },
+        });
+      }
       if (query.includes('invoiceEdit')) {
         return jsonResponse({
           data: {
