@@ -91,7 +91,7 @@ import { isQboWriteTool } from '../quickbooks/write-payloads.ts';
 import { callQboWriteTool, QBO_WRITE_MCP_TOOLS } from './qbo-write-tools.ts';
 
 export const JOBBER_MCP_SERVER_NAME = 'scws-jobber';
-export const JOBBER_MCP_SERVER_VERSION = '1.18.3';
+export const JOBBER_MCP_SERVER_VERSION = '1.18.4';
 
 export const FORBIDDEN_JOBBER_MCP_TOOLS = [
   'send_quote',
@@ -497,7 +497,7 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'update_quote_draft',
     description:
-      'Update an UNSENT draft quote: title, message, salesperson, add line items, edit existing line items, and/or delete line items. Refuses sent, approved, converted, and any non-draft quote. Never sends the quote. taxRateId is checked against list_tax_rates before quoteEdit. noTax is allowed only when the quote would have no tax rate and no taxable lines; a taxable-to-non-taxable flip while a rate remains is refused before quoteEdit. taxRateId and noTax together are refused before any Jobber call. salespersonId is sent on quoteEdit; the tool re-reads the quote and errors if Jobber did not change the salesperson. Line edits use quoteEditLineItems (lineItemId plus only the fields you pass). Deletes use quoteDeleteLineItems and refuse to remove every line.',
+      'Update an UNSENT draft quote: title, message, salesperson, add line items, edit existing line items, and/or delete line items. Refuses sent, approved, converted, and any non-draft quote. Never sends the quote. taxRateId is checked against list_tax_rates before quoteEdit. noTax is allowed only when the quote would have no tax rate and no taxable lines. Adding a taxable line or marking a line taxable on a quote with no rate is refused unless taxRateId is passed in the same call. A taxable-to-non-taxable flip while a rate remains is refused before quoteEdit. Every quote line is read before that check. taxRateId and noTax together are refused before any Jobber call. salespersonId is sent on quoteEdit; the tool re-reads the quote and errors if Jobber did not change the salesperson. Line edits use quoteEditLineItems (lineItemId plus only the fields you pass). Deletes use quoteDeleteLineItems and refuse to remove every line.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

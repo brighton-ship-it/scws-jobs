@@ -87,8 +87,22 @@ const QUOTE_FIELDS = `
     id
     address { street1 street2 city province postalCode }
   }
-  lineItems(first: 80) {
+  lineItems(first: 50) {
     nodes { id name description quantity unitPrice taxable optional recommended }
+    pageInfo { hasNextPage endCursor }
+  }
+`;
+
+const QUOTE_LINE_PAGE = 50;
+
+const QUOTE_LINES_PAGE = `
+  query McpQuoteLinesPage($id: EncodedId!, $after: String) {
+    quote(id: $id) {
+      lineItems(first: ${QUOTE_LINE_PAGE}, after: $after) {
+        nodes { id name description quantity unitPrice taxable optional recommended }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
   }
 `;
 
@@ -307,7 +321,10 @@ export type JobberQuoteDetail = JobberQuoteSummary & {
   } | null;
   property?: { id?: string | null; address?: JobberAddress | null } | null;
   taxRate?: { id?: string | null; name?: string | null } | null;
-  lineItems?: { nodes?: Array<JobberQuoteLine | null> | null } | null;
+  lineItems?: {
+    nodes?: Array<JobberQuoteLine | null> | null;
+    pageInfo?: { hasNextPage?: boolean | null; endCursor?: string | null } | null;
+  } | null;
 };
 
 function graphql(query: string, variables: Record<string, unknown>, deps?: JobberDeps) {
@@ -506,13 +523,13 @@ export function assertQuoteUpdateTax(
   const updates = input.updateLineItems || [];
   const removed = new Set(input.removeLineItemIds || []);
   const lines = quote.lineItems?.nodes || [];
-  const flips = updates.filter((update) => update.taxable === false).filter((update) => {
+  const flipsOff = updates.filter((update) => update.taxable === false).filter((update) => {
     const line = lines.find((item) => item?.id === update.lineItemId);
     return line?.taxable !== false;
   });
-  if (!noTax) {
-    if (!flips.length) return;
-    const names = flips
+  const resultingRate = noTax ? quote.taxRate?.id?.trim() || '' : taxRateId || quote.taxRate?.id?.trim() || '';
+  if (!noTax && flipsOff.length && resultingRate) {
+    const names = flipsOff
       .map((update) => {
         const line = lines.find((item) => item?.id === update.lineItemId);
         return line?.name?.trim() || update.name?.trim() || update.lineItemId;
@@ -522,7 +539,30 @@ export function assertQuoteUpdateTax(
       `update_quote_draft cannot mark a taxable line non-taxable (${names}) while the quote keeps a tax rate. Nothing was changed.`
     );
   }
-  const resultingRate = taxRateId || quote.taxRate?.id?.trim() || '';
+  if (!noTax) {
+    const byId = new Map(updates.map((update) => [update.lineItemId, update]));
+    const remaining: Array<{ name?: string | null; taxable?: boolean | null }> = [];
+    for (const line of lines) {
+      if (!line?.id || removed.has(line.id)) continue;
+      const update = byId.get(line.id);
+      remaining.push({
+        name: update?.name || line.name,
+        taxable: update && typeof update.taxable === 'boolean' ? update.taxable : line.taxable,
+      });
+    }
+    for (const added of input.addLineItems || []) remaining.push(added);
+    if (!resultingRate) {
+      const taxableNames = remaining
+        .filter((line) => line.taxable !== false)
+        .map((line) => line.name?.trim() || 'unnamed line');
+      if (taxableNames.length) {
+        throw new Error(
+          `update_quote_draft cannot leave a taxable line (${taxableNames.slice(0, 5).join(', ')}) on a quote with no tax rate. Pass taxRateId from list_tax_rates. Nothing was changed.`
+        );
+      }
+    }
+    return;
+  }
   const byId = new Map(updates.map((update) => [update.lineItemId, update]));
   const remaining: Array<{ name?: string | null; taxable?: boolean | null }> = [];
   for (const line of lines) {
@@ -602,6 +642,47 @@ export async function getQuoteById(id: string, deps?: JobberDeps): Promise<Jobbe
   const quote = result.data?.quote as JobberQuoteDetail | undefined;
   if (!quote?.id) throw new Error(`Jobber quote ${quoteId} not found`);
   return quote;
+}
+
+const QUOTE_LINE_READ_FAILED =
+  'update_quote_draft could not read every quote line. Nothing was changed.';
+
+/** Every line, not just the first page. Refuses if a later page cannot be read. */
+export async function loadAllQuoteLines(quote: JobberQuoteDetail, deps?: JobberDeps): Promise<JobberQuoteLine[]> {
+  const nodes: JobberQuoteLine[] = [];
+  const seen = new Set<string>();
+  const add = (page: Array<JobberQuoteLine | null> | null | undefined) => {
+    for (const node of page || []) {
+      if (!node) continue;
+      if (node.id && seen.has(node.id)) continue;
+      if (node.id) seen.add(node.id);
+      nodes.push(node);
+    }
+  };
+  add(quote.lineItems?.nodes);
+  let pageInfo = quote.lineItems?.pageInfo;
+  const firstCount = (quote.lineItems?.nodes || []).length;
+  if (!pageInfo) {
+    if (firstCount >= QUOTE_LINE_PAGE) throw new Error(QUOTE_LINE_READ_FAILED);
+    return nodes;
+  }
+  let guard = 0;
+  while (pageInfo?.hasNextPage) {
+    if (guard >= 40) throw new Error(QUOTE_LINE_READ_FAILED);
+    guard += 1;
+    const after = pageInfo.endCursor?.trim();
+    if (!after) throw new Error(QUOTE_LINE_READ_FAILED);
+    const result = await graphql(QUOTE_LINES_PAGE, { id: quote.id, after }, deps);
+    if (result.errors?.length || !result.data?.quote?.lineItems) throw new Error(QUOTE_LINE_READ_FAILED);
+    const connection = result.data.quote.lineItems as {
+      nodes?: Array<JobberQuoteLine | null> | null;
+      pageInfo?: { hasNextPage?: boolean | null; endCursor?: string | null } | null;
+    };
+    add(connection.nodes);
+    pageInfo = connection.pageInfo;
+    if (!pageInfo) throw new Error(QUOTE_LINE_READ_FAILED);
+  }
+  return nodes;
 }
 
 function quoteMatchesNeedle(quote: JobberQuoteDetail, needle: string): boolean {
@@ -846,6 +927,8 @@ export async function updateUnsentQuoteDraft(
 
   const existing = await getQuoteById(quoteId, deps);
   assertQuoteIsDraftUnsent(existing);
+  const allLines = await loadAllQuoteLines(existing, deps);
+  existing.lineItems = { nodes: allLines, pageInfo: { hasNextPage: false, endCursor: null } };
 
   const updates = input.updateLineItems?.length ? input.updateLineItems : [];
   const removes = input.removeLineItemIds?.length ? [...new Set(input.removeLineItemIds)] : [];

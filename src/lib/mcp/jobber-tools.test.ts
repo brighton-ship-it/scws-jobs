@@ -87,7 +87,7 @@ describe('JOBBER_MCP_TOOLS', () => {
     assert.ok(names.includes('create_products'));
     assert.ok(names.includes('list_products'));
     assert.equal(names.includes('delete_product'), false);
-    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.18.3');
+    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.18.4');
     for (const qboWrite of [
       'qbo_journal_entry',
       'qbo_deposit',
