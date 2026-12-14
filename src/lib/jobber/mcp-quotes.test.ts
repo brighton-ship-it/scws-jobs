@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   assertDraftQuoteLineEdits,
   assertQuoteIsDraftUnsent,
-  assertQuoteTaxLineFlips,
+  assertQuoteUpdateTax,
   assertQuoteUnchangedExceptSalesperson,
   buildDraftQuoteEditAttributes,
   buildSalespersonOnlyEditAttributes,
@@ -534,17 +534,88 @@ describe('draft quote line edits', () => {
     assert.equal(bodies.some((body) => body.includes('saveToProductsAndServices') && body.includes('quoteEditLineItems')), false);
   });
 
-  it('refuses marking a taxable line non-taxable unless noTax is set', () => {
+  it('refuses marking a taxable line non-taxable unless the quote would have no rate and no taxable lines', () => {
+    const rated = { ...DRAFT_LINES, taxRate: { id: 'sd-tax' } };
     assert.throws(
-      () => assertQuoteTaxLineFlips(DRAFT_LINES.lineItems.nodes, [{ lineItemId: 'li-1', taxable: false }], false),
+      () => assertQuoteUpdateTax(DRAFT_LINES, { updateLineItems: [{ lineItemId: 'li-1', taxable: false }] }),
       /cannot mark a taxable line non-taxable/
     );
     assert.doesNotThrow(() =>
-      assertQuoteTaxLineFlips(DRAFT_LINES.lineItems.nodes, [{ lineItemId: 'li-2', taxable: false }], false)
+      assertQuoteUpdateTax(DRAFT_LINES, { updateLineItems: [{ lineItemId: 'li-2', taxable: false }] })
+    );
+    assert.throws(
+      () =>
+        assertQuoteUpdateTax(rated, {
+          noTax: true,
+          updateLineItems: [{ lineItemId: 'li-1', taxable: false }],
+        }),
+      /still has a tax rate/
     );
     assert.doesNotThrow(() =>
-      assertQuoteTaxLineFlips(DRAFT_LINES.lineItems.nodes, [{ lineItemId: 'li-1', taxable: false }], true)
+      assertQuoteUpdateTax(DRAFT_LINES, {
+        noTax: true,
+        updateLineItems: [{ lineItemId: 'li-1', taxable: false }],
+      })
     );
+  });
+
+  it('refuses a taxable-to-non-taxable flip through update_quote_draft, with or without noTax while a rate is set', async () => {
+    const rated = { ...DRAFT_LINES, taxRate: { id: 'sd-tax', name: 'San Diego' } };
+    for (const noTax of [false, true]) {
+      const bodies: string[] = [];
+      const fetchImpl: typeof fetch = async (_url, init) => {
+        bodies.push(String(init?.body || ''));
+        return jsonResponse({ data: { quote: rated, taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego' }] } } });
+      };
+      await assert.rejects(
+        () =>
+          updateUnsentQuoteDraft(
+            {
+              quoteId: 'quote-1',
+              noTax: noTax || undefined,
+              updateLineItems: [{ lineItemId: 'li-1', taxable: false }],
+            },
+            { fetchImpl, token: 'test' }
+          ),
+        noTax ? /cannot use noTax/ : /cannot mark a taxable line non-taxable/
+      );
+      assert.equal(bodies.some((body) => body.includes('quoteEditLineItems')), false);
+      assert.equal(bodies.some((body) => body.includes('quoteEdit')), false);
+    }
+  });
+
+  it('refuses an unknown taxRateId on update_quote_draft before quoteEdit', async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      bodies.push(String(init?.body || ''));
+      const query = (JSON.parse(String(init?.body || '{}')) as { query?: string }).query || '';
+      if (query.includes('taxRates')) {
+        return jsonResponse({ data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego' }] } } });
+      }
+      return jsonResponse({ data: { quote: DRAFT_LINES } });
+    };
+    await assert.rejects(
+      () => updateUnsentQuoteDraft({ quoteId: 'quote-1', taxRateId: 'missing-rate' }, { fetchImpl, token: 'test' }),
+      /not in the Jobber tax rate list/
+    );
+    assert.equal(bodies.some((body) => body.includes('quoteEdit')), false);
+  });
+
+  it('refuses taxRateId and noTax together on update_quote_draft before any Jobber call', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    await assert.rejects(
+      () =>
+        updateUnsentQuoteDraft(
+          { quoteId: 'quote-1', taxRateId: 'sd-tax', noTax: true },
+          { fetchImpl, token: 'test' }
+        ),
+      /cannot set both taxRateId and noTax/
+    );
+    assert.equal(calls, 0);
   });
 
   it('refuses line edits on a sent quote before any line mutation', async () => {

@@ -72,6 +72,7 @@ const QUOTE_FIELDS = `
   createdAt
   jobberWebUri
   salesperson { id name { full } }
+  taxRate { id name }
   amounts { subtotal total }
   client {
     id
@@ -305,6 +306,7 @@ export type JobberQuoteDetail = JobberQuoteSummary & {
     phones?: Array<{ number?: string | null } | null> | null;
   } | null;
   property?: { id?: string | null; address?: JobberAddress | null } | null;
+  taxRate?: { id?: string | null; name?: string | null } | null;
   lineItems?: { nodes?: Array<JobberQuoteLine | null> | null } | null;
 };
 
@@ -474,29 +476,76 @@ export function parseQuoteLineEdits(value: unknown): QuoteLineItemEdit[] {
   });
 }
 
+type QuoteTaxLine = { id?: string | null; name?: string | null; taxable?: boolean | null } | null | undefined;
+
 /**
- * Setting taxable: false on a line that is not already non-taxable drops tax.
- * noTax must be explicit. Checked before quoteEdit or line mutations.
+ * noTax on an update is allowed only when the quote that would be saved has
+ * no tax rate and no taxable lines. A taxable-to-non-taxable flip while a
+ * rate is still set is refused. Checked before quoteEdit or line mutations.
  */
-export function assertQuoteTaxLineFlips(
-  lines: Array<{ id?: string | null; name?: string | null; taxable?: boolean | null } | null | undefined>,
-  updates: Array<{ lineItemId: string; taxable?: boolean; name?: string }>,
-  noTax: boolean
+export function assertQuoteUpdateTax(
+  quote: {
+    taxRate?: { id?: string | null } | null;
+    lineItems?: { nodes?: Array<QuoteTaxLine> | null } | null;
+  },
+  input: {
+    taxRateId?: string | null;
+    noTax?: boolean | null;
+    addLineItems?: Array<{ name?: string | null; taxable?: boolean | null }>;
+    updateLineItems?: Array<{ lineItemId: string; taxable?: boolean; name?: string }>;
+    removeLineItemIds?: string[];
+  }
 ): void {
-  if (noTax) return;
+  const taxRateId = input.taxRateId?.trim() || '';
+  const noTax = input.noTax === true;
+  if (noTax && taxRateId) {
+    throw new Error(
+      'update_quote_draft cannot set both taxRateId and noTax. Pass taxRateId from list_tax_rates, or noTax: true only when the quote will have no tax rate and no taxable lines. Nothing was sent to Jobber.'
+    );
+  }
+  const updates = input.updateLineItems || [];
+  const removed = new Set(input.removeLineItemIds || []);
+  const lines = quote.lineItems?.nodes || [];
   const flips = updates.filter((update) => update.taxable === false).filter((update) => {
     const line = lines.find((item) => item?.id === update.lineItemId);
     return line?.taxable !== false;
   });
-  if (!flips.length) return;
-  const names = flips
-    .map((update) => {
-      const line = lines.find((item) => item?.id === update.lineItemId);
-      return line?.name?.trim() || update.name?.trim() || update.lineItemId;
-    })
-    .join(', ');
+  if (!noTax) {
+    if (!flips.length) return;
+    const names = flips
+      .map((update) => {
+        const line = lines.find((item) => item?.id === update.lineItemId);
+        return line?.name?.trim() || update.name?.trim() || update.lineItemId;
+      })
+      .join(', ');
+    throw new Error(
+      `update_quote_draft cannot mark a taxable line non-taxable (${names}) while the quote keeps a tax rate. Nothing was changed.`
+    );
+  }
+  const resultingRate = taxRateId || quote.taxRate?.id?.trim() || '';
+  const byId = new Map(updates.map((update) => [update.lineItemId, update]));
+  const remaining: Array<{ name?: string | null; taxable?: boolean | null }> = [];
+  for (const line of lines) {
+    if (!line?.id || removed.has(line.id)) continue;
+    const update = byId.get(line.id);
+    remaining.push({
+      name: update?.name || line.name,
+      taxable: update && typeof update.taxable === 'boolean' ? update.taxable : line.taxable,
+    });
+  }
+  for (const added of input.addLineItems || []) remaining.push(added);
+  const taxableNames = remaining
+    .filter((line) => line.taxable !== false)
+    .map((line) => line.name?.trim() || 'unnamed line');
+  if (!resultingRate && !taxableNames.length) return;
+  const why = [
+    resultingRate ? 'the quote still has a tax rate' : '',
+    taxableNames.length ? `taxable lines remain (${taxableNames.slice(0, 5).join(', ')})` : '',
+  ]
+    .filter(Boolean)
+    .join(' and ');
   throw new Error(
-    `update_quote_draft cannot mark a taxable line non-taxable without noTax: true (${names}). Nothing was changed.`
+    `update_quote_draft cannot use noTax unless the quote has no tax rate and no taxable lines (${why}). Nothing was changed.`
   );
 }
 
@@ -789,6 +838,11 @@ export async function updateUnsentQuoteDraft(
 ): Promise<JobberQuoteDetail> {
   const quoteId = input.quoteId.trim();
   if (!quoteId) throw new Error('quoteId is required');
+  if (input.noTax === true && input.taxRateId?.trim()) {
+    throw new Error(
+      'update_quote_draft cannot set both taxRateId and noTax. Pass taxRateId from list_tax_rates, or noTax: true only when the quote will have no tax rate and no taxable lines. Nothing was sent to Jobber.'
+    );
+  }
 
   const existing = await getQuoteById(quoteId, deps);
   assertQuoteIsDraftUnsent(existing);
@@ -803,7 +857,7 @@ export async function updateUnsentQuoteDraft(
     });
   }
   if (input.taxRateId?.trim()) await assertTaxRateExists(input.taxRateId, deps);
-  assertQuoteTaxLineFlips(existing.lineItems?.nodes || [], updates, input.noTax === true);
+  assertQuoteUpdateTax(existing, input);
 
   const attributes = buildDraftQuoteEditAttributes(input);
   if (Object.keys(attributes).length) {

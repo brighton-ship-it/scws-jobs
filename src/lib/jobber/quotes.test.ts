@@ -243,6 +243,20 @@ describe('unsent quote attributes', () => {
     assert.equal(calls, 1);
   });
 
+  it('does not cache a failed tax rate list fetch', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      if (calls === 1) return jsonResponse({ errors: [{ message: 'throttled' }] });
+      return jsonResponse({ data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', tax: 7.75 }] } } });
+    };
+    const deps = { fetchImpl, token: 'fail-cache' };
+    await assert.rejects(() => fetchTaxRates(deps), /throttled/);
+    const rates = await fetchTaxRates(deps);
+    assert.equal(rates[0]?.id, 'sd-tax');
+    assert.equal(calls, 2);
+  });
+
   it('throws if someone tries to send the quote', () => {
     assert.throws(
       () => assertUnsentQuoteAttributes({ clientId: 'x', transitionQuoteTo: 'sent' }),

@@ -467,9 +467,15 @@ export async function editInvoice(
     allowCardPayments?: boolean | null;
     allowAchPayments?: boolean | null;
     allowPartialPayments?: boolean | null;
+    noTax?: boolean | null;
   },
   deps?: JobberDeps
 ): Promise<JobberInvoiceSummary> {
+  if (input.noTax === true && input.taxRateId?.trim()) {
+    throw new Error(
+      'edit_invoice cannot set both taxRateId and noTax. Pass taxRateId from list_tax_rates on an already issued invoice. Nothing was sent to Jobber.'
+    );
+  }
   const attributes = buildInvoiceEditInput(input);
   const existing = await getInvoice(
     {

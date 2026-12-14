@@ -381,6 +381,39 @@ describe('editInvoice', () => {
     assert.ok(bodies.every((body) => !/invoiceMarkAsSent|invoiceSend|sendInvoice|invoiceCreateLineItems|invoiceEditLineItems|invoiceDeleteLineItems/.test(body)));
   });
 
+  it('refuses an unknown taxRateId on edit_invoice before invoiceEdit', async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = String(init?.body || '');
+      bodies.push(body);
+      const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('taxRates')) {
+        return jsonResponse({ data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', tax: 7.75 }] } } });
+      }
+      return jsonResponse({
+        data: { invoice: { ...invoiceNode(), invoiceStatus: 'awaiting_payment', issuedDate: '2026-09-01' } },
+      });
+    };
+    await assert.rejects(
+      () => editInvoice({ invoiceId: INVOICE_ID, taxRateId: 'missing-rate' }, { fetchImpl, token: 'test' }),
+      /not in the Jobber tax rate list/
+    );
+    assert.equal(bodies.some((body) => body.includes('invoiceEdit')), false);
+  });
+
+  it('refuses taxRateId and noTax together on edit_invoice before any Jobber call', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    await assert.rejects(
+      () => editInvoice({ invoiceId: INVOICE_ID, taxRateId: 'sd-tax', noTax: true }, { fetchImpl, token: 'test' }),
+      /cannot set both taxRateId and noTax/
+    );
+    assert.equal(calls, 0);
+  });
+
   it('sends invoiceEdit with message only and does not mark the invoice sent', async () => {
     const bodies: string[] = [];
     const fetchImpl: typeof fetch = async (_url, init) => {

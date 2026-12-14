@@ -87,7 +87,7 @@ describe('JOBBER_MCP_TOOLS', () => {
     assert.ok(names.includes('create_products'));
     assert.ok(names.includes('list_products'));
     assert.equal(names.includes('delete_product'), false);
-    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.18.2');
+    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.18.3');
     for (const qboWrite of [
       'qbo_journal_entry',
       'qbo_deposit',
@@ -1619,6 +1619,29 @@ describe('callJobberMcpTool', () => {
     };
     assert.deepEqual(edit.variables?.input, { message: clientMessage });
     assert.ok(bodies.every((body) => !/invoiceMarkAsSent|invoiceSend|sendInvoice/.test(body)));
+  });
+
+  it('refuses taxRateId and noTax together on edit_invoice and update_quote_draft before any Jobber call', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    const invoice = await callJobberMcpTool(
+      'edit_invoice',
+      { invoiceId: 'Z2lkOi8vSm9iYmVyL0ludm9pY2UvNTc2NA', taxRateId: 'sd-tax', noTax: true },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(invoice.isError, true);
+    assert.match(invoice.content[0].text, /cannot set both taxRateId and noTax/);
+    const quote = await callJobberMcpTool(
+      'update_quote_draft',
+      { quoteId: 'Z2lkOi8vSm9iYmVyL1F1b3RlLzE', taxRateId: 'sd-tax', noTax: true },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(quote.isError, true);
+    assert.match(quote.content[0].text, /cannot set both taxRateId and noTax/);
+    assert.equal(calls, 0);
   });
 
   it('refuses create_invoice_draft without taxRateId or noTax and does not call Jobber', async () => {
