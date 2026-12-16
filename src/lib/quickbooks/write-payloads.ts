@@ -17,6 +17,7 @@ export const QBO_WRITE_TOOLS = [
   'qbo_item_tax_category',
   'qbo_import_jobber_invoices',
   'qbo_relink_deposit',
+  'qbo_deposit_retag_line',
   'qbo_revert_batch',
 ] as const;
 
@@ -66,7 +67,7 @@ const ENTITY_PATH: Record<string, string> = {
   Vendor: 'vendor',
 };
 
-export type QboReadApply = 'syncToken' | 'purchaseAccounts' | 'closeDate' | 'privateNote' | 'customerMemo' | 'void' | 'linkPayment' | 'relinkSalesLine' | 'appendPrivateNote' | 'itemTaxCategory' | 'retaxLines' | 'setLineTax' | 'invoiceLines' | 'restoreTaxCode';
+export type QboReadApply = 'syncToken' | 'purchaseAccounts' | 'closeDate' | 'privateNote' | 'customerMemo' | 'void' | 'linkPayment' | 'relinkSalesLine' | 'appendPrivateNote' | 'itemTaxCategory' | 'retaxLines' | 'setLineTax' | 'invoiceLines' | 'restoreTaxCode' | 'retagDepositLine';
 
 export type QboPlan = {
   tool: QboWriteTool;
@@ -110,6 +111,8 @@ export type QboPlan = {
   expectDepositEntities?: { value: string; type: string }[];
   /** Payment lines whose live UnappliedAmt must equal this amount to the cent, keyed by payment id. Omitted payments must be fully applied. */
   expectDepositUnapplied?: Record<string, number>;
+  /** After a deposit line retag, only that line's Entity may differ from the deposit that was read. */
+  expectDepositRetag?: { lineId: string; oldCustomerId: string; newCustomerId: string };
 };
 
 export type LineTaxCodeChange = { lineId: string; taxCode: 'TAX' | 'NON' };
@@ -1098,6 +1101,139 @@ export function replaceDepositSalesLine(deposit: Record<string, unknown>, change
   return body;
 }
 
+export type DepositRetag = {
+  lineId: string;
+  expectedOldCustomerId: string;
+  newCustomerId: string;
+  newCustomerName: string;
+};
+
+function depositLineCustomerId(line: Record<string, unknown>): string {
+  const detail = line.DepositLineDetail as { Entity?: { value?: unknown; type?: unknown; Type?: unknown; EntityRef?: { value?: unknown } } } | undefined;
+  const entity = detail?.Entity;
+  if (!entity || typeof entity !== 'object') return '';
+  const type = String(entity.type || entity.Type || 'CUSTOMER').toUpperCase();
+  if (type !== 'CUSTOMER') return '';
+  const value = entity.value ?? entity.EntityRef?.value;
+  return value == null ? '' : String(value).trim();
+}
+
+function depositLineCents(line: Record<string, unknown>): number {
+  const amount = Number(line.Amount);
+  if (!Number.isFinite(amount)) throw new Error(`Deposit line ${String(line.Id ?? '')} amount is missing.`);
+  return Math.round(amount * 100);
+}
+
+/** The line sums are the deposit total. A retag that would move them is refused before anything is posted. */
+export function assertDepositTotalUnchanged(beforeCents: number, afterCents: number): void {
+  if (beforeCents !== afterCents) {
+    throw new Error(`Deposit total would change from ${beforeCents / 100} to ${afterCents / 100}. Nothing was posted.`);
+  }
+}
+
+/**
+ * Copy one deposit and change Entity on a single account line.
+ * Amount, account, TxnDate, total, and every other line stay as read.
+ */
+export function retagDepositLineBody(deposit: Record<string, unknown>, change: DepositRetag): Record<string, unknown> {
+  const id = String(deposit.Id ?? '');
+  if (change.newCustomerId === change.expectedOldCustomerId) {
+    throw new Error('newCustomerId must be a different customer from expectedOldCustomerId. Nothing was posted.');
+  }
+  const lines = depositLines(deposit);
+  const index = lines.findIndex((line) => String(line.Id ?? '') === change.lineId);
+  if (index < 0) throw new Error(`Deposit ${id} has no line ${change.lineId}.`);
+  const line = lines[index];
+  const linked = Array.isArray(line.LinkedTxn) ? line.LinkedTxn as Array<{ TxnType?: string }> : [];
+  if (linked.length) {
+    const payment = linked.some((item) => item?.TxnType === 'Payment');
+    throw new Error(payment
+      ? `Deposit ${id} line ${change.lineId} is linked to a payment. Nothing was posted.`
+      : `Deposit ${id} line ${change.lineId} has a LinkedTxn. Nothing was posted.`);
+  }
+  if (!line.DepositLineDetail || typeof line.DepositLineDetail !== 'object') {
+    throw new Error(`Deposit ${id} line ${change.lineId} is not an account line. Nothing was posted.`);
+  }
+  const amountCents = depositLineCents(line);
+  if (amountCents <= 0) throw new Error(`Deposit ${id} line ${change.lineId} amount must be greater than 0. Nothing was posted.`);
+  const accountId = String((line.DepositLineDetail as { AccountRef?: { value?: unknown } }).AccountRef?.value ?? '');
+  if (accountId !== '25') throw new Error(`Deposit ${id} line ${change.lineId} account is ${accountId || 'none'}, not 25 (4010 Sales). Nothing was posted.`);
+  const current = depositLineCustomerId(line);
+  if (current !== change.expectedOldCustomerId) {
+    throw new Error(`Deposit ${id} line ${change.lineId} customer is ${current || 'none'}, not ${change.expectedOldCustomerId}. Nothing was posted.`);
+  }
+  const detail = { ...(line.DepositLineDetail as Record<string, unknown>) };
+  detail.Entity = { value: change.newCustomerId, name: change.newCustomerName, type: 'CUSTOMER' };
+  const nextLines = lines.map((item, itemIndex) => (itemIndex === index ? { ...line, DepositLineDetail: detail } : item));
+  const before = lines.reduce((sum, item) => sum + depositLineCents(item), 0);
+  const after = nextLines.reduce((sum, item) => sum + depositLineCents(item), 0);
+  assertDepositTotalUnchanged(before, after);
+  const syncToken = deposit.SyncToken == null ? '' : String(deposit.SyncToken);
+  if (!syncToken) throw new Error(`Deposit ${id} is missing SyncToken.`);
+  const body: Record<string, unknown> = { ...deposit, Id: id, SyncToken: syncToken, Line: nextLines };
+  delete body.MetaData;
+  return body;
+}
+
+function depositEntityOf(json: unknown): Record<string, unknown> {
+  const root = (json && typeof json === 'object' ? json : {}) as Record<string, unknown>;
+  const deposit = root.Deposit && typeof root.Deposit === 'object' ? root.Deposit as Record<string, unknown> : root;
+  return deposit;
+}
+
+/** The saved deposit matches the one that was read, except Entity on the retagged line. */
+export function inspectRetaggedDeposit(
+  prior: unknown,
+  saved: unknown,
+  expected: { lineId: string; oldCustomerId: string; newCustomerId: string }
+): { ok: boolean; reasons: string[] } {
+  const before = depositEntityOf(prior);
+  const after = depositEntityOf(saved);
+  const reasons: string[] = [];
+  const beforeToken = Number(before.SyncToken);
+  const afterToken = Number(after.SyncToken);
+  if (!Number.isFinite(beforeToken) || !Number.isFinite(afterToken) || afterToken <= beforeToken) {
+    reasons.push(`SyncToken ${String(after.SyncToken ?? 'none')} did not go up from ${String(before.SyncToken ?? 'none')}.`);
+  }
+  for (const field of ['TxnDate', 'PrivateNote', 'DepositToAccountRef', 'CurrencyRef'] as const) {
+    if (canonicalJson(before[field] ?? null) !== canonicalJson(after[field] ?? null)) {
+      reasons.push(`${field} changed.`);
+    }
+  }
+  const beforeLines = depositLines(before);
+  const afterLines = depositLines(after);
+  const beforeTotal = before.TotalAmt == null || before.TotalAmt === '' ? null : Math.round(Number(before.TotalAmt) * 100);
+  const afterTotal = after.TotalAmt == null || after.TotalAmt === '' ? null : Math.round(Number(after.TotalAmt) * 100);
+  if (beforeTotal == null || afterTotal == null || !Number.isFinite(beforeTotal) || beforeTotal !== afterTotal) {
+    reasons.push(`Deposit total is ${afterTotal == null || !Number.isFinite(afterTotal) ? 'missing' : afterTotal / 100}, expected ${beforeTotal == null || !Number.isFinite(beforeTotal) ? 'missing' : beforeTotal / 100}.`);
+  }
+  if (afterLines.length !== beforeLines.length) reasons.push(`Saved deposit has ${afterLines.length} lines; the update started with ${beforeLines.length}.`);
+  for (const line of beforeLines) {
+    const id = String(line.Id ?? '');
+    const savedLine = afterLines.find((item) => String(item.Id ?? '') === id);
+    if (!savedLine) {
+      reasons.push(`Line ${id || '(missing id)'} is missing after the update.`);
+      continue;
+    }
+    if (id !== expected.lineId) {
+      if (canonicalJson(savedLine) !== canonicalJson(line)) reasons.push(`Line ${id} changed.`);
+      continue;
+    }
+    const savedDetail = { ...((savedLine.DepositLineDetail || {}) as Record<string, unknown>) };
+    const priorDetail = (line.DepositLineDetail || {}) as Record<string, unknown>;
+    const entity = savedDetail.Entity as { value?: unknown; type?: unknown } | undefined;
+    const restored = { ...savedLine, DepositLineDetail: { ...savedDetail, Entity: priorDetail.Entity } };
+    if (canonicalJson(restored) !== canonicalJson(line)) reasons.push(`Line ${id} changed besides Entity.`);
+    if (String(entity?.value ?? '') !== expected.newCustomerId) {
+      reasons.push(`Line ${id} customer is ${String(entity?.value ?? 'none')}, expected ${expected.newCustomerId}.`);
+    }
+    if (String(entity?.type ?? '').toUpperCase() !== 'CUSTOMER') {
+      reasons.push(`Line ${id} entity type is ${String(entity?.type ?? 'none')}, expected CUSTOMER.`);
+    }
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
 export function linkPaymentOnDeposit(deposit: Record<string, unknown>, paymentId: string, amount: number): Record<string, unknown> {
   const lines = Array.isArray(deposit.Line) ? [...(deposit.Line as Record<string, unknown>[])] : [];
   const already = lines.some((line) => {
@@ -1176,6 +1312,8 @@ export function buildQboPlan(tool: string, args: Record<string, unknown>): QboPl
       return buildItemTaxCategory(args);
     case 'qbo_relink_deposit':
       throw new Error('qbo_relink_deposit has its own preview and confirm path.');
+    case 'qbo_deposit_retag_line':
+      throw new Error('qbo_deposit_retag_line has its own preview and confirm path.');
     default:
       throw new Error(`Unknown QuickBooks write tool: ${tool}`);
   }
@@ -1197,6 +1335,10 @@ export function applyRead(plan: QboPlan, fetched: Record<string, unknown>): Reco
   }
   if (plan.read?.apply === 'relinkSalesLine') {
     return replaceDepositSalesLine(entity, plan.changes as DepositSalesRelink);
+  }
+  if (plan.read?.apply === 'retagDepositLine') {
+    const changes = plan.changes as DepositRetag;
+    return retagDepositLineBody(entity, changes);
   }
   if (plan.read?.apply === 'appendPrivateNote') {
     const changes = plan.changes as { privateNote?: string | null; batchId?: string | null };
