@@ -10,7 +10,8 @@ import {
   assertInvoiceLineEditResult,
   assertInvoiceLineTaxIntent,
   assertInvoiceLinesMatchRequest,
-  assertInvoiceTaxHeld,
+  assertUnitPriceInCents,
+  compareInvoiceTax,
   assertInvoiceWriteDoesNotDeliver,
   assertNoInvoicePaymentOptions,
   buildInvoiceEditInput,
@@ -408,8 +409,9 @@ describe('editInvoice', () => {
       return jsonResponse({ errors: [{ message: `unexpected ${query.slice(0, 80)}` }] });
     };
 
-    const invoice = await editInvoice({ invoiceId: INVOICE_ID, taxRateId: 'sd-tax' }, { fetchImpl, token: 'test' });
-    assert.equal(invoice.invoiceNumber, '5764');
+    const edited = await editInvoice({ invoiceId: INVOICE_ID, taxRateId: 'sd-tax' }, { fetchImpl, token: 'test' });
+    assert.equal(edited.invoice.invoiceNumber, '5764');
+    assert.equal(edited.allowTaxChange, false);
     const edit = bodies.find((body) => body.includes('invoiceEdit'));
     assert.ok(edit);
     const variables = (JSON.parse(edit) as { query: string; variables: { input: Record<string, unknown> } }).variables;
@@ -455,12 +457,12 @@ describe('editInvoice', () => {
       return jsonResponse({ errors: [{ message: `unexpected ${query.slice(0, 80)}` }] });
     };
 
-    const invoice = await editInvoice(
+    const edited = await editInvoice(
       { invoiceId: INVOICE_ID, message: 'Thanks for having us out.' },
       { fetchImpl, token: 'test' }
     );
-    assert.equal(invoice.invoiceNumber, '5897');
-    assert.equal(invoice.message, 'Thanks for having us out.');
+    assert.equal(edited.invoice.invoiceNumber, '5897');
+    assert.equal(edited.invoice.message, 'Thanks for having us out.');
     const edit = bodies.find((body) => body.includes('invoiceEdit'));
     assert.ok(edit);
     const variables = (JSON.parse(edit) as { query: string; variables: { input: Record<string, unknown> } }).variables;
@@ -513,8 +515,8 @@ describe('editInvoice', () => {
                         },
                         {
                           id: 'li-fee',
-                          name: 'Labor',
-                          description: 'On-site labor',
+                          name: '1MS',
+                          description: '1 Man service',
                           quantity: 1,
                           unitPrice: 10,
                           taxable: false,
@@ -530,13 +532,13 @@ describe('editInvoice', () => {
       return jsonResponse({ errors: [{ message: `unexpected ${query.slice(0, 80)}` }] });
     };
 
-    const invoice = await editInvoice(
+    const edited = await editInvoice(
       {
         invoiceId: INVOICE_ID,
         addLineItems: [
           {
-            name: 'Labor',
-            description: 'On-site labor',
+            name: '1MS',
+            description: '1 Man service',
             quantity: 1,
             unitPrice: 10,
             taxable: false,
@@ -548,10 +550,14 @@ describe('editInvoice', () => {
       },
       { fetchImpl, token: 'test' }
     );
-    assert.equal(invoice.invoiceStatus, 'draft');
-    assert.equal(invoice.issuedDate, null);
+    assert.equal(edited.invoice.invoiceStatus, 'draft');
+    assert.equal(edited.invoice.issuedDate, null);
+    assert.equal(edited.allowTaxChange, false);
+    assert.equal(edited.taxBefore, 0);
+    assert.equal(edited.taxAfter, 0);
+    assert.equal(edited.taxDropped, false);
     assert.deepEqual(
-      invoice.lineItems?.map((line) => line.id),
+      edited.invoice.lineItems?.map((line) => line.id),
       ['li-pump', 'li-fee']
     );
     const operations = bodies.map((body) => {
@@ -567,8 +573,8 @@ describe('editInvoice', () => {
     assert.deepEqual(create.variables.input, {
       lineItems: [
         {
-          name: 'Labor',
-          description: 'On-site labor',
+          name: '1MS',
+          description: '1 Man service',
           quantity: 1,
           unitPrice: 10,
           taxable: false,
@@ -693,7 +699,7 @@ describe('editInvoice', () => {
           {
             invoiceId: INVOICE_ID,
             message: 'Thanks for having us out.',
-            addLineItems: [{ name: 'Labor', quantity: 1, unitPrice: 10, taxable: false }],
+            addLineItems: [{ name: '1MS', quantity: 1, unitPrice: 10, taxable: false }],
           },
           { fetchImpl, token: 'test' }
         ),
@@ -805,20 +811,18 @@ describe('invoice line edit guards', () => {
     );
   });
 
-  it('treats prices as equal when they round to the same cent', () => {
-    const before = summary([{ ...pump, unitPrice: 10 }]);
-    const after = summary([{ ...pump, unitPrice: 11 }]);
-    assert.doesNotThrow(() =>
-      assertInvoiceLinesMatchRequest(before, after, {
-        updateLineItems: [{ lineItemId: 'li-pump', unitPrice: 10.999 }],
-      })
+  it('refuses unit prices that are not already in cents', () => {
+    assert.throws(() => assertUnitPriceInCents(1.005, 'unitPrice'), /at most 2 decimal places/);
+    assert.throws(() => assertUnitPriceInCents(10.005, 'unitPrice'), /at most 2 decimal places/);
+    assert.doesNotThrow(() => assertUnitPriceInCents(10.01, 'unitPrice'));
+    assert.doesNotThrow(() => assertUnitPriceInCents(1, 'unitPrice'));
+    assert.throws(
+      () => parseInvoiceLineDrafts([{ name: 'Pump', quantity: 1, unitPrice: 1.005, taxable: true }], 'addLineItems'),
+      /1\.005/
     );
     assert.throws(
-      () =>
-        assertInvoiceLinesMatchRequest(before, after, {
-          updateLineItems: [{ lineItemId: 'li-pump', unitPrice: 10.994 }],
-        }),
-      /unitPrice is 11/
+      () => parseInvoiceLineUpdates([{ lineItemId: 'li-pump', unitPrice: 10.005 }]),
+      /10\.005/
     );
   });
 
@@ -852,6 +856,59 @@ describe('invoice line edit guards', () => {
           addLineItems: [{ name: 'Gasket', quantity: 1, unitPrice: 12, taxable: false }],
         }),
       /non-taxable part/
+    );
+    for (const name of ['1MS', '1 Man service', 'Service call', 'Trip charge']) {
+      assert.doesNotThrow(
+        () =>
+          assertInvoiceLineTaxIntent(unrated, {
+            addLineItems: [{ name, quantity: 1, unitPrice: 200, taxable: false }],
+          }),
+        name
+      );
+    }
+    assert.throws(
+      () =>
+        assertInvoiceLineTaxIntent(unrated, {
+          addLineItems: [{ name: 'Rotary phase converter', quantity: 1, unitPrice: 400, taxable: false }],
+        }),
+      /Rotary phase converter/
+    );
+    assert.throws(
+      () =>
+        assertInvoiceLineTaxIntent(unrated, {
+          addLineItems: [{ name: 'Drilling mud bentonite', quantity: 1, unitPrice: 20, taxable: false }],
+        }),
+      /Drilling mud bentonite/
+    );
+    assert.throws(
+      () =>
+        assertInvoiceLineTaxIntent(unrated, {
+          addLineItems: [
+            {
+              name: 'Pressure tank',
+              description: 'labor included',
+              quantity: 1,
+              unitPrice: 800,
+              taxable: false,
+            },
+          ],
+        }),
+      /Pressure tank/
+    );
+    assert.throws(
+      () =>
+        assertInvoiceLineTaxIntent(unrated, {
+          addLineItems: [
+            {
+              name: 'Pump',
+              quantity: 1,
+              unitPrice: 100,
+              taxable: false,
+              productOrServiceId: 'prod-labor',
+            },
+          ],
+        }),
+      /non-taxable part line Pump/
     );
     assert.doesNotThrow(() =>
       assertInvoiceLineTaxIntent(rated, {
@@ -904,8 +961,13 @@ describe('invoice line edit guards', () => {
       taxRate: rated.taxRate,
       amounts: { ...rated.amounts, taxAmount: 0 },
     });
-    assert.throws(() => assertInvoiceTaxHeld(rated, zeroed, {}), /tax amount/);
-    assert.doesNotThrow(() => assertInvoiceTaxHeld(rated, zeroed, { allowTaxChange: true }));
+    assert.throws(() => compareInvoiceTax(rated, zeroed, {}), /tax amount/);
+    const acknowledged = compareInvoiceTax(rated, zeroed, { allowTaxChange: true });
+    assert.equal(acknowledged.allowTaxChange, true);
+    assert.equal(acknowledged.taxBefore, 7.75);
+    assert.equal(acknowledged.taxAfter, 0);
+    assert.equal(acknowledged.taxDropped, true);
+    assert.match(acknowledged.taxCheck, /allowTaxChange was set/);
   });
 });
 
@@ -989,6 +1051,19 @@ describe('invoice line edit tax and read guards', () => {
               ...draftInvoice().amounts,
               taxAmount: reads > 1 ? 0 : 7.75,
             },
+            lineItems: {
+              nodes: [
+                {
+                  id: 'li-pump',
+                  name: reads > 1 ? 'Pump revised' : 'Pump',
+                  description: 'Existing pump',
+                  quantity: 1,
+                  unitPrice: 100,
+                  taxable: true,
+                },
+                { id: 'li-labor', name: 'Labor', description: null, quantity: 2, unitPrice: 50, taxable: false },
+              ],
+            },
           }),
         },
       });
@@ -1001,6 +1076,57 @@ describe('invoice line edit tax and read guards', () => {
         ),
       /Do not retry this line edit[\s\S]*Re-read lines:[\s\S]*Pump/
     );
+  });
+
+  it('still reports the tax drop when allowTaxChange is set', async () => {
+    let reads = 0;
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const query = (JSON.parse(String(init?.body || '')) as { query?: string }).query || '';
+      if (query.includes('invoiceEditLineItems')) {
+        return jsonResponse({
+          data: { invoiceEditLineItems: { modifiedLineItems: [{ id: 'li-pump', name: 'Pump revised' }], userErrors: [] } },
+        });
+      }
+      reads += 1;
+      return jsonResponse({
+        data: {
+          invoice: draftInvoice({
+            taxRate: { id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 },
+            amounts: {
+              ...draftInvoice().amounts,
+              taxAmount: reads > 1 ? 0 : 7.75,
+            },
+            lineItems: {
+              nodes: [
+                {
+                  id: 'li-pump',
+                  name: reads > 1 ? 'Pump revised' : 'Pump',
+                  description: 'Existing pump',
+                  quantity: 1,
+                  unitPrice: 100,
+                  taxable: true,
+                },
+                { id: 'li-labor', name: 'Labor', description: null, quantity: 2, unitPrice: 50, taxable: false },
+              ],
+            },
+          }),
+        },
+      });
+    };
+    const edited = await editInvoice(
+      {
+        invoiceId: INVOICE_ID,
+        allowTaxChange: true,
+        updateLineItems: [{ lineItemId: 'li-pump', name: 'Pump revised' }],
+      },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(edited.allowTaxChange, true);
+    assert.equal(edited.taxBefore, 7.75);
+    assert.equal(edited.taxAfter, 0);
+    assert.equal(edited.taxDropped, true);
+    assert.match(edited.taxCheck, /allowTaxChange was set/);
+    assert.equal(edited.invoice.invoiceStatus, 'draft');
   });
 });
 

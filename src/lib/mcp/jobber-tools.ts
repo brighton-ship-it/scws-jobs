@@ -90,7 +90,7 @@ import { isQboWriteTool } from '../quickbooks/write-payloads.ts';
 import { callQboWriteTool, QBO_WRITE_MCP_TOOLS } from './qbo-write-tools.ts';
 
 export const JOBBER_MCP_SERVER_NAME = 'scws-jobber';
-export const JOBBER_MCP_SERVER_VERSION = '1.19.1';
+export const JOBBER_MCP_SERVER_VERSION = '1.19.2';
 
 export const FORBIDDEN_JOBBER_MCP_TOOLS = [
   'send_quote',
@@ -699,7 +699,7 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'edit_invoice',
     description:
-      'Edit an existing Jobber invoice. Sets optional message (client-facing body) via invoiceEdit. taxRateId and Client Hub settings allowCardPayments, allowAchPayments, and allowPartialPayments are applied only when the invoice already has an issuedDate. On an unissued draft those fields are refused: invoiceEdit of tax or payment settings has set issuedDate and moved drafts to awaiting_payment. Set them on create_invoice_draft instead. A message-only edit stays a draft. addLineItems, updateLineItems, and removeLineItemIds change lines only on an unsent draft (no issuedDate, status draft) via invoiceCreateLineItems, invoiceEditLineItems, and invoiceDeleteLineItems. Parts are taxed. Labor, drilling footage, and mobilization may be non-taxable. allowTaxChange is required to flip a part to non-taxable, add a non-taxable or negative part, add a taxable line when the draft has no tax rate, or otherwise drop the tax. Changing taxable while the draft has no tax rate is refused even with that flag. Line edits are refused before any write when the read has 40 lines or is missing taxable or the tax amount. After a line edit the invoice is re-read. The call fails if it left draft, the lines do not match, or the tax amount dropped without allowTaxChange. A failure after the write says not to retry and returns the re-read lines. Prices are compared in cents. Does not send, email, text, mark sent, record, or collect a payment.',
+      'Edit an existing Jobber invoice. Sets optional message (client-facing body) via invoiceEdit. taxRateId and Client Hub settings allowCardPayments, allowAchPayments, and allowPartialPayments are applied only when the invoice already has an issuedDate. On an unissued draft those fields are refused: invoiceEdit of tax or payment settings has set issuedDate and moved drafts to awaiting_payment. Set them on create_invoice_draft instead. A message-only edit stays a draft. addLineItems, updateLineItems, and removeLineItemIds change lines only on an unsent draft (no issuedDate, status draft) via invoiceCreateLineItems, invoiceEditLineItems, and invoiceDeleteLineItems. Parts are taxed. Labor, drilling footage, and mobilization may be non-taxable. allowTaxChange is required to flip a part to non-taxable, add a non-taxable or negative part, add a taxable line when the draft has no tax rate, or otherwise drop the tax. Changing taxable while the draft has no tax rate is refused even with that flag. Line edits are refused before any write when the read has 40 lines or is missing taxable or the tax amount. After a line edit the invoice is re-read. The call fails if it left draft, the lines do not match, or the tax amount dropped without allowTaxChange. A failure after the write says not to retry and returns the re-read lines. A unit price with more than 2 decimal places is refused. The result includes allowTaxChange, taxBefore, and taxAfter, and the tax comparison still runs when allowTaxChange is set. Does not send, email, text, mark sent, record, or collect a payment.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -1833,7 +1833,7 @@ export async function callJobberMcpTool(
         const removeLineItemIds = Array.isArray(args.removeLineItemIds)
           ? parseRemoveLineItemIds(args.removeLineItemIds)
           : undefined;
-        const invoice = await editInvoice(
+        const edited = await editInvoice(
           {
             invoiceId: optionalString(args, 'invoiceId'),
             invoiceNumber: optionalString(args, 'invoiceNumber'),
@@ -1858,10 +1858,15 @@ export async function callJobberMcpTool(
           sent: false,
           emailed: false,
           collected: false,
-          invoice,
+          allowTaxChange: edited.allowTaxChange,
+          taxBefore: edited.taxBefore,
+          taxAfter: edited.taxAfter,
+          taxDropped: edited.taxDropped,
+          taxCheck: edited.taxCheck,
+          invoice: edited.invoice,
           note: lineOps.length
-            ? `Updated line items on an unsent draft with ${lineOps.join(', ')}. The invoice was re-read and was still a draft with no issuedDate. Nothing was emailed, texted, marked sent, or charged.`
-            : 'Updated with invoiceEdit. Tax and Client Hub payment settings are refused while issuedDate is empty. Nothing was emailed, texted, or charged.',
+            ? `Updated line items on an unsent draft with ${lineOps.join(', ')}. ${edited.taxCheck} The invoice was re-read and was still a draft with no issuedDate. Nothing was emailed, texted, marked sent, or charged.`
+            : `Updated with invoiceEdit. ${edited.taxCheck} Tax and Client Hub payment settings are refused while issuedDate is empty. Nothing was emailed, texted, or charged.`,
         });
       }
       case 'create_invoice_draft': {

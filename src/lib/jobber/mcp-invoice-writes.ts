@@ -71,6 +71,13 @@ import {
 import { getInvoice, normalizeInvoiceStatus, type JobberInvoiceSummary } from './mcp-invoices.ts';
 import { getJob } from './mcp-jobs.ts';
 import type { JobberDeps } from './quotes.ts';
+import {
+  AIR_ROTARY_FOOTAGE_NAME,
+  BT2_LABOR_NAME,
+  MOBILIZATION_NAME,
+  MUD_ROTARY_FOOTAGE_NAME,
+  TANK_SWAP_LABOR_NAME,
+} from './shop-book.ts';
 
 export const INVOICE_TAX_METHODS = ['EXCLUSIVE', 'INCLUSIVE'] as const;
 export type InvoiceTaxMethod = (typeof INVOICE_TAX_METHODS)[number];
@@ -407,6 +414,7 @@ export function parseInvoiceLineDrafts(value: unknown, field: string): InvoiceLi
       throw new Error(`${field}[${index}].quantity must be a positive number`);
     }
     if (unitPrice == null) throw new Error(`${field}[${index}].unitPrice must be a number`);
+    assertUnitPriceInCents(unitPrice, `${field}[${index}].unitPrice`);
     if (row.saveToProductsAndServices === true) {
       throw new Error(
         `${field}[${index}].saveToProductsAndServices cannot be true. Invoice lines do not create catalog items.`
@@ -466,6 +474,7 @@ export function parseInvoiceLineUpdates(value: unknown): InvoiceLineUpdate[] {
     if ('unitPrice' in row && row.unitPrice != null && row.unitPrice !== '') {
       const unitPrice = asFiniteNumber(row.unitPrice);
       if (unitPrice == null) throw new Error(`updateLineItems[${index}].unitPrice must be a number`);
+      assertUnitPriceInCents(unitPrice, `updateLineItems[${index}].unitPrice`);
       update.unitPrice = unitPrice;
     }
     if ('taxable' in row && row.taxable != null && row.taxable !== '') {
@@ -518,22 +527,47 @@ export const INVOICE_LINE_PAGE_LIMIT = 40;
 export const INVOICE_LINE_DO_NOT_RETRY =
   'Do not retry this line edit. The mutations may already be applied, and a retry can add the same lines twice.';
 
-export function roundCents(value: number): number {
-  const sign = value < 0 ? -1 : 1;
-  return (sign * Math.round(Math.abs(value) * 100)) / 100;
+/**
+ * Exact line names that may be non-taxable without allowTaxChange.
+ * Matched on the name only, after trim and case fold. A description, or a
+ * word inside another name, does not qualify. productOrServiceId does not
+ * either: a catalog id is not proof the line is labor, footage, or mobilization.
+ */
+export const UNTAXED_INVOICE_LINE_NAMES = [
+  '1MS',
+  '1 Man service',
+  'Service call',
+  'Trip charge',
+  BT2_LABOR_NAME,
+  TANK_SWAP_LABOR_NAME,
+  MOBILIZATION_NAME,
+  AIR_ROTARY_FOOTAGE_NAME,
+  MUD_ROTARY_FOOTAGE_NAME,
+] as const;
+
+function normalizeInvoiceLineName(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
-/** Labor, drilling footage, and mobilization are the non-taxable line kinds. Parts are taxed. */
-export function isIntentionallyUntaxedInvoiceLine(name: string, description?: string | null): boolean {
-  const text = `${name} ${description || ''}`.toLowerCase();
-  return (
-    /\blabor\b/.test(text) ||
-    /\bmobilization\b/.test(text) ||
-    /\bmobilisation\b/.test(text) ||
-    /\bfootage\b/.test(text) ||
-    /\bdrilling\b/.test(text) ||
-    /\brotary\b/.test(text)
-  );
+const UNTAXED_INVOICE_LINE_NAME_SET = new Set(UNTAXED_INVOICE_LINE_NAMES.map(normalizeInvoiceLineName));
+
+/** Labor, drilling footage, and mobilization names. Parts are taxed. */
+export function isIntentionallyUntaxedInvoiceLine(name: string): boolean {
+  return UNTAXED_INVOICE_LINE_NAME_SET.has(normalizeInvoiceLineName(name));
+}
+
+/** True when the price has a fraction smaller than one cent. */
+export function unitPriceHasSubCentFraction(value: number): boolean {
+  if (!Number.isFinite(value)) return true;
+  const fraction = Math.abs(value).toFixed(8).split('.')[1] ?? '';
+  return /[1-9]/.test(fraction.slice(2));
+}
+
+export function assertUnitPriceInCents(value: number, label: string): void {
+  if (!Number.isFinite(value)) throw new Error(`${label} must be a number`);
+  if (unitPriceHasSubCentFraction(value)) {
+    throw new Error(`${label} must be in cents (at most 2 decimal places). ${value} was not sent.`);
+  }
 }
 
 function invoiceLabel(invoice: { id?: string; invoiceNumber?: string | number | null }): string {
@@ -657,11 +691,6 @@ function sameLineNumber(actual: number | null | undefined, expected: number): bo
   return actual != null && Number.isFinite(actual) && Math.abs(actual - expected) <= LINE_NUMBER_EPSILON;
 }
 
-function samePrice(actual: number | null | undefined, expected: number): boolean {
-  if (actual == null || !Number.isFinite(actual) || !Number.isFinite(expected)) return false;
-  return roundCents(actual) === roundCents(expected);
-}
-
 function sameLineText(actual: string | null | undefined, expected: string): boolean {
   return (actual ?? '').trim() === expected.trim();
 }
@@ -708,9 +737,9 @@ export function assertInvoiceLinesMatchRequest(
     } else if (update.quantity == null && previous?.quantity != null && !sameLineNumber(line.quantity, previous.quantity)) {
       problems.push(`line ${id} quantity changed`);
     }
-    if (update.unitPrice != null && !samePrice(line.unitPrice, update.unitPrice)) {
+    if (update.unitPrice != null && !sameLineNumber(line.unitPrice, update.unitPrice)) {
       problems.push(`line ${id} unitPrice is ${line.unitPrice}`);
-    } else if (update.unitPrice == null && previous?.unitPrice != null && !samePrice(line.unitPrice, previous.unitPrice)) {
+    } else if (update.unitPrice == null && previous?.unitPrice != null && !sameLineNumber(line.unitPrice, previous.unitPrice)) {
       problems.push(`line ${id} unitPrice changed`);
     }
     if (typeof update.taxable === 'boolean' && line.taxable !== update.taxable) {
@@ -733,7 +762,7 @@ export function assertInvoiceLinesMatchRequest(
     if (line.quantity != null && !sameLineNumber(found.quantity, line.quantity)) {
       problems.push(`untouched line ${id} quantity changed`);
     }
-    if (line.unitPrice != null && !samePrice(found.unitPrice, line.unitPrice)) {
+    if (line.unitPrice != null && !sameLineNumber(found.unitPrice, line.unitPrice)) {
       problems.push(`untouched line ${id} unitPrice changed`);
     }
     if (typeof line.taxable === 'boolean' && found.taxable !== line.taxable) {
@@ -751,7 +780,7 @@ export function assertInvoiceLinesMatchRequest(
       const wantedDescription = want.description?.trim() || '';
       if (wantedDescription && !sameLineText(line.description, wantedDescription)) return false;
       if (!sameLineNumber(line.quantity, want.quantity)) return false;
-      if (!samePrice(line.unitPrice, want.unitPrice)) return false;
+      if (!sameLineNumber(line.unitPrice, want.unitPrice)) return false;
       if (line.taxable !== want.taxable) return false;
       return true;
     });
@@ -895,8 +924,8 @@ export function assertInvoiceLineTaxIntent(
     const existing = linesById.get(update.lineItemId);
     if (!existing) continue;
     const name = update.name ?? existing.name ?? '';
-    const description = update.description ?? existing.description ?? '';
     const unitPrice = update.unitPrice ?? existing.unitPrice ?? 0;
+    if (update.unitPrice != null) assertUnitPriceInCents(update.unitPrice, `updateLineItems unitPrice for ${name}`);
     if (typeof update.taxable === 'boolean' && update.taxable !== existing.taxable && !hasRate) {
       absolute.push(
         `line ${update.lineItemId} taxable cannot change while invoice ${label} has no tax rate. taxRateId cannot be set on an unissued draft, so the change would leave tax at $0 or hide which lines should be taxed.`
@@ -906,39 +935,38 @@ export function assertInvoiceLineTaxIntent(
         `line ${update.lineItemId} (${name}) would change from taxable to non-taxable and drop tax on that part`
       );
     }
-    if (unitPrice < 0 && !isIntentionallyUntaxedInvoiceLine(name, description)) {
+    if (unitPrice < 0 && !isIntentionallyUntaxedInvoiceLine(name)) {
       needsFlag.push(`line ${update.lineItemId} (${name}) would be a negative part line`);
     }
   }
 
   for (const add of input.addLineItems || []) {
+    assertUnitPriceInCents(add.unitPrice, `addLineItems unitPrice for ${add.name}`);
     if (add.taxable && !hasRate) {
       needsFlag.push(
         `taxable line ${add.name} would be added to invoice ${label}, which has no tax rate. Tax would stay $0, and taxRateId cannot be set on an unissued draft.`
       );
     }
-    if (!add.taxable && !isIntentionallyUntaxedInvoiceLine(add.name, add.description)) {
+    if (!add.taxable && !isIntentionallyUntaxedInvoiceLine(add.name)) {
       needsFlag.push(
-        `non-taxable part line ${add.name} would be added. Parts are taxed. Labor, drilling footage, and mobilization can be non-taxable without this flag.`
+        `non-taxable part line ${add.name} would be added. Parts are taxed. Only an exact labor, drilling-footage, or mobilization name can be non-taxable without this flag.`
       );
     }
-    if (add.unitPrice < 0 && !isIntentionallyUntaxedInvoiceLine(add.name, add.description)) {
+    if (add.unitPrice < 0 && !isIntentionallyUntaxedInvoiceLine(add.name)) {
       needsFlag.push(`negative part line ${add.name} would be added`);
     }
   }
 
   if (hasRate) {
-    const beforeBase = roundCents(
-      taxableExtension(
-        (invoice.lineItems || []).map((line) => ({
-          quantity: line.quantity ?? 0,
-          unitPrice: line.unitPrice ?? 0,
-          taxable: line.taxable === true,
-        }))
-      )
+    const beforeBase = taxableExtension(
+      (invoice.lineItems || []).map((line) => ({
+        quantity: line.quantity ?? 0,
+        unitPrice: line.unitPrice ?? 0,
+        taxable: line.taxable === true,
+      }))
     );
-    const afterBase = roundCents(taxableExtension(projectInvoiceLines(invoice, input)));
-    if (afterBase + 0.001 < beforeBase) {
+    const afterBase = taxableExtension(projectInvoiceLines(invoice, input));
+    if (afterBase < beforeBase - 0.009) {
       needsFlag.push(
         `the taxable amount would drop from ${beforeBase.toFixed(2)} to ${afterBase.toFixed(2)}, which drops tax on this draft`
       );
@@ -955,53 +983,69 @@ export function assertInvoiceLineTaxIntent(
   }
 }
 
-export function assertInvoiceTaxHeld(
+export type InvoiceTaxComparison = {
+  allowTaxChange: boolean;
+  taxBefore: number | null;
+  taxAfter: number | null;
+  taxDropped: boolean;
+  taxCheck: string;
+};
+
+function moneyDropped(before: number | null, after: number | null): boolean {
+  if (before == null || after == null) return false;
+  return after < before - 0.009;
+}
+
+/**
+ * Always compares tax. A drop fails the call unless allowTaxChange is set.
+ * With the flag, the comparison is still returned so the caller can see it.
+ */
+export function compareInvoiceTax(
   before: JobberInvoiceSummary,
   after: JobberInvoiceSummary,
   input: { allowTaxChange?: boolean }
-): void {
-  if (input.allowTaxChange) return;
-  const beforeTax = roundCents(before.amounts?.taxAmount ?? 0);
-  const afterTax = roundCents(after.amounts?.taxAmount ?? 0);
+): InvoiceTaxComparison {
+  const allowTaxChange = input.allowTaxChange === true;
+  const taxBefore = before.amounts?.taxAmount ?? null;
+  const taxAfter = after.amounts?.taxAmount ?? null;
   const problems: string[] = [];
-  if (afterTax + 0.001 < beforeTax) {
-    problems.push(`tax amount dropped from ${beforeTax.toFixed(2)} to ${afterTax.toFixed(2)}`);
+  const taxDropped = moneyDropped(taxBefore, taxAfter);
+  if (taxDropped) problems.push(`tax amount dropped from ${taxBefore} to ${taxAfter}`);
+  const afterBase = taxableExtension(
+    (after.lineItems || []).map((line) => ({
+      quantity: line.quantity ?? 0,
+      unitPrice: line.unitPrice ?? 0,
+      taxable: line.taxable === true,
+    }))
+  );
+  if ((taxBefore ?? 0) > 0.009 && (taxAfter ?? 0) <= 0.009 && afterBase > 0.009) {
+    problems.push(`tax amount is ${taxAfter ?? 0} while taxable lines remain`);
   }
-  const afterBase = roundCents(
-    taxableExtension(
-      (after.lineItems || []).map((line) => ({
+  const rate = before.taxRate?.rate;
+  if (rate != null && rate > 0 && before.lineItems && after.lineItems) {
+    const beforeBase = taxableExtension(
+      before.lineItems.map((line) => ({
         quantity: line.quantity ?? 0,
         unitPrice: line.unitPrice ?? 0,
         taxable: line.taxable === true,
       }))
-    )
-  );
-  if (beforeTax > 0.009 && afterTax <= 0.009 && afterBase > 0.009) {
-    problems.push(`tax amount is ${afterTax.toFixed(2)} while taxable lines remain`);
-  }
-  const rate = before.taxRate?.rate;
-  if (rate != null && rate > 0 && before.lineItems && after.lineItems) {
-    const beforeBase = roundCents(
-      taxableExtension(
-        before.lineItems.map((line) => ({
-          quantity: line.quantity ?? 0,
-          unitPrice: line.unitPrice ?? 0,
-          taxable: line.taxable === true,
-        }))
-      )
     );
-    const growth = roundCents(afterBase - beforeBase);
+    const growth = afterBase - beforeBase;
     if (growth > 0.009) {
-      const minIncrease = roundCents((growth * (rate / 100)) / (1 + rate / 100));
-      if (minIncrease >= 0.01 && afterTax + 0.02 < roundCents(beforeTax + minIncrease)) {
-        problems.push(
-          `tax amount ${afterTax.toFixed(2)} did not rise with the added taxable amount (rate ${rate}%)`
-        );
+      const minIncrease = (growth * (rate / 100)) / (1 + rate / 100);
+      if (minIncrease >= 0.01 && (taxAfter ?? 0) + 0.02 < (taxBefore ?? 0) + minIncrease) {
+        problems.push(`tax amount ${taxAfter ?? 0} did not rise with the added taxable amount (rate ${rate}%)`);
       }
     }
   }
-  if (!problems.length) return;
-  throw new Error(`Invoice ${invoiceLabel(after)} tax check failed after the line edit: ${problems.join('; ')}.`);
+  const detail = problems.length
+    ? problems.join('; ')
+    : `Tax ${taxBefore ?? 'unknown'} before, ${taxAfter ?? 'unknown'} after.`;
+  const taxCheck = allowTaxChange && problems.length ? `allowTaxChange was set. ${detail}` : detail;
+  if (problems.length && !allowTaxChange) {
+    throw new Error(`Invoice ${invoiceLabel(after)} tax check failed after the line edit: ${detail}.`);
+  }
+  return { allowTaxChange, taxBefore, taxAfter, taxDropped, taxCheck };
 }
 
 function assertLineMutationDocument(query: string, operation: string): void {
@@ -1094,6 +1138,10 @@ function lineEditRequest(input: InvoiceLineEditRequest, removes: string[]): Invo
   };
 }
 
+export type InvoiceEditOutcome = InvoiceTaxComparison & {
+  invoice: JobberInvoiceSummary;
+};
+
 export async function editInvoice(
   input: {
     invoiceId?: string | null;
@@ -1109,7 +1157,7 @@ export async function editInvoice(
     allowTaxChange?: boolean | null;
   },
   deps?: JobberDeps
-): Promise<JobberInvoiceSummary> {
+): Promise<InvoiceEditOutcome> {
   const lineEdit = invoiceLineItemsRequested(input);
   const attributes = buildInvoiceEditInput(input);
   const existing = await getInvoice(
@@ -1143,7 +1191,15 @@ export async function editInvoice(
     if (!payload?.invoice?.id) throw new Error('Jobber invoiceEdit returned no invoice');
   }
   if (!lineEdit) {
-    return getInvoice({ invoiceId: existing.id, includeLineItems: true }, deps);
+    const updated = await getInvoice({ invoiceId: existing.id, includeLineItems: true }, deps);
+    return {
+      invoice: updated,
+      allowTaxChange: input.allowTaxChange === true,
+      taxBefore: existing.amounts?.taxAmount ?? null,
+      taxAfter: updated.amounts?.taxAmount ?? null,
+      taxDropped: moneyDropped(existing.amounts?.taxAmount ?? null, updated.amounts?.taxAmount ?? null),
+      taxCheck: `Tax ${existing.amounts?.taxAmount ?? 'unknown'} before, ${updated.amounts?.taxAmount ?? 'unknown'} after.`,
+    };
   }
 
   let baseline = existing;
@@ -1173,13 +1229,13 @@ export async function editInvoice(
   }
   try {
     assertInvoiceLineEditResult(baseline, updated, requested);
-    assertInvoiceTaxHeld(baseline, updated, { allowTaxChange: input.allowTaxChange === true });
+    const tax = compareInvoiceTax(baseline, updated, { allowTaxChange: input.allowTaxChange === true });
+    return { invoice: updated, ...tax };
   } catch (error) {
     if (error instanceof InvoiceLinePostWriteError) throw error;
     const reason = error instanceof Error ? error.message : String(error);
     throw new InvoiceLinePostWriteError(reason, updated);
   }
-  return updated;
 }
 
 async function loadJobLineItems(jobId: string, deps?: JobberDeps): Promise<InvoiceLineDraft[]> {
