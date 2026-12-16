@@ -1,7 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import type { JobberInvoiceSummary } from './mcp-invoices.ts';
 import {
+  INVOICE_CREATE_LINE_ITEMS,
+  INVOICE_DELETE_LINE_ITEMS,
+  INVOICE_EDIT_LINE_ITEMS,
+  assertDraftInvoiceLineEdits,
   assertInvoiceEditKeepsDraft,
+  assertInvoiceLineEditResult,
   assertInvoiceWriteDoesNotDeliver,
   assertNoInvoicePaymentOptions,
   buildInvoiceEditInput,
@@ -10,6 +16,9 @@ import {
   editInvoice,
   invoiceCreatePaymentFieldRejected,
   parseInvoiceLineDrafts,
+  parseInvoiceLineUpdates,
+  toInvoiceCreateLineItems,
+  toInvoiceEditLineItems,
 } from './mcp-invoice-writes.ts';
 
 const INVOICE_ID = 'Z2lkOi8vSm9iYmVyL0ludm9pY2UvNTgwNg';
@@ -83,7 +92,7 @@ describe('invoice write builders', () => {
     });
   });
 
-  it('refuses add, update, and remove line items', () => {
+  it('keeps line items off InvoiceEditInput', () => {
     const fee = parseInvoiceLineDrafts(
       [
         {
@@ -96,17 +105,67 @@ describe('invoice write builders', () => {
       ],
       'addLineItems'
     );
-    const message = /Jobber's API cannot edit invoice line items; use the Jobber web UI\./;
-    assert.throws(() => buildInvoiceEditInput({ addLineItems: fee, allowCardPayments: true }), message);
-    assert.throws(
-      () =>
-        buildInvoiceEditInput({
-          updateLineItems: [{ lineItemId: 'li-1', name: 'Pump', quantity: 1, unitPrice: 100 }],
-        }),
-      message
+    assert.deepEqual(buildInvoiceEditInput({ addLineItems: fee, allowCardPayments: true }), {
+      allowClientHubCreditCardPayments: true,
+    });
+    assert.deepEqual(
+      buildInvoiceEditInput({
+        updateLineItems: [{ lineItemId: 'li-1', name: 'Pump', quantity: 1, unitPrice: 100 }],
+      }),
+      {}
     );
-    assert.throws(() => buildInvoiceEditInput({ removeLineItemIds: ['li-1'] }), message);
+    assert.deepEqual(buildInvoiceEditInput({ removeLineItemIds: ['li-1'] }), {});
     assert.throws(() => buildInvoiceEditInput({}), /message, taxRateId/);
+  });
+
+  it('maps invoice line creates and edits onto the live input fields', () => {
+    const lines = parseInvoiceLineDrafts(
+      [
+        {
+          name: 'Goulds 25GBC',
+          description: '1 HP',
+          quantity: 1,
+          unitPrice: 899,
+          taxable: true,
+          productOrServiceId: 'prod-25gbc',
+          saveToProductsAndServices: false,
+          optional: true,
+        },
+      ],
+      'addLineItems'
+    );
+    const created = toInvoiceCreateLineItems(lines);
+    assert.deepEqual(created, [
+      {
+        name: 'Goulds 25GBC',
+        description: '1 HP',
+        quantity: 1,
+        unitPrice: 899,
+        taxable: true,
+        saveToProductsAndServices: false,
+        productOrServiceId: 'prod-25gbc',
+      },
+    ]);
+    assert.equal(JSON.stringify(created).includes('optional'), false);
+    assert.equal(JSON.stringify(created).includes('requireReferralCreditToFit'), false);
+    const edits = toInvoiceEditLineItems(
+      parseInvoiceLineUpdates([{ lineItemId: 'li-1', unitPrice: 40, taxable: false }])
+    );
+    assert.deepEqual(edits, [{ lineItemId: 'li-1', unitPrice: 40, taxable: false }]);
+    assert.equal(JSON.stringify(edits).includes('saveToProductsAndServices'), false);
+    assert.throws(
+      () => parseInvoiceLineDrafts([{ name: 'Pump', quantity: 1, unitPrice: 1, saveToProductsAndServices: true }], 'addLineItems'),
+      /cannot be true/
+    );
+    assert.throws(
+      () => parseInvoiceLineUpdates([{ lineItemId: 'li-1', category: 'PRODUCT', name: 'Pump' }]),
+      /cannot be changed/
+    );
+    assert.doesNotThrow(() => assertInvoiceWriteDoesNotDeliver(INVOICE_CREATE_LINE_ITEMS));
+    assert.doesNotThrow(() => assertInvoiceWriteDoesNotDeliver(INVOICE_EDIT_LINE_ITEMS));
+    assert.doesNotThrow(() => assertInvoiceWriteDoesNotDeliver(INVOICE_DELETE_LINE_ITEMS));
+    assert.equal(/invoiceMarkAsSent|issuedDate|requireReferralCreditToFit/.test(INVOICE_CREATE_LINE_ITEMS), false);
+    assert.equal(/saveToProductsAndServices/.test(INVOICE_EDIT_LINE_ITEMS), false);
   });
 
   it('builds an unsent invoice create from a job', () => {
@@ -243,12 +302,37 @@ describe('invoice write builders', () => {
   });
 });
 
+function draftInvoice(extra?: Record<string, unknown>) {
+  return {
+    ...invoiceNode(),
+    invoiceNumber: '6165',
+    invoiceStatus: 'draft',
+    issuedDate: null,
+    message: 'Thanks for having us out.',
+    lineItems: {
+      nodes: [
+        { id: 'li-pump', name: 'Pump', description: 'Existing pump', quantity: 1, unitPrice: 100, taxable: true },
+        { id: 'li-labor', name: 'Labor', description: null, quantity: 2, unitPrice: 50, taxable: false },
+      ],
+    },
+    ...extra,
+  };
+}
+
 describe('editInvoice', () => {
-  it('does not call Jobber when the caller tries to update a line', async () => {
-    let calls = 0;
-    const fetchImpl: typeof fetch = async () => {
-      calls += 1;
-      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+  it('refuses line edits on an issued invoice and does not call a line mutation', async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      bodies.push(String(init?.body || ''));
+      return jsonResponse({
+        data: {
+          invoice: {
+            ...invoiceNode(),
+            invoiceStatus: 'awaiting_payment',
+            issuedDate: '2026-09-01',
+          },
+        },
+      });
     };
     await assert.rejects(
       () =>
@@ -259,9 +343,12 @@ describe('editInvoice', () => {
           },
           { fetchImpl, token: 'test' }
         ),
-      /Jobber's API cannot edit invoice line items; use the Jobber web UI/
+      /only an unsent draft can change lines/
     );
-    assert.equal(calls, 0);
+    assert.equal(
+      bodies.some((body) => /invoiceEdit|invoiceCreateLineItems|invoiceEditLineItems|invoiceDeleteLineItems/.test(body)),
+      false
+    );
   });
 
   it('refuses tax and payment edits on an unissued draft and does not call invoiceEdit', async () => {
@@ -375,6 +462,343 @@ describe('editInvoice', () => {
     const variables = (JSON.parse(edit) as { query: string; variables: { input: Record<string, unknown> } }).variables;
     assert.deepEqual(variables.input, { message: 'Thanks for having us out.' });
     assert.ok(bodies.every((body) => !/invoiceMarkAsSent|invoiceSend|sendInvoice/.test(body)));
+  });
+
+  it('adds, edits, and deletes lines on an unsent draft and re-reads them', async () => {
+    const bodies: string[] = [];
+    let reads = 0;
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = String(init?.body || '');
+      bodies.push(body);
+      const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('invoiceCreateLineItems')) {
+        return jsonResponse({
+          data: { invoiceCreateLineItems: { createdLineItems: [{ id: 'li-fee', name: 'Fee' }], userErrors: [] } },
+        });
+      }
+      if (query.includes('invoiceEditLineItems')) {
+        return jsonResponse({
+          data: { invoiceEditLineItems: { modifiedLineItems: [{ id: 'li-pump', name: 'Pump revised' }], userErrors: [] } },
+        });
+      }
+      if (query.includes('invoiceDeleteLineItems')) {
+        return jsonResponse({
+          data: { invoiceDeleteLineItems: { deletedLineItems: [{ id: 'li-labor', name: 'Labor' }], userErrors: [] } },
+        });
+      }
+      if (query.includes('invoiceEdit(')) {
+        return jsonResponse({ errors: [{ message: 'invoiceEdit must not run for a line-only edit' }] });
+      }
+      if (query.includes('invoice(id:')) {
+        reads += 1;
+        const after = reads > 1;
+        return jsonResponse({
+          data: {
+            invoice: draftInvoice(
+              after
+                ? {
+                    lineItems: {
+                      nodes: [
+                        {
+                          id: 'li-pump',
+                          name: 'Pump revised',
+                          description: 'Existing pump',
+                          quantity: 1,
+                          unitPrice: 80,
+                          taxable: true,
+                        },
+                        {
+                          id: 'li-fee',
+                          name: 'Fee',
+                          description: 'Card',
+                          quantity: 1,
+                          unitPrice: 10,
+                          taxable: false,
+                        },
+                      ],
+                    },
+                  }
+                : undefined
+            ),
+          },
+        });
+      }
+      return jsonResponse({ errors: [{ message: `unexpected ${query.slice(0, 80)}` }] });
+    };
+
+    const invoice = await editInvoice(
+      {
+        invoiceId: INVOICE_ID,
+        addLineItems: [
+          {
+            name: 'Fee',
+            description: 'Card',
+            quantity: 1,
+            unitPrice: 10,
+            taxable: false,
+            productOrServiceId: 'prod-fee',
+          },
+        ],
+        updateLineItems: [{ lineItemId: 'li-pump', name: 'Pump revised', unitPrice: 80 }],
+        removeLineItemIds: ['li-labor'],
+      },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(invoice.invoiceStatus, 'draft');
+    assert.equal(invoice.issuedDate, null);
+    assert.deepEqual(
+      invoice.lineItems?.map((line) => line.id),
+      ['li-pump', 'li-fee']
+    );
+    const operations = bodies.map((body) => {
+      const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('invoiceCreateLineItems')) return 'create';
+      if (query.includes('invoiceEditLineItems')) return 'edit';
+      if (query.includes('invoiceDeleteLineItems')) return 'delete';
+      if (query.includes('invoice(id:')) return 'read';
+      return query.slice(0, 40);
+    });
+    assert.deepEqual(operations, ['read', 'create', 'edit', 'delete', 'read']);
+    const create = JSON.parse(bodies[1]) as { variables: { input: Record<string, unknown> } };
+    assert.deepEqual(create.variables.input, {
+      lineItems: [
+        {
+          name: 'Fee',
+          description: 'Card',
+          quantity: 1,
+          unitPrice: 10,
+          taxable: false,
+          saveToProductsAndServices: false,
+          productOrServiceId: 'prod-fee',
+        },
+      ],
+    });
+    const edit = JSON.parse(bodies[2]) as { variables: { input: { lineItems: Array<Record<string, unknown>> } } };
+    assert.deepEqual(edit.variables.input.lineItems, [{ lineItemId: 'li-pump', name: 'Pump revised', unitPrice: 80 }]);
+    assert.equal(JSON.stringify(edit.variables).includes('saveToProductsAndServices'), false);
+    const remove = JSON.parse(bodies[3]) as { variables: { input: Record<string, unknown> } };
+    assert.deepEqual(remove.variables.input, { lineItemIds: ['li-labor'] });
+    const mutations = bodies.filter((body) => body.includes('mutation'));
+    assert.ok(mutations.every((body) => !/invoiceMarkAsSent|requireReferralCreditToFit|\bissuedDate\b/.test(body)));
+  });
+
+  it('fails when a line edit leaves the draft and when the lines do not match', async () => {
+    const issuedAfter = async () => {
+      let reads = 0;
+      const fetchImpl: typeof fetch = async (_url, init) => {
+        const query = (JSON.parse(String(init?.body || '')) as { query?: string }).query || '';
+        if (query.includes('invoiceEditLineItems')) {
+          return jsonResponse({
+            data: { invoiceEditLineItems: { modifiedLineItems: [], userErrors: [] } },
+          });
+        }
+        reads += 1;
+        return jsonResponse({
+          data: {
+            invoice: draftInvoice(
+              reads > 1
+                ? { invoiceStatus: 'awaiting_payment', issuedDate: '2026-12-16', }
+                : undefined
+            ),
+          },
+        });
+      };
+      await editInvoice(
+        { invoiceId: INVOICE_ID, updateLineItems: [{ lineItemId: 'li-pump', unitPrice: 80 }] },
+        { fetchImpl, token: 'test' }
+      );
+    };
+    await assert.rejects(issuedAfter, /no longer an unsent draft after a line-item edit/);
+
+    let reads = 0;
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const query = (JSON.parse(String(init?.body || '')) as { query?: string }).query || '';
+      if (query.includes('invoiceEditLineItems')) {
+        return jsonResponse({ data: { invoiceEditLineItems: { modifiedLineItems: [], userErrors: [] } } });
+      }
+      reads += 1;
+      return jsonResponse({ data: { invoice: draftInvoice() } });
+    };
+    await assert.rejects(
+      () =>
+        editInvoice(
+          { invoiceId: INVOICE_ID, updateLineItems: [{ lineItemId: 'li-pump', unitPrice: 80 }] },
+          { fetchImpl, token: 'test' }
+        ),
+      /unitPrice is 100/
+    );
+    assert.ok(reads >= 2);
+  });
+
+  it('does not send line mutations when the edit would remove every line or names a missing id', async () => {
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const query = (JSON.parse(String(init?.body || '')) as { query?: string }).query || '';
+      calls.push(query.includes('invoice(id:') ? 'read' : 'mutation');
+      return jsonResponse({ data: { invoice: draftInvoice() } });
+    };
+    await assert.rejects(
+      () =>
+        editInvoice(
+          { invoiceId: INVOICE_ID, removeLineItemIds: ['li-pump', 'li-labor'] },
+          { fetchImpl, token: 'test' }
+        ),
+      /Refusing to delete every line item/
+    );
+    await assert.rejects(
+      () =>
+        editInvoice(
+          { invoiceId: INVOICE_ID, updateLineItems: [{ lineItemId: 'missing', name: 'Nope' }] },
+          { fetchImpl, token: 'test' }
+        ),
+      /not on invoice 6165/
+    );
+    assert.deepEqual(calls, ['read', 'read']);
+  });
+
+  it('does not send line mutations when invoiceEdit issues the draft first', async () => {
+    const bodies: string[] = [];
+    let reads = 0;
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = String(init?.body || '');
+      bodies.push(body);
+      const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('invoiceCreateLineItems') || query.includes('invoiceEditLineItems')) {
+        return jsonResponse({ errors: [{ message: 'line mutation must not run' }] });
+      }
+      if (query.includes('invoiceEdit(')) {
+        return jsonResponse({
+          data: {
+            invoiceEdit: {
+              invoice: { id: INVOICE_ID, invoiceNumber: '6165', invoiceStatus: 'awaiting_payment' },
+              userErrors: [],
+            },
+          },
+        });
+      }
+      reads += 1;
+      return jsonResponse({
+        data: {
+          invoice: draftInvoice(reads > 1 ? { invoiceStatus: 'awaiting_payment', issuedDate: '2026-12-16' } : undefined),
+        },
+      });
+    };
+    await assert.rejects(
+      () =>
+        editInvoice(
+          {
+            invoiceId: INVOICE_ID,
+            message: 'Thanks for having us out.',
+            addLineItems: [{ name: 'Fee', quantity: 1, unitPrice: 10, taxable: false }],
+          },
+          { fetchImpl, token: 'test' }
+        ),
+      /no longer an unsent draft after invoiceEdit/
+    );
+    assert.equal(bodies.some((body) => body.includes('invoiceCreateLineItems')), false);
+    assert.equal(bodies.some((body) => body.includes('invoiceEdit(')), true);
+  });
+
+  it('reports a userError and still checks that the invoice stayed a draft', async () => {
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const query = (JSON.parse(String(init?.body || '')) as { query?: string }).query || '';
+      if (query.includes('invoiceEditLineItems')) {
+        return jsonResponse({
+          data: { invoiceEditLineItems: { modifiedLineItems: [], userErrors: [{ message: 'Quantity is invalid' }] } },
+        });
+      }
+      return jsonResponse({ data: { invoice: draftInvoice() } });
+    };
+    await assert.rejects(
+      () =>
+        editInvoice(
+          { invoiceId: INVOICE_ID, updateLineItems: [{ lineItemId: 'li-pump', quantity: 2 }] },
+          { fetchImpl, token: 'test' }
+        ),
+      /Quantity is invalid.*still an unsent draft/
+    );
+  });
+});
+
+describe('invoice line edit guards', () => {
+  function summary(
+    lineItems: JobberInvoiceSummary['lineItems'],
+    extra?: Partial<JobberInvoiceSummary>
+  ): JobberInvoiceSummary {
+    return {
+      id: INVOICE_ID,
+      invoiceNumber: '6165',
+      subject: null,
+      message: null,
+      invoiceStatus: 'draft',
+      issuedDate: null,
+      dueDate: null,
+      createdAt: null,
+      total: 100,
+      balance: 100,
+      amounts: {
+        subtotal: 100,
+        discountAmount: 0,
+        taxAmount: 0,
+        total: 100,
+        paymentsTotal: 0,
+        invoiceBalance: 100,
+        balance: 100,
+      },
+      publicUrl: null,
+      paymentUrl: null,
+      jobberWebUri: null,
+      taxRate: null,
+      allowCardPayments: null,
+      allowAchPayments: null,
+      client: null,
+      unpaid: false,
+      overdue: false,
+      lineItems,
+      ...extra,
+    };
+  }
+
+  const pump = { id: 'li-pump', name: 'Pump', description: 'Existing pump', quantity: 1, unitPrice: 100, taxable: true };
+  const labor = { id: 'li-labor', name: 'Labor', description: null, quantity: 2, unitPrice: 50, taxable: false };
+
+  it('refuses wiping every line, unknown ids, and edit-plus-delete', () => {
+    const invoice = summary([pump, labor]);
+    assert.throws(
+      () => assertDraftInvoiceLineEdits(invoice, { removes: ['li-pump', 'li-labor'] }),
+      /delete every line item/
+    );
+    assert.doesNotThrow(() =>
+      assertDraftInvoiceLineEdits(invoice, { removes: ['li-pump', 'li-labor'], addCount: 1 })
+    );
+    assert.throws(() => assertDraftInvoiceLineEdits(invoice, { removes: ['missing'] }), /not on invoice 6165/);
+    assert.throws(
+      () =>
+        assertDraftInvoiceLineEdits(invoice, {
+          updates: [{ lineItemId: 'li-pump', name: 'X' }],
+          removes: ['li-pump'],
+        }),
+      /cannot be edited and deleted/
+    );
+  });
+
+  it('fails the re-read when the invoice left draft or a requested field did not stick', () => {
+    const before = summary([pump, labor]);
+    const issued = summary([pump], { invoiceStatus: 'paid', issuedDate: '2026-12-16' });
+    assert.throws(
+      () => assertInvoiceLineEditResult(before, issued, { removeLineItemIds: ['li-labor'] }),
+      /no longer an unsent draft/
+    );
+    const mismatched = summary([{ ...pump, unitPrice: 100 }, labor]);
+    assert.throws(
+      () => assertInvoiceLineEditResult(before, mismatched, { updateLineItems: [{ lineItemId: 'li-pump', unitPrice: 80 }] }),
+      /unitPrice is 100/
+    );
+    assert.doesNotThrow(() =>
+      assertInvoiceLineEditResult(before, summary([{ ...pump, name: 'Pump revised' }, labor]), {
+        updateLineItems: [{ lineItemId: 'li-pump', name: 'Pump revised' }],
+      })
+    );
   });
 });
 

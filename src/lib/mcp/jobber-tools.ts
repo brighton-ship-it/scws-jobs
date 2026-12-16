@@ -2,7 +2,7 @@
  * MCP tools for shop bots.
  *
  * Clients (search, create, property, property address edit), users, unsent quote drafts, product
- * lookup, invoice reads plus unsent invoice drafts and tax/Client Hub edits,
+ * lookup, invoice reads plus unsent invoice drafts, draft line-item edits, and tax/Client Hub edits,
  * requests (search, create, assessment schedule), job reads plus one-off
  * create, visit schedule, and close, task list plus task create (dryRun
  * defaults to true; taskEdit and taskDelete are not called), notes, tax
@@ -89,7 +89,7 @@ import { isQboWriteTool } from '../quickbooks/write-payloads.ts';
 import { callQboWriteTool, QBO_WRITE_MCP_TOOLS } from './qbo-write-tools.ts';
 
 export const JOBBER_MCP_SERVER_NAME = 'scws-jobber';
-export const JOBBER_MCP_SERVER_VERSION = '1.18.0';
+export const JOBBER_MCP_SERVER_VERSION = '1.19.0';
 
 export const FORBIDDEN_JOBBER_MCP_TOOLS = [
   'send_quote',
@@ -143,7 +143,7 @@ export const FORBIDDEN_JOBBER_MCP_TOOLS = [
 export const JOBBER_MCP_INSTRUCTIONS = [
   'Shared SCWS Jobber gateway. Quote and invoice creates stay unsent. close_job marks a job closed. cancel_job, cancel_visit, and reschedule_visit are guarded (explicit ids, reason, refuse invoiced/paid/completed unless force, dryRun, audit log). create_client, create_property, edit_property, create_request, create_job, create_visit, create_note, and create_task write records. create_task and edit_property dryRun default to true. edit_property calls propertyEdit for the address only and cannot set a primary property. Nothing emails, texts, or notifies a client.',
   'Never send, approve, or convert quotes. delete_quote_draft removes an unsent draft only, via quoteDelete or via quoteArchive when quoteDelete is not in the schema, and refuses sent, approved, converted, and archived quotes. Never send or mark an invoice sent. Never call jobComplete (removed). Never collect a payment. Never touch payroll. Never turn on a notify, reminder, or booking-confirmation flag.',
-  'create_invoice_draft sets tax as tax.taxRateId (not a top-level InvoiceCreateInput field) plus allowCardPayments, allowAchPayments, and allowPartialPayments. issuedDate is omitted. edit_invoice refuses tax and those payment settings while issuedDate is empty, because that edit has issued drafts. A message-only edit stays a draft. Invoice line items cannot be edited. Never send, mark sent, record, or collect a payment.',
+  'create_invoice_draft sets tax as tax.taxRateId (not a top-level InvoiceCreateInput field) plus allowCardPayments, allowAchPayments, and allowPartialPayments. issuedDate is omitted. edit_invoice refuses tax and those payment settings while issuedDate is empty, because that edit has issued drafts. A message-only edit stays a draft. addLineItems, updateLineItems, and removeLineItemIds edit lines only on an unsent draft (no issuedDate and status draft) via invoiceCreateLineItems, invoiceEditLineItems, and invoiceDeleteLineItems. The invoice is re-read afterward and the call fails if it left draft or the lines do not match. Line edits are refused on issued, sent, paid, and other non-draft invoices. Never send, mark sent, record, or collect a payment.',
   'Customer-facing title/message must not include GP FLAG math.',
   'create_client refuses when the same email or full name already exists unless force=true. Look up an existing client before creating a draft.',
   'list_users returns team member ids. Pass those ids as assigneeIds. Assessment and visit times are America/Los_Angeles.',
@@ -178,6 +178,24 @@ const LINE_ITEM_SCHEMA = {
     productOrServiceId: {
       type: 'string',
       description: 'Jobber product or service id from search_products.',
+    },
+  },
+};
+
+const INVOICE_ADD_LINE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['name', 'quantity', 'unitPrice'],
+  properties: {
+    name: { type: 'string', description: 'Line name as it should appear on the invoice' },
+    description: { type: 'string' },
+    quantity: { type: 'number' },
+    unitPrice: { type: 'number', description: 'Street sell price.' },
+    taxable: { type: 'boolean', description: 'Defaults to true when omitted.' },
+    productOrServiceId: {
+      type: 'string',
+      description:
+        'Catalog id from search_products. Sent on invoiceCreateLineItems. saveToProductsAndServices is always false.',
     },
   },
 };
@@ -680,7 +698,7 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'edit_invoice',
     description:
-      'Edit an existing Jobber invoice via invoiceEdit. Sets optional message (client-facing body). taxRateId and Client Hub settings allowCardPayments, allowAchPayments, and allowPartialPayments are applied only when the invoice already has an issuedDate. On an unissued draft those fields are refused: invoiceEdit of tax or payment settings has set issuedDate and moved drafts to awaiting_payment. Set them on create_invoice_draft instead. A message-only edit stays a draft. addLineItems, updateLineItems, and removeLineItemIds are rejected. Does not send, email, text, mark sent, record, or collect a payment.',
+      'Edit an existing Jobber invoice. Sets optional message (client-facing body) via invoiceEdit. taxRateId and Client Hub settings allowCardPayments, allowAchPayments, and allowPartialPayments are applied only when the invoice already has an issuedDate. On an unissued draft those fields are refused: invoiceEdit of tax or payment settings has set issuedDate and moved drafts to awaiting_payment. Set them on create_invoice_draft instead. A message-only edit stays a draft. addLineItems, updateLineItems, and removeLineItemIds change lines only on an unsent draft (no issuedDate, status draft) via invoiceCreateLineItems, invoiceEditLineItems, and invoiceDeleteLineItems. Line edits are refused on issued, sent, paid, and other non-draft invoices. After a line edit the invoice is re-read and the call fails if it left draft or the lines do not match. Does not send, email, text, mark sent, record, or collect a payment.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -693,8 +711,9 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
         },
         addLineItems: {
           type: 'array',
-          items: LINE_ITEM_SCHEMA,
-          description: "Rejected. Jobber's API cannot edit invoice line items; use the Jobber web UI.",
+          items: INVOICE_ADD_LINE_SCHEMA,
+          description:
+            'Lines to add on an unsent draft only (invoiceCreateLineItems). saveToProductsAndServices is sent false. optional and recommended are not invoice fields.',
         },
         updateLineItems: {
           type: 'array',
@@ -711,12 +730,14 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
               taxable: { type: 'boolean' },
             },
           },
-          description: "Rejected. Jobber's API cannot edit invoice line items; use the Jobber web UI.",
+          description:
+            'Lines to change on an unsent draft only (invoiceEditLineItems). Pass lineItemId plus only the fields to change. The line id must be on this invoice.',
         },
         removeLineItemIds: {
           type: 'array',
           items: { type: 'string' },
-          description: "Rejected. Jobber's API cannot edit invoice line items; use the Jobber web UI.",
+          description:
+            'Line ids to delete on an unsent draft only (invoiceDeleteLineItems). Refuses a delete that would leave the invoice with no lines. Ids must be on this invoice.',
         },
         taxRateId: {
           type: 'string',
@@ -1792,7 +1813,7 @@ export async function callJobberMcpTool(
         );
         return textResult({
           invoice,
-          note: "Read-only. Use edit_invoice to set message, taxRateId, or Client Hub card, ACH, and partial-payment settings. Jobber's API cannot edit invoice line items; use the Jobber web UI. This gateway cannot send invoices or record payments.",
+          note: 'Read-only. Use edit_invoice to set message, taxRateId, or Client Hub card, ACH, and partial-payment settings, or to add, edit, or delete lines on an unsent draft. Line edits are refused once the invoice is issued, sent, or paid. This gateway cannot send invoices or record payments.',
         });
       }
       case 'edit_invoice': {
@@ -1821,12 +1842,19 @@ export async function callJobberMcpTool(
           },
           deps
         );
+        const lineOps = [
+          addLineItems?.length ? 'invoiceCreateLineItems' : '',
+          updateLineItems?.length ? 'invoiceEditLineItems' : '',
+          removeLineItemIds?.length ? 'invoiceDeleteLineItems' : '',
+        ].filter(Boolean);
         return textResult({
           sent: false,
           emailed: false,
           collected: false,
           invoice,
-          note: 'Updated with invoiceEdit. Tax and Client Hub payment settings are refused while issuedDate is empty. Nothing was emailed, texted, or charged.',
+          note: lineOps.length
+            ? `Updated line items on an unsent draft with ${lineOps.join(', ')}. The invoice was re-read and was still a draft with no issuedDate. Nothing was emailed, texted, marked sent, or charged.`
+            : 'Updated with invoiceEdit. Tax and Client Hub payment settings are refused while issuedDate is empty. Nothing was emailed, texted, or charged.',
         });
       }
       case 'create_invoice_draft': {

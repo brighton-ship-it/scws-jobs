@@ -38,16 +38,19 @@
  *   lines with quoteCreateLineItems, not quoteEditLineItems.
  * - InvoiceEditInput does not take line items. A live invoiceEdit on
  *   2025-04-16 was rejected: lineItemsToEdit is not defined on
- *   InvoiceEditInput. The public introspection at API version 2025-01-20
- *   (hightreequency/jobberschema) lists InvoiceEditInput as message,
- *   taxRateId, discount, allowClientHubCreditCardPayments,
- *   allowClientHubAchPayments, invoiceNumber, issuedDate, dueDetails,
- *   subject, contractDisclaimer, customFields, allowReviewRequest,
- *   salespersonId, allowPartialPayments. That schema has
- *   quoteCreateLineItems / quoteEditLineItems / quoteDeleteLineItems and
- *   the same trio for jobs and visits. It has no invoiceCreateLineItems,
- *   invoiceEditLineItems, or invoiceDeleteLineItems. Those names are
- *   unverified on later API versions and are not called.
+ *   InvoiceEditInput. Line adds, edits, and deletes use separate mutations,
+ *   confirmed by unauthenticated introspection on 2026-12-16. The input and
+ *   payload fields were identical on 2023-11-15, 2025-01-20, 2025-04-16
+ *   (this gateway's pin), 2026-05-12, and 2026-11-26:
+ *   invoiceCreateLineItems(invoiceId, input: { lineItems }),
+ *   invoiceEditLineItems(invoiceId, input: { lineItems }),
+ *   invoiceDeleteLineItems(invoiceId, input: { lineItemIds }).
+ *   InvoiceCreateLineItemLineItemInput requires name, quantity, unitPrice,
+ *   and saveToProductsAndServices (this gateway always sends false).
+ *   InvoiceEditLineItemLineItemInput requires lineItemId and has no
+ *   saveToProductsAndServices. No real invoice was edited to confirm whether
+ *   these mutations set issuedDate. edit_invoice re-reads and fails if the
+ *   invoice leaves draft.
  * - taxRateId, allowClientHubCreditCardPayments, allowClientHubAchPayments,
  *   allowPartialPayments, and message are on InvoiceEditInput in that
  *   introspection. edit_invoice maps allowCardPayments, allowAchPayments,
@@ -65,7 +68,7 @@ import {
   jobberGraphql,
   jobberUserErrors,
 } from './client.ts';
-import { getInvoice, type JobberInvoiceSummary } from './mcp-invoices.ts';
+import { getInvoice, normalizeInvoiceStatus, type JobberInvoiceSummary } from './mcp-invoices.ts';
 import { getJob } from './mcp-jobs.ts';
 import type { JobberDeps } from './quotes.ts';
 
@@ -120,6 +123,41 @@ const INVOICE_CREATE = `
   }
 `;
 
+/**
+ * Live schema 2025-04-16 (and the other versions checked on 2026-12-16).
+ * input is InvoiceCreateLineItemsLineItemsInput. requireReferralCreditToFit
+ * is omitted so the default false is left alone. saveToProductsAndServices
+ * is required on each line and is always false.
+ */
+export const INVOICE_CREATE_LINE_ITEMS = `
+  mutation McpInvoiceCreateLineItems($invoiceId: EncodedId!, $input: InvoiceCreateLineItemsLineItemsInput!) {
+    invoiceCreateLineItems(invoiceId: $invoiceId, input: $input) {
+      createdLineItems { id name }
+      userErrors { message path }
+    }
+  }
+`;
+
+/** InvoiceEditLineItemLineItemInput. Only fields the caller passed are sent. */
+export const INVOICE_EDIT_LINE_ITEMS = `
+  mutation McpInvoiceEditLineItems($invoiceId: EncodedId!, $input: InvoiceEditLineItemsLineItemsInput!) {
+    invoiceEditLineItems(invoiceId: $invoiceId, input: $input) {
+      modifiedLineItems { id name }
+      userErrors { message path }
+    }
+  }
+`;
+
+/** InvoiceDeleteLineItemsInput.lineItemIds. Referral-credit flag is omitted. */
+export const INVOICE_DELETE_LINE_ITEMS = `
+  mutation McpInvoiceDeleteLineItems($invoiceId: EncodedId!, $input: InvoiceDeleteLineItemsInput!) {
+    invoiceDeleteLineItems(invoiceId: $invoiceId, input: $input) {
+      deletedLineItems { id name }
+      userErrors { message path }
+    }
+  }
+`;
+
 const JOB_LINES = `
   query McpJobLinesForInvoice($id: EncodedId!) {
     job(id: $id) {
@@ -148,6 +186,8 @@ export type InvoiceLineDraft = {
   quantity: number;
   unitPrice: number;
   taxable: boolean;
+  /** Sent only on invoiceCreateLineItems. invoiceCreate still omits it. */
+  productOrServiceId?: string;
 };
 
 export type InvoiceLineUpdate = {
@@ -182,18 +222,6 @@ export function assertInvoiceWriteDoesNotDeliver(query: string): void {
   }
 }
 
-/**
- * Line-item writes are not sent. Sources for the refusal:
- * - Live Jobber error (API pin 2025-04-16): lineItemsToEdit is not defined
- *   on InvoiceEditInput.
- * - Public introspection, extensions.versioning.version 2025-01-20: no
- *   line-item fields on InvoiceEditInput, and no invoice*LineItems mutations.
- * invoiceCreateLineItems / invoiceEditLineItems / invoiceDeleteLineItems are
- * unverified and are not called.
- */
-export const INVOICE_LINE_ITEMS_UNSUPPORTED =
-  "Jobber's API cannot edit invoice line items; use the Jobber web UI.";
-
 export function invoiceLineItemsRequested(input: {
   addLineItems?: InvoiceLineDraft[];
   updateLineItems?: InvoiceLineUpdate[];
@@ -218,6 +246,8 @@ function linePayload(line: InvoiceLineDraft): Record<string, unknown> {
     taxable: line.taxable,
   };
   if (line.description?.trim()) row.description = line.description.trim();
+  // productOrServiceId is valid on invoiceCreateLineItems, not on
+  // InvoiceCreationLineItemInput. invoiceCreate must not send it.
   return row;
 }
 
@@ -231,9 +261,6 @@ export function buildInvoiceEditInput(input: {
   allowAchPayments?: boolean | null;
   allowPartialPayments?: boolean | null;
 }): Record<string, unknown> {
-  if (invoiceLineItemsRequested(input)) {
-    throw new Error(INVOICE_LINE_ITEMS_UNSUPPORTED);
-  }
   const attributes: Record<string, unknown> = {};
   // InvoiceEditInput fields from the 2025-01-20 introspection, including message.
   if (typeof input.message === 'string') {
@@ -253,9 +280,9 @@ export function buildInvoiceEditInput(input: {
   if ('issuedDate' in attributes) {
     throw new Error('Invoice edits must not set issuedDate');
   }
-  if (!Object.keys(attributes).length) {
+  if (!Object.keys(attributes).length && !invoiceLineItemsRequested(input)) {
     throw new Error(
-      'edit_invoice needs message, taxRateId, allowCardPayments, allowAchPayments, or allowPartialPayments.'
+      'edit_invoice needs message, taxRateId, allowCardPayments, allowAchPayments, allowPartialPayments, addLineItems, updateLineItems, or removeLineItemIds.'
     );
   }
   return attributes;
@@ -380,15 +407,34 @@ export function parseInvoiceLineDrafts(value: unknown, field: string): InvoiceLi
       throw new Error(`${field}[${index}].quantity must be a positive number`);
     }
     if (unitPrice == null) throw new Error(`${field}[${index}].unitPrice must be a number`);
+    if (row.saveToProductsAndServices === true) {
+      throw new Error(
+        `${field}[${index}].saveToProductsAndServices cannot be true. Invoice lines do not create catalog items.`
+      );
+    }
+    const productOrServiceId =
+      typeof row.productOrServiceId === 'string' && row.productOrServiceId.trim()
+        ? row.productOrServiceId.trim()
+        : undefined;
     return {
       name,
       description: typeof row.description === 'string' ? row.description : undefined,
       quantity,
       unitPrice,
       taxable: row.taxable === false ? false : true,
+      productOrServiceId,
     };
   });
 }
+
+const INVOICE_LINE_UPDATE_FIELDS = new Set([
+  'lineItemId',
+  'name',
+  'description',
+  'quantity',
+  'unitPrice',
+  'taxable',
+]);
 
 export function parseInvoiceLineUpdates(value: unknown): InvoiceLineUpdate[] {
   if (!Array.isArray(value) || !value.length) {
@@ -396,6 +442,11 @@ export function parseInvoiceLineUpdates(value: unknown): InvoiceLineUpdate[] {
   }
   return value.map((item, index) => {
     const row = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+    for (const key of Object.keys(row)) {
+      if (!INVOICE_LINE_UPDATE_FIELDS.has(key)) {
+        throw new Error(`updateLineItems[${index}].${key} cannot be changed on an invoice line`);
+      }
+    }
     const lineItemId = typeof row.lineItemId === 'string' ? row.lineItemId.trim() : '';
     if (!lineItemId) throw new Error(`updateLineItems[${index}].lineItemId is required`);
     const update: InvoiceLineUpdate = { lineItemId };
@@ -453,6 +504,354 @@ function userErrorText(payload: { userErrors?: Array<{ message?: string }> } | n
   return jobberUserErrors(payload).join('; ');
 }
 
+type InvoiceLineEditRequest = {
+  addLineItems?: InvoiceLineDraft[];
+  updateLineItems?: InvoiceLineUpdate[];
+  removeLineItemIds?: string[];
+};
+
+const LINE_NUMBER_EPSILON = 0.0001;
+
+function invoiceLabel(invoice: { id?: string; invoiceNumber?: string | number | null }): string {
+  return String(invoice.invoiceNumber ?? invoice.id ?? 'invoice');
+}
+
+export function isUnsentDraftInvoice(invoice: {
+  issuedDate?: string | null;
+  invoiceStatus?: string | null;
+}): boolean {
+  return isUnissuedInvoice(invoice) && normalizeInvoiceStatus(invoice.invoiceStatus) === 'draft';
+}
+
+export function assertInvoiceLineEditsOnDraft(invoice: JobberInvoiceSummary): void {
+  if (isUnsentDraftInvoice(invoice)) return;
+  throw new Error(
+    `Refusing to edit line items on invoice ${invoiceLabel(invoice)}: only an unsent draft can change lines (status=${invoice.invoiceStatus || 'unknown'}, issuedDate=${invoice.issuedDate || 'null'}). Issued, sent, paid, and other non-draft invoices are left untouched.`
+  );
+}
+
+export function invoiceLineEditIssuedMessage(invoice: JobberInvoiceSummary): string {
+  return `Invoice ${invoiceLabel(invoice)} is no longer an unsent draft after a line-item edit (status=${invoice.invoiceStatus || 'unknown'}, issuedDate=${invoice.issuedDate || 'null'}). invoiceMarkAsSent was not called. This gateway will not send, mark sent, or change tax or payment settings to undo it.`;
+}
+
+function invoiceLineIds(invoice: JobberInvoiceSummary): string[] {
+  return (invoice.lineItems || []).map((line) => (line.id ? String(line.id) : '')).filter(Boolean);
+}
+
+/**
+ * Line ids must belong to this invoice. Deleting every line is refused.
+ * An add in the same call counts as a line that would remain. Adds run
+ * before deletes. A line cannot be edited and deleted together.
+ */
+export function assertDraftInvoiceLineEdits(
+  invoice: JobberInvoiceSummary,
+  input: { updates?: InvoiceLineUpdate[]; removes?: string[]; addCount?: number }
+): void {
+  if (!invoice.lineItems) {
+    throw new Error(`Invoice ${invoiceLabel(invoice)} did not include line items, so line edits were not sent.`);
+  }
+  const ids = new Set(invoiceLineIds(invoice));
+  const label = invoiceLabel(invoice);
+  const updates = input.updates || [];
+  const removes = [...new Set(input.removes || [])];
+  const removeSet = new Set(removes);
+  const seenUpdates = new Set<string>();
+  for (const id of removes) {
+    if (!ids.has(id)) throw new Error(`Line item ${id} is not on invoice ${label}`);
+  }
+  for (const line of updates) {
+    if (seenUpdates.has(line.lineItemId)) {
+      throw new Error(`Line item ${line.lineItemId} is listed more than once in updateLineItems`);
+    }
+    seenUpdates.add(line.lineItemId);
+    if (!ids.has(line.lineItemId)) throw new Error(`Line item ${line.lineItemId} is not on invoice ${label}`);
+    if (removeSet.has(line.lineItemId)) {
+      throw new Error(`Line item ${line.lineItemId} cannot be edited and deleted in the same update`);
+    }
+  }
+  const remaining = ids.size - removes.length + (input.addCount || 0);
+  if (ids.size > 0 && removes.length > 0 && remaining < 1) {
+    throw new Error(
+      `Refusing to delete every line item on invoice ${label}. Add a replacement line in the same update, or leave at least one line.`
+    );
+  }
+}
+
+const INVOICE_CREATE_LINE_KEYS = new Set([
+  'name',
+  'description',
+  'quantity',
+  'unitPrice',
+  'taxable',
+  'saveToProductsAndServices',
+  'productOrServiceId',
+]);
+
+/** InvoiceCreateLineItemLineItemInput. saveToProductsAndServices is always false. */
+export function toInvoiceCreateLineItems(lines: InvoiceLineDraft[]): Array<Record<string, unknown>> {
+  return lines.map((line) => {
+    const item: Record<string, unknown> = {
+      name: line.name,
+      quantity: line.quantity,
+      unitPrice: line.unitPrice,
+      taxable: line.taxable,
+      saveToProductsAndServices: false,
+    };
+    const description = line.description?.trim();
+    if (description) item.description = description;
+    const productOrServiceId = line.productOrServiceId?.trim();
+    if (productOrServiceId) item.productOrServiceId = productOrServiceId;
+    for (const key of Object.keys(item)) {
+      if (!INVOICE_CREATE_LINE_KEYS.has(key)) throw new Error(`Invoice line create cannot send ${key}`);
+    }
+    if (item.saveToProductsAndServices !== false) {
+      throw new Error('Invoice line create must set saveToProductsAndServices false');
+    }
+    return item;
+  });
+}
+
+const INVOICE_EDIT_LINE_KEYS = new Set(['lineItemId', 'name', 'description', 'quantity', 'unitPrice', 'taxable']);
+
+/** Only the fields the caller passed. Never saveToProductsAndServices. */
+export function toInvoiceEditLineItems(lines: InvoiceLineUpdate[]): Array<Record<string, unknown>> {
+  return lines.map((line) => {
+    const item: Record<string, unknown> = { lineItemId: line.lineItemId };
+    if (line.name != null) item.name = line.name;
+    if (line.description != null) item.description = line.description;
+    if (line.quantity != null) item.quantity = line.quantity;
+    if (line.unitPrice != null) item.unitPrice = line.unitPrice;
+    if (typeof line.taxable === 'boolean') item.taxable = line.taxable;
+    for (const key of Object.keys(item)) {
+      if (!INVOICE_EDIT_LINE_KEYS.has(key)) throw new Error(`Invoice line edit cannot send ${key}`);
+    }
+    return item;
+  });
+}
+
+function sameLineNumber(actual: number | null | undefined, expected: number): boolean {
+  return actual != null && Number.isFinite(actual) && Math.abs(actual - expected) <= LINE_NUMBER_EPSILON;
+}
+
+function sameLineText(actual: string | null | undefined, expected: string): boolean {
+  return (actual ?? '').trim() === expected.trim();
+}
+
+export function assertInvoiceLinesMatchRequest(
+  before: JobberInvoiceSummary,
+  after: JobberInvoiceSummary,
+  input: InvoiceLineEditRequest
+): void {
+  const label = invoiceLabel(after);
+  if (!before.lineItems || !after.lineItems) {
+    throw new Error(`Invoice ${label} line edit could not be verified because line items were not returned.`);
+  }
+  const problems: string[] = [];
+  const removes = new Set(input.removeLineItemIds || []);
+  const updates = new Map((input.updateLineItems || []).map((line) => [line.lineItemId, line]));
+  const beforeById = new Map(
+    before.lineItems.filter((line) => line.id).map((line) => [String(line.id), line])
+  );
+  const afterById = new Map(after.lineItems.filter((line) => line.id).map((line) => [String(line.id), line]));
+
+  for (const id of removes) {
+    if (afterById.has(id)) problems.push(`line ${id} is still on the invoice`);
+  }
+  for (const [id, update] of updates) {
+    const line = afterById.get(id);
+    if (!line) {
+      problems.push(`line ${id} is missing after the edit`);
+      continue;
+    }
+    const previous = beforeById.get(id);
+    if (update.name != null && !sameLineText(line.name, update.name)) {
+      problems.push(`line ${id} name is ${line.name ?? 'blank'}`);
+    } else if (update.name == null && previous && !sameLineText(line.name, previous.name || '')) {
+      problems.push(`line ${id} name changed`);
+    }
+    if (update.description != null && !sameLineText(line.description, update.description)) {
+      problems.push(`line ${id} description does not match`);
+    } else if (update.description == null && previous && !sameLineText(line.description, previous.description || '')) {
+      problems.push(`line ${id} description changed`);
+    }
+    if (update.quantity != null && !sameLineNumber(line.quantity, update.quantity)) {
+      problems.push(`line ${id} quantity is ${line.quantity}`);
+    } else if (update.quantity == null && previous?.quantity != null && !sameLineNumber(line.quantity, previous.quantity)) {
+      problems.push(`line ${id} quantity changed`);
+    }
+    if (update.unitPrice != null && !sameLineNumber(line.unitPrice, update.unitPrice)) {
+      problems.push(`line ${id} unitPrice is ${line.unitPrice}`);
+    } else if (
+      update.unitPrice == null &&
+      previous?.unitPrice != null &&
+      !sameLineNumber(line.unitPrice, previous.unitPrice)
+    ) {
+      problems.push(`line ${id} unitPrice changed`);
+    }
+    if (typeof update.taxable === 'boolean' && line.taxable !== update.taxable) {
+      problems.push(`line ${id} taxable is ${String(line.taxable)}`);
+    } else if (typeof update.taxable !== 'boolean' && typeof previous?.taxable === 'boolean' && line.taxable !== previous.taxable) {
+      problems.push(`line ${id} taxable changed`);
+    }
+  }
+  for (const [id, line] of beforeById) {
+    if (removes.has(id) || updates.has(id)) continue;
+    const found = afterById.get(id);
+    if (!found) {
+      problems.push(`untouched line ${id} is missing`);
+      continue;
+    }
+    if (!sameLineText(found.name, line.name || '')) problems.push(`untouched line ${id} name changed`);
+    if (!sameLineText(found.description, line.description || '')) {
+      problems.push(`untouched line ${id} description changed`);
+    }
+    if (line.quantity != null && !sameLineNumber(found.quantity, line.quantity)) {
+      problems.push(`untouched line ${id} quantity changed`);
+    }
+    if (line.unitPrice != null && !sameLineNumber(found.unitPrice, line.unitPrice)) {
+      problems.push(`untouched line ${id} unitPrice changed`);
+    }
+    if (typeof line.taxable === 'boolean' && found.taxable !== line.taxable) {
+      problems.push(`untouched line ${id} taxable changed`);
+    }
+  }
+
+  const added = input.addLineItems || [];
+  const newLines = after.lineItems.filter((line) => !line.id || !beforeById.has(String(line.id)));
+  const used = new Set<number>();
+  added.forEach((want, index) => {
+    const matchAt = newLines.findIndex((line, lineIndex) => {
+      if (used.has(lineIndex)) return false;
+      if (!sameLineText(line.name, want.name)) return false;
+      const wantedDescription = want.description?.trim() || '';
+      if (wantedDescription && !sameLineText(line.description, wantedDescription)) return false;
+      if (!sameLineNumber(line.quantity, want.quantity)) return false;
+      if (!sameLineNumber(line.unitPrice, want.unitPrice)) return false;
+      if (line.taxable !== want.taxable) return false;
+      return true;
+    });
+    if (matchAt < 0) {
+      problems.push(`added line ${index + 1} (${want.name}) was not on the invoice after the edit`);
+      return;
+    }
+    used.add(matchAt);
+  });
+  newLines.forEach((line, lineIndex) => {
+    if (used.has(lineIndex)) return;
+    problems.push(`unexpected line ${line.name || line.id || 'unnamed'} appeared`);
+  });
+
+  if (!problems.length) return;
+  throw new Error(
+    `Invoice ${label} line items do not match the edit: ${problems.join('; ')}. The invoice was re-read after the line-item mutation.`
+  );
+}
+
+export function assertInvoiceLineEditResult(
+  before: JobberInvoiceSummary,
+  after: JobberInvoiceSummary,
+  input: InvoiceLineEditRequest
+): void {
+  const problems: string[] = [];
+  if (!isUnsentDraftInvoice(after)) problems.push(invoiceLineEditIssuedMessage(after));
+  try {
+    assertInvoiceLinesMatchRequest(before, after, input);
+  } catch (error) {
+    problems.push(error instanceof Error ? error.message : String(error));
+  }
+  if (problems.length) throw new Error(problems.join(' '));
+}
+
+function assertLineMutationDocument(query: string, operation: string): void {
+  assertInvoiceWriteDoesNotDeliver(query);
+  if (/invoiceMarkAsSent|\bissuedDate\b|requireReferralCreditToFit/.test(query)) {
+    throw new Error(`${operation} must not issue the invoice or set referral credit`);
+  }
+}
+
+async function runLineMutation(
+  query: string,
+  variables: Record<string, unknown>,
+  operation: string,
+  deps?: JobberDeps
+): Promise<void> {
+  assertLineMutationDocument(query, operation);
+  const input = variables.input;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error(`${operation} requires an input object`);
+  }
+  const keys = Object.keys(input as Record<string, unknown>);
+  const allowed = operation === 'invoiceDeleteLineItems' ? ['lineItemIds'] : ['lineItems'];
+  if (keys.length !== 1 || keys[0] !== allowed[0]) {
+    throw new Error(`${operation} cannot send ${keys.join(', ') || 'an empty input'}`);
+  }
+  const result = await graphql(query, variables, deps);
+  assertNoJobberErrors(result, operation);
+  const message = userErrorText(result.data?.[operation]);
+  if (message) throw new Error(message);
+}
+
+async function applyInvoiceLineEdits(
+  invoiceId: string,
+  input: InvoiceLineEditRequest,
+  deps?: JobberDeps
+): Promise<void> {
+  const adds = input.addLineItems?.length ? toInvoiceCreateLineItems(input.addLineItems) : [];
+  const updates = input.updateLineItems?.length ? toInvoiceEditLineItems(input.updateLineItems) : [];
+  const removes = input.removeLineItemIds?.length ? [...new Set(input.removeLineItemIds)] : [];
+  const steps: Array<{ query: string; variables: Record<string, unknown>; operation: string }> = [];
+  if (adds.length) {
+    steps.push({
+      query: INVOICE_CREATE_LINE_ITEMS,
+      variables: { invoiceId, input: { lineItems: adds } },
+      operation: 'invoiceCreateLineItems',
+    });
+  }
+  if (updates.length) {
+    steps.push({
+      query: INVOICE_EDIT_LINE_ITEMS,
+      variables: { invoiceId, input: { lineItems: updates } },
+      operation: 'invoiceEditLineItems',
+    });
+  }
+  if (removes.length) {
+    steps.push({
+      query: INVOICE_DELETE_LINE_ITEMS,
+      variables: { invoiceId, input: { lineItemIds: removes } },
+      operation: 'invoiceDeleteLineItems',
+    });
+  }
+  let sent = 0;
+  try {
+    for (const step of steps) {
+      await runLineMutation(step.query, step.variables, step.operation, deps);
+      sent += 1;
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    let after: JobberInvoiceSummary;
+    try {
+      after = await getInvoice({ invoiceId, includeLineItems: true }, deps);
+    } catch (readError) {
+      const readReason = readError instanceof Error ? readError.message : String(readError);
+      throw new Error(`${reason} The invoice could not be re-read after the line edit: ${readReason}`);
+    }
+    if (!isUnsentDraftInvoice(after)) {
+      throw new Error(`${invoiceLineEditIssuedMessage(after)} The line-item call also failed: ${reason}`);
+    }
+    const partial = sent > 0 ? ' Earlier line-item mutations in this call may already have been sent.' : '';
+    throw new Error(`${reason} The invoice was re-read and is still an unsent draft.${partial}`);
+  }
+}
+
+function lineEditRequest(input: InvoiceLineEditRequest, removes: string[]): InvoiceLineEditRequest {
+  return {
+    addLineItems: input.addLineItems,
+    updateLineItems: input.updateLineItems,
+    removeLineItemIds: removes,
+  };
+}
+
 export async function editInvoice(
   input: {
     invoiceId?: string | null;
@@ -468,6 +867,7 @@ export async function editInvoice(
   },
   deps?: JobberDeps
 ): Promise<JobberInvoiceSummary> {
+  const lineEdit = invoiceLineItemsRequested(input);
   const attributes = buildInvoiceEditInput(input);
   const existing = await getInvoice(
     {
@@ -478,13 +878,48 @@ export async function editInvoice(
     deps
   );
   assertInvoiceEditKeepsDraft(existing, input);
-  const edited = await graphql(INVOICE_EDIT, { invoiceId: existing.id, input: attributes }, deps);
-  assertNoJobberErrors(edited, 'invoiceEdit');
-  const payload = edited.data?.invoiceEdit;
-  const message = userErrorText(payload);
-  if (message) throw new Error(message);
-  if (!payload?.invoice?.id) throw new Error('Jobber invoiceEdit returned no invoice');
-  return getInvoice({ invoiceId: existing.id, includeLineItems: true }, deps);
+  const removes = input.removeLineItemIds?.length ? [...new Set(input.removeLineItemIds)] : [];
+  if (lineEdit) {
+    assertInvoiceLineEditsOnDraft(existing);
+    assertDraftInvoiceLineEdits(existing, {
+      updates: input.updateLineItems,
+      removes,
+      addCount: input.addLineItems?.length || 0,
+    });
+  }
+  if (Object.keys(attributes).length) {
+    if ('issuedDate' in attributes) throw new Error('Invoice edits must not set issuedDate');
+    const edited = await graphql(INVOICE_EDIT, { invoiceId: existing.id, input: attributes }, deps);
+    assertNoJobberErrors(edited, 'invoiceEdit');
+    const payload = edited.data?.invoiceEdit;
+    const message = userErrorText(payload);
+    if (message) throw new Error(message);
+    if (!payload?.invoice?.id) throw new Error('Jobber invoiceEdit returned no invoice');
+  }
+  if (!lineEdit) {
+    return getInvoice({ invoiceId: existing.id, includeLineItems: true }, deps);
+  }
+
+  let baseline = existing;
+  if (Object.keys(attributes).length) {
+    baseline = await getInvoice({ invoiceId: existing.id, includeLineItems: true }, deps);
+    if (!isUnsentDraftInvoice(baseline)) {
+      throw new Error(
+        `Refusing to edit line items on invoice ${invoiceLabel(baseline)}: it is no longer an unsent draft after invoiceEdit (status=${baseline.invoiceStatus || 'unknown'}, issuedDate=${baseline.issuedDate || 'null'}). Line-item mutations were not sent.`
+      );
+    }
+    assertDraftInvoiceLineEdits(baseline, {
+      updates: input.updateLineItems,
+      removes,
+      addCount: input.addLineItems?.length || 0,
+    });
+  }
+
+  const requested = lineEditRequest(input, removes);
+  await applyInvoiceLineEdits(existing.id, requested, deps);
+  const updated = await getInvoice({ invoiceId: existing.id, includeLineItems: true }, deps);
+  assertInvoiceLineEditResult(baseline, updated, requested);
+  return updated;
 }
 
 async function loadJobLineItems(jobId: string, deps?: JobberDeps): Promise<InvoiceLineDraft[]> {
