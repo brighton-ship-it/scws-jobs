@@ -43,6 +43,7 @@ import {
   assertNoInvoicePaymentOptions,
   createInvoiceDraftFromJob,
   editInvoice,
+  InvoiceLinePostWriteError,
   normalizeInvoiceTaxMethod,
   parseInvoiceLineDrafts,
   parseInvoiceLineUpdates,
@@ -89,7 +90,7 @@ import { isQboWriteTool } from '../quickbooks/write-payloads.ts';
 import { callQboWriteTool, QBO_WRITE_MCP_TOOLS } from './qbo-write-tools.ts';
 
 export const JOBBER_MCP_SERVER_NAME = 'scws-jobber';
-export const JOBBER_MCP_SERVER_VERSION = '1.19.0';
+export const JOBBER_MCP_SERVER_VERSION = '1.19.1';
 
 export const FORBIDDEN_JOBBER_MCP_TOOLS = [
   'send_quote',
@@ -143,7 +144,7 @@ export const FORBIDDEN_JOBBER_MCP_TOOLS = [
 export const JOBBER_MCP_INSTRUCTIONS = [
   'Shared SCWS Jobber gateway. Quote and invoice creates stay unsent. close_job marks a job closed. cancel_job, cancel_visit, and reschedule_visit are guarded (explicit ids, reason, refuse invoiced/paid/completed unless force, dryRun, audit log). create_client, create_property, edit_property, create_request, create_job, create_visit, create_note, and create_task write records. create_task and edit_property dryRun default to true. edit_property calls propertyEdit for the address only and cannot set a primary property. Nothing emails, texts, or notifies a client.',
   'Never send, approve, or convert quotes. delete_quote_draft removes an unsent draft only, via quoteDelete or via quoteArchive when quoteDelete is not in the schema, and refuses sent, approved, converted, and archived quotes. Never send or mark an invoice sent. Never call jobComplete (removed). Never collect a payment. Never touch payroll. Never turn on a notify, reminder, or booking-confirmation flag.',
-  'create_invoice_draft sets tax as tax.taxRateId (not a top-level InvoiceCreateInput field) plus allowCardPayments, allowAchPayments, and allowPartialPayments. issuedDate is omitted. edit_invoice refuses tax and those payment settings while issuedDate is empty, because that edit has issued drafts. A message-only edit stays a draft. addLineItems, updateLineItems, and removeLineItemIds edit lines only on an unsent draft (no issuedDate and status draft) via invoiceCreateLineItems, invoiceEditLineItems, and invoiceDeleteLineItems. The invoice is re-read afterward and the call fails if it left draft or the lines do not match. Line edits are refused on issued, sent, paid, and other non-draft invoices. Never send, mark sent, record, or collect a payment.',
+  'create_invoice_draft sets tax as tax.taxRateId (not a top-level InvoiceCreateInput field) plus allowCardPayments, allowAchPayments, and allowPartialPayments. issuedDate is omitted. edit_invoice refuses tax and those payment settings while issuedDate is empty, because that edit has issued drafts. A message-only edit stays a draft. addLineItems, updateLineItems, and removeLineItemIds edit lines only on an unsent draft (no issuedDate and status draft) via invoiceCreateLineItems, invoiceEditLineItems, and invoiceDeleteLineItems. Parts stay taxable. Labor, drilling footage, and mobilization may be non-taxable. A line edit that would drop tax, zero it, add a non-taxable or negative part, or add a taxable line when the draft has no tax rate requires allowTaxChange: true. Changing taxable while the draft has no tax rate is refused. The invoice is re-read afterward. A failure after the write says not to retry and includes the re-read lines. Line edits are refused on issued, sent, paid, and other non-draft invoices, and before the write when the line page is full or taxable was not read. Never send, mark sent, record, or collect a payment.',
   'Customer-facing title/message must not include GP FLAG math.',
   'create_client refuses when the same email or full name already exists unless force=true. Look up an existing client before creating a draft.',
   'list_users returns team member ids. Pass those ids as assigneeIds. Assessment and visit times are America/Los_Angeles.',
@@ -698,7 +699,7 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'edit_invoice',
     description:
-      'Edit an existing Jobber invoice. Sets optional message (client-facing body) via invoiceEdit. taxRateId and Client Hub settings allowCardPayments, allowAchPayments, and allowPartialPayments are applied only when the invoice already has an issuedDate. On an unissued draft those fields are refused: invoiceEdit of tax or payment settings has set issuedDate and moved drafts to awaiting_payment. Set them on create_invoice_draft instead. A message-only edit stays a draft. addLineItems, updateLineItems, and removeLineItemIds change lines only on an unsent draft (no issuedDate, status draft) via invoiceCreateLineItems, invoiceEditLineItems, and invoiceDeleteLineItems. Line edits are refused on issued, sent, paid, and other non-draft invoices. After a line edit the invoice is re-read and the call fails if it left draft or the lines do not match. Does not send, email, text, mark sent, record, or collect a payment.',
+      'Edit an existing Jobber invoice. Sets optional message (client-facing body) via invoiceEdit. taxRateId and Client Hub settings allowCardPayments, allowAchPayments, and allowPartialPayments are applied only when the invoice already has an issuedDate. On an unissued draft those fields are refused: invoiceEdit of tax or payment settings has set issuedDate and moved drafts to awaiting_payment. Set them on create_invoice_draft instead. A message-only edit stays a draft. addLineItems, updateLineItems, and removeLineItemIds change lines only on an unsent draft (no issuedDate, status draft) via invoiceCreateLineItems, invoiceEditLineItems, and invoiceDeleteLineItems. Parts are taxed. Labor, drilling footage, and mobilization may be non-taxable. allowTaxChange is required to flip a part to non-taxable, add a non-taxable or negative part, add a taxable line when the draft has no tax rate, or otherwise drop the tax. Changing taxable while the draft has no tax rate is refused even with that flag. Line edits are refused before any write when the read has 40 lines or is missing taxable or the tax amount. After a line edit the invoice is re-read. The call fails if it left draft, the lines do not match, or the tax amount dropped without allowTaxChange. A failure after the write says not to retry and returns the re-read lines. Prices are compared in cents. Does not send, email, text, mark sent, record, or collect a payment.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -754,6 +755,11 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
         allowPartialPayments: {
           type: 'boolean',
           description: 'Maps to InvoiceEditInput.allowPartialPayments. A setting, not a charge.',
+        },
+        allowTaxChange: {
+          type: 'boolean',
+          description:
+            'Required to drop or zero tax on an unsent draft: flip a part from taxable to non-taxable, add a non-taxable or negative part, add a taxable line when the draft has no tax rate, or lower the taxable amount. Does not allow changing taxable while the draft has no tax rate. Not sent to Jobber.',
         },
       },
     },
@@ -1839,6 +1845,7 @@ export async function callJobberMcpTool(
             allowCardPayments: optionalBoolean(args, 'allowCardPayments'),
             allowAchPayments: optionalBoolean(args, 'allowAchPayments'),
             allowPartialPayments: optionalBoolean(args, 'allowPartialPayments'),
+            allowTaxChange: optionalBoolean(args, 'allowTaxChange'),
           },
           deps
         );
@@ -2201,6 +2208,20 @@ export async function callJobberMcpTool(
         return errorResult(`Unknown tool: ${name}`);
     }
   } catch (error) {
+    if (error instanceof InvoiceLinePostWriteError) {
+      return textResult(
+        {
+          error: error.message,
+          retry: false,
+          lines: error.lines,
+          taxAmount: error.taxAmount,
+          invoiceStatus: error.invoiceStatus,
+          issuedDate: error.issuedDate,
+          draftOnly: true,
+        },
+        true
+      );
+    }
     if (error instanceof ProductEditUserError) {
       return textResult(
         {

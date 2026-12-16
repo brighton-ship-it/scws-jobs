@@ -87,7 +87,7 @@ describe('JOBBER_MCP_TOOLS', () => {
     assert.ok(names.includes('create_products'));
     assert.ok(names.includes('list_products'));
     assert.equal(names.includes('delete_product'), false);
-    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.19.0');
+    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.19.1');
     for (const qboWrite of [
       'qbo_journal_entry',
       'qbo_deposit',
@@ -1455,7 +1455,7 @@ describe('callJobberMcpTool', () => {
             createdAt: '2026-09-01T00:00:00Z',
             clientHubUri: null,
             jobberWebUri: 'https://secure.getjobber.com/invoices/5764',
-            amounts: { total: 80, paymentsTotal: 0, invoiceBalance: 80 },
+            amounts: { total: 80, taxAmount: 0, paymentsTotal: 0, invoiceBalance: 80 },
             client: { id: 'c1', name: 'Pat', emails: [] },
             lineItems: {
               nodes: [
@@ -1521,6 +1521,53 @@ describe('callJobberMcpTool', () => {
     assert.equal(refused.isError, true);
     assert.match(refused.content[0].text, /sent_not_due/);
     assert.equal(sentBodies.some((body) => body.includes('invoiceEditLineItems')), false);
+  });
+
+  it('returns re-read lines and says not to retry when tax drops after a line edit', async () => {
+    const invoiceId = 'Z2lkOi8vSm9iYmVyL0ludm9pY2UvNTc2NA';
+    let reads = 0;
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const query = (JSON.parse(String(init?.body || '')) as { query?: string }).query || '';
+      if (query.includes('invoiceEditLineItems')) {
+        return jsonResponse({
+          data: { invoiceEditLineItems: { modifiedLineItems: [{ id: 'li-1', name: 'Pump revised' }], userErrors: [] } },
+        });
+      }
+      reads += 1;
+      return jsonResponse({
+        data: {
+          invoice: {
+            id: invoiceId,
+            invoiceNumber: '5764',
+            subject: 'Well',
+            invoiceStatus: 'draft',
+            issuedDate: null,
+            dueDate: null,
+            createdAt: '2026-09-01T00:00:00Z',
+            taxRate: { id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 },
+            amounts: { total: 107.75, taxAmount: reads > 1 ? 0 : 7.75, paymentsTotal: 0, invoiceBalance: 107.75 },
+            client: { id: 'c1', name: 'Pat', emails: [] },
+            lineItems: {
+              nodes: [{ id: 'li-1', name: reads > 1 ? 'Pump revised' : 'Pump', description: null, quantity: 1, unitPrice: 100, taxable: true }],
+            },
+          },
+        },
+      });
+    };
+    const result = await callJobberMcpTool(
+      'edit_invoice',
+      { invoiceId, updateLineItems: [{ lineItemId: 'li-1', name: 'Pump revised' }] },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(result.isError, true);
+    const payload = JSON.parse(result.content[0].text) as {
+      retry?: boolean;
+      lines?: Array<{ name?: string | null }>;
+      error?: string;
+    };
+    assert.equal(payload.retry, false);
+    assert.match(payload.error || '', /Do not retry/);
+    assert.equal(payload.lines?.[0]?.name, 'Pump revised');
   });
 
   it('refuses tax and payment edits on an unissued draft', async () => {
@@ -1708,6 +1755,11 @@ describe('callJobberMcpTool', () => {
     assert.equal(add?.items?.properties?.optional, undefined);
     assert.ok(add?.items?.properties?.productOrServiceId);
     assert.match(JOBBER_MCP_INSTRUCTIONS, /invoiceDeleteLineItems/);
+    assert.equal(
+      (edit?.inputSchema.properties?.allowTaxChange as { type?: string } | undefined)?.type,
+      'boolean'
+    );
+    assert.match(edit?.description || '', /allowTaxChange/);
   });
 });
 
