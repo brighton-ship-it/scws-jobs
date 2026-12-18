@@ -473,3 +473,129 @@ test('an existing-payment relink refuses a missing account, a mismatched alias, 
     /not in Undeposited Funds \(account 99\)/
   );
 });
+
+function clearedReport(depositId: string, cleared: string | null) {
+  return {
+    Columns: { Column: [{ ColType: 'txn_type' }, { ColType: 'is_cleared' }] },
+    Rows: { Row: cleared == null ? [] : [{ ColData: [{ value: 'Deposit', id: depositId }, { value: cleared }] }] },
+  };
+}
+
+test('a fully unapplied payment replaces deposit 39106 line 1 and keeps the other line', async () => {
+  const quoteDeposit = {
+    Id: '39106',
+    SyncToken: '3',
+    TxnDate: '2026-11-20',
+    TotalAmt: 15300,
+    PrivateNote: 'quote',
+    CurrencyRef: { value: 'USD' },
+    DepositToAccountRef: { value: '29' },
+    Line: [
+      {
+        Id: '1',
+        Amount: 15200,
+        Description: 'Quote deposit',
+        DetailType: 'DepositLineDetail',
+        DepositLineDetail: { AccountRef: { value: '25', name: '4010 Sales' }, Entity: { value: '16505', name: 'Gary Steele', type: 'CUSTOMER' } },
+      },
+      { Id: '2', Amount: 100, DetailType: 'DepositLineDetail', DepositLineDetail: { AccountRef: { value: '80' } } },
+    ],
+  };
+  const moran = {
+    Id: '40001',
+    TotalAmt: 15200,
+    UnappliedAmt: 15200,
+    CustomerRef: { value: '16472', name: 'William Moran' },
+    DepositToAccountRef: { value: '36' },
+    Line: [],
+  };
+  const posts: Record<string, unknown>[] = [];
+  const fetchFor = (payment: Record<string, unknown>, cleared: string | null, mutate?: (body: Record<string, unknown>) => void) => async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('TransactionList')) return json(clearedReport('39106', cleared));
+    if (url.includes('/payment/')) return json({ Payment: payment });
+    if (!init?.body) return json({ Deposit: quoteDeposit });
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    if (mutate) mutate(body);
+    posts.push(body);
+    return json({ Deposit: { ...body, SyncToken: '4', TotalAmt: 15300 } });
+  };
+  const deps = {
+    env,
+    productionRealmId: '9130349321543166',
+    accessToken: 'tok',
+    audit: async () => {},
+  };
+  const call = {
+    confirm: true,
+    batchId: 'quote-39106',
+    depositId: '39106',
+    lineId: '1',
+    amount: 15200,
+    salesAccountId: '25',
+    existingPaymentId: '40001',
+    expectedOldCustomerId: '16505',
+  };
+  const result = await runRelinkDeposit(call, { ...deps, fetchImpl: fetchFor(moran, '') as typeof fetch });
+  assert.equal(result.wrote, true, String(result.error || ''));
+  const changes = result.changes as { unappliedAmount: number; expectedOldCustomerId: string; paymentId: string };
+  assert.equal(changes.unappliedAmount, 15200);
+  assert.equal(changes.expectedOldCustomerId, '16505');
+  assert.equal(changes.paymentId, '40001');
+  const posted = posts[0] as { TotalAmt: number; Line: Array<{ Id?: string; Amount: number; LinkedTxn?: Array<{ TxnId: string }> }> };
+  assert.equal(posted.TotalAmt, 15300);
+  assert.equal(posted.Line.find((line) => line.LinkedTxn)?.LinkedTxn?.[0].TxnId, '40001');
+  assert.equal(posted.Line.find((line) => line.Id === '2')?.Amount, 100);
+  const sameCustomer = { ...moran, CustomerRef: { value: '16505', name: 'Gary Steele' } };
+  const withOld = await runRelinkDeposit({ ...call, confirm: false }, { ...deps, fetchImpl: fetchFor(sameCustomer, '') as typeof fetch });
+  const withoutOld = await runRelinkDeposit({ ...call, confirm: false, expectedOldCustomerId: undefined }, { ...deps, fetchImpl: fetchFor(sameCustomer, '') as typeof fetch });
+  assert.notEqual((withOld.requestIds as { deposit: string }).deposit, (withoutOld.requestIds as { deposit: string }).deposit);
+  await assert.rejects(() => runRelinkDeposit(call, { ...deps, fetchImpl: fetchFor(moran, 'R') as typeof fetch }), /is_cleared R/);
+  await assert.rejects(() => runRelinkDeposit(call, { ...deps, fetchImpl: fetchFor(moran, null) as typeof fetch }), /missing from the transaction list/);
+  await assert.rejects(() => runRelinkDeposit({ ...call, expectedOldCustomerId: undefined }, { ...deps, fetchImpl: fetchFor(moran, '') as typeof fetch }), /Pass expectedOldCustomerId/);
+  await assert.rejects(() => runRelinkDeposit({ ...call, expectedOldCustomerId: '111' }, { ...deps, fetchImpl: fetchFor(moran, '') as typeof fetch }), /expectedOldCustomerId 111/);
+  await assert.rejects(() => runRelinkDeposit(call, { ...deps, fetchImpl: fetchFor({ ...moran, UnappliedAmt: 100 }, '') as typeof fetch }), /unapplied amount is 100/);
+  await assert.rejects(() => runRelinkDeposit(call, { ...deps, fetchImpl: fetchFor({ ...moran, TotalAmt: 100, UnappliedAmt: 100 }, '') as typeof fetch }), /not deposit line 1 amount/);
+  const linkedLine = { ...quoteDeposit, Line: [{ ...quoteDeposit.Line[0], LinkedTxn: [{ TxnId: '9', TxnType: 'Payment' }] }, quoteDeposit.Line[1]] };
+  await assert.rejects(
+    () => runRelinkDeposit(call, { ...deps, fetchImpl: (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('TransactionList')) return json(clearedReport('39106', ''));
+      if (url.includes('/payment/')) return json({ Payment: moran });
+      return json({ Deposit: linkedLine });
+    }) as typeof fetch }),
+    /No deposit sales line matches/
+  );
+  const feeLine = { ...quoteDeposit, Line: [{ ...quoteDeposit.Line[0], DepositLineDetail: { AccountRef: { value: '128' }, Entity: quoteDeposit.Line[0].DepositLineDetail.Entity } }, quoteDeposit.Line[1]] };
+  await assert.rejects(
+    () => runRelinkDeposit({ ...call, salesAccountId: '128' }, { ...deps, fetchImpl: (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('TransactionList')) return json(clearedReport('39106', ''));
+      if (url.includes('/payment/')) return json({ Payment: moran });
+      return json({ Deposit: feeLine });
+    }) as typeof fetch }),
+    /not 25/
+  );
+  await assert.rejects(
+    () => runRelinkDeposit(call, { ...deps, fetchImpl: fetchFor(moran, '', (body) => {
+      const lines = body.Line as Array<{ Id?: string; Amount: number }>;
+      const other = lines.find((line) => line.Id === '2');
+      if (other) other.Amount = 50;
+    }) as typeof fetch }),
+    /Line 2 changed/
+  );
+  const readBack = (saved: Record<string, unknown>) => (async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('TransactionList')) return json(clearedReport('39106', ''));
+    if (url.includes('/payment/')) return json({ Payment: moran });
+    if (!init?.body) return json({ Deposit: quoteDeposit });
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    return json({ Deposit: { ...body, SyncToken: '4', ...saved } });
+  }) as typeof fetch;
+  await assert.rejects(() => runRelinkDeposit(call, { ...deps, fetchImpl: readBack({ TotalAmt: 1 }) }), /TotalAmt|deposit total/);
+  await assert.rejects(() => runRelinkDeposit(call, { ...deps, fetchImpl: readBack({ SyncToken: '3' }) }), /SyncToken/);
+  await assert.rejects(() => runRelinkDeposit(call, { ...deps, fetchImpl: readBack({ PrivateNote: 'changed' }) }), /PrivateNote changed/);
+  await assert.rejects(() => runRelinkDeposit(call, { ...deps, fetchImpl: readBack({ DepositToAccountRef: { value: '99' } }) }), /DepositToAccountRef changed/);
+  await assert.rejects(() => runRelinkDeposit(call, { ...deps, fetchImpl: readBack({ CurrencyRef: { value: 'CAD' } }) }), /CurrencyRef changed/);
+  await assert.rejects(() => runRelinkDeposit(call, { ...deps, fetchImpl: readBack({ TxnDate: '2026-11-21' }) }), /TxnDate changed/);
+});
