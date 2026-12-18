@@ -1061,7 +1061,10 @@ function handleGetServiceInfo(serviceType: string) {
     'pump repair': { description: 'Well pump repair', priceRange: '$300 - $3,000', note: 'Depends on the issue' },
     'pump replacement': { description: 'Well pump replacement', priceRange: '$2,500 - $8,000', note: 'Includes pump and labor' },
     'pressure tank': { description: 'Pressure tank service/replacement', priceRange: '$400 - $1,500', note: '' },
-    'water testing': { description: 'Well water testing', priceRange: '$150 - $400', note: 'Different tests available' },
+    'water testing': {
+      description: 'Well water testing is not an SCWS appointment',
+      note: 'Refer to Liam at Oasis Utility Services, (760) 496-4882, Oasisutilityservices@outlook.com (OasisUtilityServices.com). Do not offer or book a visit.',
+    },
     'well rehabilitation': { description: 'Well rehabilitation/cleaning', priceRange: '$2,000 - $10,000', note: '' },
   };
   

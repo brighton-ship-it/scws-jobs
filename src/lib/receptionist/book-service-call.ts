@@ -7,7 +7,7 @@
  */
 
 import { buildScheduledItemAttributes } from '../jobber/mcp-schedule.ts';
-import { resolveSlotFromPreference } from './tool-params.ts';
+import { parseClockMinutes, resolveSlotFromPreference } from './tool-params.ts';
 import {
   decideSarahBooking,
   WEEKEND_EMERGENCY_SPOKEN,
@@ -35,12 +35,19 @@ import {
   isVisitDayAllowed,
   isWeekdayVisitStart,
   shopClosedNote,
+  AFTER_4PM_SPOKEN,
+  BOOKING_CUTOFF_MINUTES_PT,
+  arrivalWindowPastCutoff,
   lookupOpenSlots,
   weekendTechNames,
   slotMatchesRequest,
   type OpenSlot,
   type OpenSlotsDeps,
 } from './open-slots.ts';
+import {
+  WELL_CERT_REFERRAL_SPOKEN,
+  shouldRefuseWellCertificationBooking,
+} from './well-certification.ts';
 import {
   allowedTechSpokenName,
   assignShopTech,
@@ -709,6 +716,18 @@ export async function bookServiceCall(
   input: BookServiceCallInput,
   deps: BookServiceCallDeps = {}
 ): Promise<BookServiceCallResult> {
+  if (
+    shouldRefuseWellCertificationBooking({
+      notes: input.notes,
+      title: input.title || input.serviceType,
+      serviceType: input.serviceType,
+    })
+  ) {
+    return blockedResult('well_certification', WELL_CERT_REFERRAL_SPOKEN, NO_VISIT_CONFIRMATION_RULE, {
+      openSlots: [],
+    });
+  }
+
   const now = deps.now ?? new Date();
   const booking = decideSarahBooking(now, input);
 
@@ -743,6 +762,16 @@ export async function bookServiceCall(
       "I need a time from the open Jobber slots before I can book. I won't invent one.",
       NO_VISIT_CONFIRMATION_RULE
     );
+  }
+
+  // 4:00 PM Pacific cutoff. Checked on the requested instant itself so a direct
+  // 4–6 PM (or later) start cannot be written even when it is not an open slot.
+  const preferredMinutes = input.startAt ? null : parseClockMinutes(input.preferredTime);
+  if (
+    (input.startAt && arrivalWindowPastCutoff(input.startAt)) ||
+    (preferredMinutes != null && preferredMinutes >= BOOKING_CUTOFF_MINUTES_PT)
+  ) {
+    return blockedResult('after_4pm', AFTER_4PM_SPOKEN, NO_VISIT_CONFIRMATION_RULE, { openSlots: [] });
   }
 
   // Weekend visits (Oct 18 2026) are bookable only when some tech works weekends
@@ -825,6 +854,13 @@ export async function bookServiceCall(
         canConfirm: false,
       }
     );
+  }
+
+  if (chosen && arrivalWindowPastCutoff(chosen.startAt, chosen.endAt)) {
+    return blockedResult('after_4pm', AFTER_4PM_SPOKEN, NO_VISIT_CONFIRMATION_RULE, {
+      openSlots: slots.openSlots.filter((slot) => !arrivalWindowPastCutoff(slot.startAt, slot.endAt)),
+      assignedTechName: slots.assignedTechName,
+    });
   }
 
   if (!chosen) {

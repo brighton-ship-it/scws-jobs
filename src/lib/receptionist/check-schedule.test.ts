@@ -507,3 +507,48 @@ describe('earlierSlotsThan', () => {
     assert.deepEqual(earlierSlotsThan(slots, { startAt: 'x' }), []);
   });
 });
+
+describe('well certification schedule guard', () => {
+  it('does not look up or offer slots for an escrow well certification', async () => {
+    let called = false;
+    const { result } = await handleCheckSchedule(
+      {
+        phone: '7605550100',
+        city: 'Ramona',
+        address: '100 Well Rd',
+        intent: 'book',
+        notes: 'escrow well certification',
+      },
+      {
+        accessToken: 'test-token',
+        fetchFn: async () => {
+          called = true;
+          throw new Error('should not call Jobber');
+        },
+      },
+    );
+    assert.equal(called, false);
+    assert.equal(result.mayBook, false);
+    assert.equal(result.bookingBlockReason, 'well_certification');
+    assert.deepEqual(result.openSlots, []);
+    assert.match(result.bookingMessage || '', /\(760\) 496-4882/);
+    assert.match(result.bookingMessage || '', /Oasisutilityservices@outlook.com/);
+  });
+
+  it('still looks up the board for a no-water repair', async () => {
+    let called = false;
+    const { result } = await handleCheckSchedule(
+      { phone: GUY_PHONE, city: 'Ramona', intent: 'book', notes: 'no water' },
+      {
+        now: INCIDENT_NOW,
+        accessToken: 'test-token',
+        fetchFn: async (url, init) => {
+          called = true;
+          return mockJobber({ client: null })(url, init);
+        },
+      },
+    );
+    assert.equal(called, true);
+    assert.notEqual(result.bookingBlockReason, 'well_certification');
+  });
+});

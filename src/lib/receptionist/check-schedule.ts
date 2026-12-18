@@ -8,6 +8,7 @@
 import { getValidJobberAccessToken } from '../jobber/auth.ts';
 import { decideBookingArea } from './service-area.ts';
 import { isSameAsNoWaterEmergency, sameAsNoWaterBookingSuffix } from './mike-call-fixes.ts';
+import { WELL_CERT_REFERRAL_SPOKEN, shouldRefuseWellCertification } from './well-certification.ts';
 import {
   ASSIGNED_USERS_PAGE,
   THROTTLE_MAX_ATTEMPTS,
@@ -637,6 +638,25 @@ export async function handleCheckSchedule(
   deps: CheckScheduleDeps = {}
 ): Promise<CheckScheduleResponse> {
   const input = asCheckScheduleInput(phoneOrInput);
+
+  if (shouldRefuseWellCertification(scheduleUrgencyText(input))) {
+    return {
+      result: {
+        lookupStatus: 'ok',
+        found: false,
+        hasAppointments: false,
+        canConfirm: false,
+        visits: [],
+        message: WELL_CERT_REFERRAL_SPOKEN,
+        confirmationRule: NO_VISIT_CONFIRMATION_RULE,
+        mayBook: false,
+        openSlots: [],
+        availableSlots: [],
+        bookingBlockReason: 'well_certification',
+        bookingMessage: WELL_CERT_REFERRAL_SPOKEN,
+      },
+    };
+  }
 
   try {
     const result = await lookupUpcomingVisits(input.phone, deps);

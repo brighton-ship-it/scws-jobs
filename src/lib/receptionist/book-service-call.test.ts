@@ -16,7 +16,7 @@ import {
   type JobberClientNode,
 } from './book-service-call.ts';
 import { handleCheckSchedule } from './check-schedule.ts';
-import { computeOpenSlots } from './open-slots.ts';
+import { arrivalWindowPastCutoff, computeOpenSlots } from './open-slots.ts';
 import { joinUniqueTexts, appendOfficeNotes } from './office-callback.ts';
 import { DRIVE_SURCHARGE_LINE_NAME } from './drive-surcharge.ts';
 
@@ -1364,6 +1364,113 @@ describe('initial-service drive surcharge on the Jobber booking', () => {
     assert.equal(lines.length, 1);
     assert.equal(lines[0].unitPrice, 0);
     assert.doesNotMatch(result.message, /\$100 per hour/);
+  });
+});
+
+describe('4:00 PM Pacific booking cutoff', () => {
+  /** Thu Sep 3 2026 7:00 AM PT. 8–10, 10–12, and 1–3 are still ahead. */
+  const THU_7AM = new Date('2026-09-03T14:00:00.000Z');
+  const FOUR_TO_SIX = '2026-09-03T23:00:00.000Z';
+
+  function book(startAt: string, notes: string, now: Date = THU_7AM) {
+    const bodies: GraphqlBody[] = [];
+    const inner = mockJobber({
+      createdJob: {
+        id: 'job-cutoff',
+        title: SERVICE_CALL_TITLE,
+        visits: {
+          nodes: [
+            {
+              id: 'visit-cutoff',
+              startAt,
+              endAt: new Date(new Date(startAt).getTime() + 2 * 3_600_000).toISOString(),
+              assignedUsers: { nodes: [{ id: 'user-brian', name: { full: 'Brian Eads' } }] },
+            },
+          ],
+        },
+      },
+    });
+    return handleBookServiceCall(
+      {
+        phone: '7605550100',
+        name: 'Pat Wells',
+        address: '100 Well Rd',
+        city: 'Ramona',
+        startAt,
+        notes,
+        urgency: 'urgent',
+      },
+      {
+        now,
+        accessToken: 'test-token',
+        fetchFn: async (url, init) => {
+          bodies.push(JSON.parse(String(init?.body || '{}')) as GraphqlBody);
+          return inner(url, init);
+        },
+      },
+    ).then((response) => ({
+      result: response.result,
+      mutated: bodies.some((body) => /JobCreate|VisitCreate|clientCreate|propertyCreate/i.test(body.query || '')),
+    }));
+  }
+
+  it('books a 1:00–3:00 PM window and rejects a 4:00–6:00 PM start with no Jobber write', async () => {
+    const afternoon = computeOpenSlots({
+      occupied: [],
+      now: THU_7AM,
+      technicianId: 'user-brian',
+      technicianName: 'Brian Eads',
+      maxSlots: 4,
+    }).find((slot) => /1:00 PM and 3:00 PM/.test(slot.time));
+    assert.ok(afternoon);
+    assert.equal(arrivalWindowPastCutoff(afternoon.startAt, afternoon.endAt), false);
+    assert.equal(arrivalWindowPastCutoff('2026-09-03T21:00:00.000Z', '2026-09-03T23:00:00.000Z'), false);
+
+    const booked = await book(afternoon.startAt, 'no water');
+    assert.equal(booked.result.booked, true, booked.result.message);
+    assert.equal(booked.result.visit?.startAt, afternoon.startAt);
+    assert.match(booked.result.visit?.time || '', /1:00 PM and 3:00 PM/);
+
+    const late = await book(FOUR_TO_SIX, 'no water');
+    assert.equal(late.result.booked, false);
+    assert.equal(late.result.canConfirm, false);
+    assert.equal(late.result.bookingBlockReason, 'after_4pm');
+    assert.match(late.result.message, /4:00 PM/);
+    assert.equal(late.mutated, false);
+
+    const preferred = await handleBookServiceCall(
+      {
+        phone: '7605550100',
+        name: 'Pat Wells',
+        address: '100 Well Rd',
+        city: 'Ramona',
+        preferredDate: '2026-09-03',
+        preferredTime: '5:00 PM',
+        notes: 'no water',
+      },
+      { now: THU_7AM, accessToken: 'test-token', fetchFn: async () => { throw new Error('should not read Jobber'); } },
+    );
+    assert.equal(preferred.result.bookingBlockReason, 'after_4pm');
+    assert.equal(preferred.result.booked, false);
+  });
+
+  it('refuses a well certification or water test and still books a pump repair', async () => {
+    const morning = firstOpenSlot(THU_7AM, 'user-brian', 'Brian Eads');
+    const cert = await book(morning.startAt, 'escrow well certification for the lender');
+    assert.equal(cert.result.booked, false);
+    assert.equal(cert.result.bookingBlockReason, 'well_certification');
+    assert.match(cert.result.message, /\(760\) 496-4882/);
+    assert.match(cert.result.message, /Oasisutilityservices@outlook.com/);
+    assert.match(cert.result.message, /Liam/);
+    assert.equal(cert.mutated, false);
+
+    const water = await book(morning.startAt, 'standalone water quality testing');
+    assert.equal(water.result.bookingBlockReason, 'well_certification');
+    assert.equal(water.mutated, false);
+
+    const repair = await book(morning.startAt, 'real estate pump repair, the pump is dead');
+    assert.equal(repair.result.booked, true, repair.result.message);
+    assert.notEqual(repair.result.bookingBlockReason, 'well_certification');
   });
 });
 

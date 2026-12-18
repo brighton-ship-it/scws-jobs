@@ -211,6 +211,10 @@ test('prompt patch leaves greeting, voice, and routing alone and stays idempoten
   assert.match(once, new RegExp(LOST_PRESSURE_HEADING.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.match(once, new RegExp(SPANISH_HEADING.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.match(once, new RegExp(ADDRESS_CONFIRM_HEADING.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(once, /No appointments after 4:00 PM/);
+  assert.match(once, /no 4:00–6:00 PM window/);
+  assert.match(once, /\(760\) 496-4882/);
+  assert.match(once, /Oasisutilityservices@outlook.com/);
   assert.equal(once.includes(SPANISH_ONLY_LINE), true);
   assert.match(once, /Hey, this is Mike with Southern California Well Service\. Just a heads up, this call's recorded\./);
   assert.match(once, /Routing stays on the shop leg, then Mike\./);

@@ -8,6 +8,13 @@
  * scrubbed of prices other than the $200 service call, the $300 two-man rate, and the $100 drive surcharge.
  */
 
+import {
+  WELL_CERT_REFERRAL_SPOKEN,
+  WELL_CERT_RULE,
+  shouldRefuseWellCertification,
+  shouldRefuseWellCertificationBooking,
+} from './well-certification.ts';
+
 export type ThreadMessage = {
   role: 'user' | 'assistant' | 'tool';
   content: string;
@@ -39,6 +46,25 @@ export interface AgentResult {
 export const MAX_REPLY = 320;
 const MAX_ROUNDS = 5;
 
+function wellCertBlocked(inbound: string, thread: ThreadMessage[], args: Record<string, unknown>): boolean {
+  const said = [inbound, ...thread.filter((m) => m.role === 'user').map((m) => m.content)].filter(Boolean).join('\n');
+  if (shouldRefuseWellCertification(said)) return true;
+  const title = typeof args.title === 'string' ? args.title : '';
+  const serviceType = typeof args.serviceType === 'string' ? args.serviceType : '';
+  const notes = [args.problem, args.notes, args.reason].filter((part) => typeof part === 'string' && part.trim()).join('\n');
+  return shouldRefuseWellCertificationBooking({ notes, title, serviceType });
+}
+
+function wellCertToolResult(): Record<string, unknown> {
+  return {
+    booked: false,
+    mayBook: false,
+    openSlots: [],
+    bookingBlockReason: 'well_certification',
+    message: WELL_CERT_REFERRAL_SPOKEN,
+  };
+}
+
 export function textAgentSystemPrompt(now: Date, phone: string): string {
   const when = new Intl.DateTimeFormat('en-US', {
     timeZone: 'America/Los_Angeles', weekday: 'long', month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit',
@@ -51,13 +77,15 @@ Rules:
 - Texts are short: 1 to 2 sentences, under 300 characters, no lists, no emojis, no links.
 - First tool call is lookup_customer with their number. If found, use their name and address on file (confirm it once). If not found, don't say so; just ask.
 - Ask one thing at a time: the problem, then name, then street address and town of the well.
-- For a service problem (no water, pump not working, low pressure, leak, tank, cycling, water quality) in the service area: call check_service_area with the town, then check_schedule. Offer the earliest listed slot (or two). Say "That's a $200 service call, which covers the first hour." If check_service_area includes a drive surcharge, still book and say the first visit adds that charge ($100 per hour of drive past 1 hour from the nearer shop). Wait for a clear yes before book_job, and pass that slot's startAt exactly.
+- For a service problem (no water, pump not working, low pressure, leak, tank, cycling) in the service area: call check_service_area with the town, then check_schedule. Offer the earliest listed slot (or two). Say "That's a $200 service call, which covers the first hour." If check_service_area includes a drive surcharge, still book and say the first visit adds that charge ($100 per hour of drive past 1 hour from the nearer shop). Wait for a clear yes before book_job, and pass that slot's startAt exactly.
+- Never offer or book a slot that starts at 4:00 PM Pacific or later, or that runs past 4:00 PM. There is no 4:00–6:00 PM window. If they ask for 4:00, 5:00, or 6:00 PM, say we don't book after 4:00 PM and offer the latest listed window that ends by 4:00 PM, or the next morning.
+- ${WELL_CERT_RULE.replace(/^## .+\n/, '')}
 - San Diego, Riverside, and San Bernardino counties are bookable, including Santa Ysabel, Quail Springs, and Mesa Grande. Do not hand those off for location and do not refuse because of drive time.
 - Only offer times that check_schedule listed. Never invent a date, time or technician. Never say booked or confirmed until book_job returns booked: true; then confirm the day, window and tech exactly as returned and say "If anything changes, just call or text us."
 - No water at all, livestock without water, flooding, sparks or burning smell: still offer the earliest slot, and also call hand_off_to_office with urgent true. For sparks or burning smell, tell them to turn off the pump breaker only if safe, and call 911 if anyone is in danger.
 - Hand off (hand_off_to_office) and tell them the office will reach out when: they ask for a person, it's about a bill or invoice, a new well or drilling quote, a pump install or other project quote, a complaint, a cancellation or reschedule, they decline the slots, or you're unsure. Never discuss balances, payments or collections.
 - Pricing: service call $200 for the first hour, then $200 an hour; two-man crew $300 an hour. When a tool result includes a drive surcharge, the first visit also adds that amount ($100 per hour of drive past 1 hour). Never give other prices, discounts or price matching.
-- Hours: open 7 days a week, 7 AM to 5 PM Pacific. Don't give phone numbers unless asked.
+- Hours: the office is open 7 days a week, 7 AM to 5 PM Pacific. Appointment windows end by 4:00 PM Pacific. Don't give our office phone numbers unless asked. Liam's Oasis number is the exception when they ask for a well certification or a water test.
 - If they ask whether you're a person or AI, say you're SCWS's virtual assistant and offer to have the office reach out.
 - Never say "you're not in our system". Never mention tools or systems.
 
@@ -68,8 +96,8 @@ Now (Pacific): ${when}`;
 export const TEXT_AGENT_TOOLS = [
   { type: 'function', function: { name: 'lookup_customer', description: 'Find the texter in Jobber by phone. Returns name, address on file and recent jobs.', parameters: { type: 'object', properties: {}, required: [] } } },
   { type: 'function', function: { name: 'check_service_area', description: 'Check whether a town is bookable. San Diego, Riverside, and San Bernardino counties are bookable. A drive surcharge means still book and say the $100 per hour charge past 1 hour.', parameters: { type: 'object', properties: { town: { type: 'string' } }, required: ['town'] } } },
-  { type: 'function', function: { name: 'check_schedule', description: 'Get real open service-call slots (openSlots with startAt) for the address. Call before offering any time.', parameters: { type: 'object', properties: { address: { type: 'string' }, town: { type: 'string' } }, required: ['address', 'town'] } } },
-  { type: 'function', function: { name: 'book_job', description: 'Book the $200 service call into a slot the texter said yes to. startAt must be copied from check_schedule openSlots.', parameters: { type: 'object', properties: { name: { type: 'string' }, address: { type: 'string' }, town: { type: 'string' }, startAt: { type: 'string' }, problem: { type: 'string' } }, required: ['name', 'address', 'town', 'startAt', 'problem'] } } },
+  { type: 'function', function: { name: 'check_schedule', description: 'Get real open service-call slots (openSlots with startAt) for a pump, pressure, tank, or no-water repair. Slots end by 4:00 PM Pacific; never a 4:00–6:00 PM window. Do not call for a well certification, escrow or lender well inspection, or water test.', parameters: { type: 'object', properties: { address: { type: 'string' }, town: { type: 'string' } }, required: ['address', 'town'] } } },
+  { type: 'function', function: { name: 'book_job', description: 'Book the $200 service call into a slot the texter said yes to. startAt must be copied from check_schedule openSlots and the window must end by 4:00 PM Pacific. Do not call for a well certification, escrow or lender well inspection, or water test.', parameters: { type: 'object', properties: { name: { type: 'string' }, address: { type: 'string' }, town: { type: 'string' }, startAt: { type: 'string' }, problem: { type: 'string' } }, required: ['name', 'address', 'town', 'startAt', 'problem'] } } },
   { type: 'function', function: { name: 'hand_off_to_office', description: 'Send this conversation to the office (Liz) to follow up by phone or text.', parameters: { type: 'object', properties: { reason: { type: 'string' }, urgent: { type: 'boolean' }, summary: { type: 'string', description: 'Name, address, town, problem, what was offered.' } }, required: ['reason', 'urgent', 'summary'] } } },
 ];
 
@@ -163,11 +191,16 @@ export async function runTextAgent(input: {
             result = unwrap(await input.tools.checkServiceArea(String(args.town || '')));
             break;
           case 'check_schedule':
+            if (wellCertBlocked(input.inbound, thread, args)) {
+              result = wellCertToolResult();
+              break;
+            }
             result = unwrap(await input.tools.checkSchedule({ phone: input.phone, city: String(args.town || ''), address: String(args.address || '') }));
             break;
           case 'book_job': {
             const startAt = String(args.startAt || '');
-            if (booked) result = { booked: false, error: 'already_booked_in_this_thread' };
+            if (wellCertBlocked(input.inbound, thread, args)) result = wellCertToolResult();
+            else if (booked) result = { booked: false, error: 'already_booked_in_this_thread' };
             else if (!offeredStarts(thread).has(startAt)) result = { booked: false, error: 'slot_not_offered: call check_schedule and offer a listed slot first' };
             else {
               result = unwrap(await input.tools.bookJob({
