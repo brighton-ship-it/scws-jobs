@@ -52,8 +52,13 @@ function parseClock(text: string): number | null {
   const ap = m[3]?.replace(/\./g, '');
   if (ap === 'pm' && h < 12) h += 12;
   if (ap === 'am' && h === 12) h = 0;
-  if (!ap && h >= 1 && h <= 6) h += 12; // slots are 8, 10, 1pm, 4pm: bare 1-6 means afternoon
+  if (!ap && h >= 1 && h <= 3) h += 12; // bookable afternoon starts are 1 PM; nothing at or after 4 PM
   return h * 60 + min;
+}
+
+/** Minutes from midnight for a spoken clock time, or null when the text has no clock. */
+export function parseClockMinutes(text: unknown): number | null {
+  return parseClock(str(text));
 }
 
 /**

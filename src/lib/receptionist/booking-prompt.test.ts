@@ -21,6 +21,18 @@ describe('booking prompt text', () => {
     assert.match(all, /do not assume the city from the line they called/i);
   });
 
+  it('caps booking at 4:00 PM Pacific and refers well certifications to Liam', () => {
+    const all = `${BOOK_JOB_TOOL.description}\n${SARAH_AFTER_HOURS_BOOKING}`;
+    assert.match(all, /4:00 PM Pacific/);
+    assert.match(all, /no 4:00–6:00 PM window/);
+    assert.match(all, /ends by 4:00 PM/);
+    assert.match(all, /\(760\) 496-4882/);
+    assert.match(all, /Oasisutilityservices@outlook.com/);
+    assert.match(all, /OasisUtilityServices\.com/);
+    assert.match(all, /do not call checkSchedule or bookJob/i);
+    assert.match(all, /pump repair/i);
+  });
+
   it('tells Mike how to handle a declined slot', () => {
     assert.match(SARAH_AFTER_HOURS_BOOKING, /too far out/i);
     assert.match(SARAH_AFTER_HOURS_BOOKING, /hold that spot/i);

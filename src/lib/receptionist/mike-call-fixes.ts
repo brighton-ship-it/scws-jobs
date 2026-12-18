@@ -7,6 +7,7 @@
  */
 
 import { matchedTownName, normalizeServicePlace } from './service-area.ts';
+import { WELL_CERT_RULE } from './well-certification.ts';
 
 export const SPANISH_ONLY_LINE =
   'Sí, un miembro de nuestro equipo que habla español le devolverá la llamada pronto. ¿Cuál es su nombre y número?';
@@ -34,15 +35,32 @@ If the caller speaks Spanish, or asks whether you speak Spanish (including "do y
 export const MIKE_ADDRESS_CONFIRM_RULE = `${ADDRESS_CONFIRM_HEADING}
 Before bookJob, confirm the street address and the city out loud, even for an existing customer. Ask: "Just to confirm, the well is at [street] in [city]?" and wait for a yes. Do not assume the city from the line they called (Ramona, Anza, or any other). An address on file is only a suggestion until they confirm the street and the city. If they give a different street or city, use what they said.`;
 
+export const BOOKING_CUTOFF_HEADING = '## No appointments after 4:00 PM (HARD RULE)';
+
+export const MIKE_BOOKING_CUTOFF_RULE = `${BOOKING_CUTOFF_HEADING}
+Never offer or book a slot that starts at 4:00 PM Pacific or later, or that runs past 4:00 PM. There is no 4:00–6:00 PM window. Offer only times checkSchedule lists, and only when that window ends by 4:00 PM. If they ask for 4:00, 5:00, or 6:00 PM, say we don't book after 4:00 PM and offer the latest listed window that ends by 4:00 PM, or the next morning.`;
+
 export const ADDRESS_ON_FILE_RULE =
   'Before book_job, confirm the street address and the city out loud, even for an existing customer. Ask: "Just to confirm, the well is at [street] in [city]?" and wait for a yes. Do not assume the city from the line they called. addressOnFile is only a suggestion until they confirm the street and the city. If they give a different street or city, use what they said. Never use the caller\'s name as the town.';
 
 const INSERT_BEFORE = '## NEVER GO SILENT (hard rule)';
 
 /** Returned on lookupCustomer so the live assistant sees the rules before booking. */
-export const MIKE_CALL_RULES = [MIKE_LOST_PRESSURE_RULE, MIKE_SPANISH_RULE, MIKE_ADDRESS_CONFIRM_RULE].join('\n\n');
+export const MIKE_CALL_RULES = [
+  MIKE_LOST_PRESSURE_RULE,
+  MIKE_SPANISH_RULE,
+  MIKE_ADDRESS_CONFIRM_RULE,
+  MIKE_BOOKING_CUTOFF_RULE,
+  WELL_CERT_RULE,
+].join('\n\n');
 
-const RULES = [MIKE_LOST_PRESSURE_RULE, MIKE_SPANISH_RULE, MIKE_ADDRESS_CONFIRM_RULE] as const;
+const RULES = [
+  MIKE_LOST_PRESSURE_RULE,
+  MIKE_SPANISH_RULE,
+  MIKE_ADDRESS_CONFIRM_RULE,
+  MIKE_BOOKING_CUTOFF_RULE,
+  WELL_CERT_RULE,
+] as const;
 
 function headingOf(section: string): string {
   return section.split('\n')[0];

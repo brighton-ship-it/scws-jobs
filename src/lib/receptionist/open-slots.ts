@@ -56,10 +56,15 @@ import {
 
 /**
  * Bookable window starts in America/Los_Angeles. Each lasts SLOT_DURATION_MINUTES
- * (120): 8–10 AM, 10 AM–12 PM, 1–3 PM, and 4–6 PM. A start at or before "now"
- * is skipped, so a call after 1 PM still has the same-day 4 PM window.
+ * (120): 8–10 AM, 10 AM–12 PM, and 1–3 PM. Nothing starts at or after 4:00 PM,
+ * and nothing runs past 4:00 PM (no 4–6 PM window). A window may end at 4:00 PM.
+ * A start at or before "now" is skipped, so a call after 1 PM has no same-day window.
  */
-export const SLOT_HOURS_PT = [8, 10, 13, 16] as const;
+export const SLOT_HOURS_PT = [8, 10, 13] as const;
+/** 4:00 PM Pacific. A window may end at this minute. It may not start then or end later. */
+export const BOOKING_CUTOFF_MINUTES_PT = 16 * 60;
+export const AFTER_4PM_SPOKEN =
+  "We don't book appointments after 4:00 PM Pacific. I can offer a window that ends by 4:00 PM, or the next morning. I won't offer a 4:00 to 6:00 PM window.";
 export const SLOT_DURATION_MINUTES = 120;
 export const MAX_OPEN_SLOTS = 6;
 export const SLOT_LOOKAHEAD_DAYS = 14;
@@ -309,7 +314,7 @@ function zonedDate(dateStr: string, hour: number, minute: number): Date {
   return new Date(asUtcGuess.getTime() + (wanted - shown) * 60_000);
 }
 
-function ptClockMinutes(date: Date): number {
+export function ptClockMinutes(date: Date): number {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: PACIFIC_TZ,
     hour: 'numeric',
@@ -319,6 +324,21 @@ function ptClockMinutes(date: Date): number {
   const hour = Number(parts.find((part) => part.type === 'hour')?.value || '0');
   const minute = Number(parts.find((part) => part.type === 'minute')?.value || '0');
   return hour * 60 + minute;
+}
+
+/**
+ * True when the arrival window starts at or after 4:00 PM Pacific, or ends
+ * after 4:00 PM Pacific. An end exactly at 4:00 PM (for example 2:00–4:00 PM)
+ * is allowed. With no end, the window is SLOT_DURATION_MINUTES long.
+ */
+export function arrivalWindowPastCutoff(startAt: string, endAt?: string | null): boolean {
+  const start = new Date(startAt);
+  if (Number.isNaN(start.getTime())) return true;
+  if (ptClockMinutes(start) >= BOOKING_CUTOFF_MINUTES_PT) return true;
+  const end = endAt ? new Date(endAt) : new Date(start.getTime() + SLOT_DURATION_MINUTES * 60_000);
+  if (Number.isNaN(end.getTime()) || end <= start) return true;
+  if (ptCalendarDate(end) !== ptCalendarDate(start)) return true;
+  return ptClockMinutes(end) > BOOKING_CUTOFF_MINUTES_PT;
 }
 
 export function ptWeekday(date: Date): number {
@@ -659,6 +679,7 @@ export function computeOpenSlots(options: {
       const end = new Date(start.getTime() + SLOT_DURATION_MINUTES * 60_000);
       if (start <= options.now) continue;
       if (!dayOk(start)) continue;
+      if (arrivalWindowPastCutoff(start.toISOString(), end.toISOString())) continue;
 
       const blocked = timedToday.some((visit) => {
         const vs = new Date(visit.startAt);

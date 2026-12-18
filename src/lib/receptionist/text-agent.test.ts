@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { runTextAgent, scrubReply, offeredStarts, FALLBACK_REPLY, type ChatModel } from './text-agent.ts';
+import { runTextAgent, scrubReply, offeredStarts, textAgentSystemPrompt, FALLBACK_REPLY, type ChatModel } from './text-agent.ts';
 
 const NOW = new Date('2026-10-19T17:00:00Z');
 function scripted(steps: Array<any>): ChatModel {
@@ -55,6 +55,53 @@ describe('runTextAgent', () => {
     assert.equal(scrubReply('A pump is $2,500 and the visit is $200.'), 'A pump is a price and the visit is $200.');
     assert.equal(scrubReply('The first visit adds $100 for the drive.'), 'The first visit adds $100 for the drive.');
     assert.ok(scrubReply('x'.repeat(500)).length <= 320);
+  });
+  it('does not check the schedule or book a well certification', async () => {
+    const log: string[] = [];
+    const model = scripted([
+      { tool_calls: [tc('1', 'check_schedule', { address: '1 Main', town: 'Ramona' })] },
+      { tool_calls: [tc('2', 'book_job', { name: 'A B', address: '1 Main', town: 'Ramona', startAt: SLOT, problem: 'escrow well certification' })] },
+      { content: 'We refer well certifications to Liam at Oasis Utility Services, (760) 496-4882, Oasisutilityservices@outlook.com.' },
+    ]);
+    const r = await runTextAgent({
+      phone: '+16195550142',
+      inbound: 'I need an escrow well certification',
+      thread: [],
+      now: NOW,
+      model,
+      tools: tools(log),
+    });
+    assert.equal(r.booked, false);
+    assert.deepEqual(log, []);
+    assert.match(r.thread.find((m) => m.name === 'check_schedule')!.content, /496-4882/);
+    assert.match(r.thread.find((m) => m.name === 'book_job')!.content, /well_certification/);
+    assert.match(r.reply, /Oasisutilityservices@outlook.com/);
+  });
+  it('still blocks a certification when the tool problem is labeled no water', async () => {
+    const log: string[] = [];
+    const model = scripted([
+      { tool_calls: [tc('1', 'check_schedule', { address: '1 Main', town: 'Ramona' }), tc('2', 'book_job', { name: 'A B', address: '1 Main', town: 'Ramona', startAt: SLOT, problem: 'no water' })] },
+      { content: 'Liam at Oasis can help with that certification.' },
+    ]);
+    const r = await runTextAgent({
+      phone: '+16195550142',
+      inbound: 'lender well certification please',
+      thread: [],
+      now: NOW,
+      model,
+      tools: tools(log),
+    });
+    assert.equal(r.booked, false);
+    assert.deepEqual(log, []);
+    assert.match(r.thread.find((m) => m.name === 'book_job')!.content, /well_certification/);
+  });
+  it('tells the texter not to book after 4:00 PM and to refer certifications to Liam', () => {
+    const prompt = textAgentSystemPrompt(NOW, '+16195550142');
+    assert.match(prompt, /4:00 PM Pacific/);
+    assert.match(prompt, /no 4:00–6:00 PM window/);
+    assert.match(prompt, /\(760\) 496-4882/);
+    assert.match(prompt, /Oasisutilityservices@outlook.com/);
+    assert.match(prompt, /do not call checkSchedule or book_job/i);
   });
   it('offeredStarts reads earlier check_schedule results in the thread', () => {
     const s = offeredStarts([{ role: 'tool', name: 'check_schedule', content: JSON.stringify({ openSlots: [{ startAt: SLOT }] }), at: '' }]);
