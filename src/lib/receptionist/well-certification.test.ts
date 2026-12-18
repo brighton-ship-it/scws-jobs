@@ -133,6 +133,98 @@ describe('well certification referral', () => {
     assert.equal(shouldRefuseWellCertificationBooking({ notes: 'no water at the well' }), false);
   });
 
+  it('books a bank, lender, or escrow inspection when the caller also has a real repair', () => {
+    for (const text of [
+      'the bank wants an inspection of the property, and our pump is broken',
+      'we are refinancing, the lender wants an inspection, pump not working',
+      'the bank wants an inspection and the tank is leaking',
+      'the lender wants an inspection and we have no water',
+      'escrow wants an inspection, the tank is leaking',
+    ]) {
+      assert.equal(isExplicitWellCertification(text), false, text);
+      assert.equal(isWellCertificationRequest(text), true, text);
+      assert.equal(hasBookableRepair(text), true, text);
+      assert.equal(shouldRefuseWellCertification(text), false, text);
+      assert.equal(shouldRefuseWellCertificationBooking({ notes: text }), false, text);
+    }
+  });
+
+  it('still blocks a standalone escrow or lender inspection, and an inspection that asks for a certification', () => {
+    for (const text of [
+      MELO_DE_SMS,
+      'the bank wants an inspection',
+      'the bank wants an inspection of the property',
+      'the lender wants an inspection',
+      'escrow inspection',
+      'lender inspection',
+    ]) {
+      assert.equal(isWellCertificationRequest(text), true, text);
+      assert.equal(shouldRefuseWellCertification(text), true, text);
+      assert.equal(shouldRefuseWellCertificationBooking({ notes: text }), true, text);
+    }
+    assert.equal(isExplicitWellCertification(MELO_DE_SMS), true);
+    assert.equal(isExplicitWellCertification('the bank wants an inspection of the property'), false);
+    assert.equal(isExplicitWellCertification('escrow inspection'), false);
+
+    for (const text of [
+      'FHA well inspection, the pump is not working',
+      'the lender wants a well inspection, pump not working',
+      'well inspection for the sale, the pump is broken',
+      'selling our house and need a well inspection, the pump is broken',
+      'please certify the well, the pump is not working',
+      'we need a cert for the well, pump not working',
+    ]) {
+      assert.equal(isExplicitWellCertification(text), true, text);
+      assert.equal(hasBookableRepair(text), true, text);
+      assert.equal(shouldRefuseWellCertification(text), true, text);
+    }
+  });
+
+  it('blocks selling and water-testing synonyms that are not a repair', () => {
+    for (const text of [
+      'selling our house and need a well inspection',
+      'potability',
+      'potability test',
+      'nitrate test',
+      'arsenic test',
+      'coliform test',
+      'water analysis',
+      'lab test of our water',
+      'water lab test',
+      'need my water tested',
+      'want my water tested',
+      'water needs testing',
+    ]) {
+      assert.equal(isWellCertificationRequest(text), true, text);
+      assert.equal(shouldRefuseWellCertification(text), true, text);
+      assert.equal(shouldRefuseWellCertificationBooking({ notes: text }), true, text);
+    }
+    assert.equal(isExplicitWellCertification('selling our house and need a well inspection'), true);
+    assert.equal(isExplicitWellCertification('potability test'), false);
+    assert.equal(isExplicitWellCertification('nitrate test'), false);
+
+    for (const text of [
+      'test my water pressure',
+      'need my water pressure tested',
+      'water pressure needs testing',
+      'test the water flow rate',
+      'test the water flow rate of my well',
+      'water test results ... no water',
+      'nitrate test results, no water',
+      'potability test results ... no water',
+      'water analysis results, no water',
+      'water lab test results ... no water',
+    ]) {
+      assert.equal(isWellCertificationRequest(text), false, text);
+      assert.equal(shouldRefuseWellCertification(text), false, text);
+    }
+
+    const mixed = 'nitrate test, the pump is not working';
+    assert.equal(isWellCertificationRequest(mixed), true);
+    assert.equal(isExplicitWellCertification(mixed), false);
+    assert.equal(shouldRefuseWellCertification(mixed), false);
+  });
+
   it('gives Liam at Oasis with his phone and email', () => {
     assert.match(WELL_CERT_REFERRAL_SPOKEN, /Liam/);
     assert.match(WELL_CERT_REFERRAL_SPOKEN, /Oasis Utility Services/);
@@ -142,6 +234,9 @@ describe('well certification referral', () => {
     assert.match(WELL_CERT_REFERRAL_SPOKEN, /Do not offer a time/);
     assert.match(WELL_CERT_RULE, /water sample/);
     assert.match(WELL_CERT_RULE, /bacteria test/);
+    assert.match(WELL_CERT_RULE, /potability/);
+    assert.match(WELL_CERT_RULE, /selling/);
+    assert.match(WELL_CERT_RULE, /does not say certification, cert, or certify/);
     assert.match(WELL_CERT_RULE, /even when the pump is also not working/);
     assert.match(WELL_CERT_RULE, /do not call checkSchedule or book_job/i);
   });
