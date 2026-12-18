@@ -125,6 +125,9 @@ describe('invoice write builders', () => {
     assert.deepEqual(input.dueDetails, {});
     assert.equal('taxRateId' in input, false);
     assert.equal('issuedDate' in input, false);
+    assert.equal(input.allowClientHubCreditCardPayments, true);
+    assert.equal(input.allowClientHubAchPayments, true);
+    assert.equal(input.allowPartialPayments, true);
     assert.equal(JSON.stringify(input).includes('invoiceMarkAsSent'), false);
     assert.deepEqual(input.lineItems, [
       { name: 'Pump', quantity: 1, unitPrice: 100, taxable: true },
@@ -171,6 +174,51 @@ describe('invoice write builders', () => {
     );
   });
 
+  it('refuses a payload with neither taxRateId nor noTax', () => {
+    assert.throws(
+      () =>
+        buildUnsentInvoiceCreateInput({
+          clientId: 'client-1',
+          jobId: JOB_ID,
+          subject: 'Job 8801',
+          message: 'Thanks for having us out.',
+          lineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }],
+        }),
+      /requires taxRateId/
+    );
+    assert.throws(
+      () =>
+        buildUnsentInvoiceCreateInput({
+          clientId: 'client-1',
+          jobId: JOB_ID,
+          subject: 'Job 8801',
+          message: 'Thanks for having us out.',
+          lineItems: [{ name: 'Labor', quantity: 1, unitPrice: 100, taxable: false }],
+          taxRateId: 'sd-tax',
+          noTax: true,
+        }),
+      /cannot set both/
+    );
+  });
+
+  it('omits the tax rate when noTax is explicit', () => {
+    const input = buildUnsentInvoiceCreateInput({
+      clientId: 'client-1',
+      jobId: JOB_ID,
+      subject: 'Labor only',
+      message: 'Labor only. No tax.',
+      lineItems: [{ name: 'Labor', quantity: 1, unitPrice: 100, taxable: false }],
+      noTax: true,
+      allowCardPayments: false,
+    });
+    assert.deepEqual(input.tax, { taxCalculationMethod: 'EXCLUSIVE' });
+    assert.equal('taxRateId' in (input.tax as object), false);
+    assert.equal(input.allowClientHubCreditCardPayments, false);
+    assert.equal(input.allowClientHubAchPayments, true);
+    assert.equal(input.allowPartialPayments, true);
+    assert.equal('issuedDate' in input, false);
+  });
+
   it('requires a non-empty client message on create', () => {
     assert.throws(
       () =>
@@ -208,6 +256,7 @@ describe('invoice write builders', () => {
       subject: 'Job 8801',
       message: 'Thanks for choosing Southern California Well Service!',
       lineItems: lines,
+      taxRateId: 'sd-tax',
     });
     assert.deepEqual(input.lineItems, [
       {
@@ -301,6 +350,11 @@ describe('editInvoice', () => {
       const body = String(init?.body || '');
       bodies.push(body);
       const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('taxRates')) {
+        return jsonResponse({
+          data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 }] } },
+        });
+      }
       if (query.includes('mutation') && query.includes('invoiceEdit')) {
         return jsonResponse({
           data: {
@@ -325,6 +379,39 @@ describe('editInvoice', () => {
     assert.deepEqual(variables.input, { taxRateId: 'sd-tax' });
     assert.equal(variables.input.lineItemsToEdit, undefined);
     assert.ok(bodies.every((body) => !/invoiceMarkAsSent|invoiceSend|sendInvoice|invoiceCreateLineItems|invoiceEditLineItems|invoiceDeleteLineItems/.test(body)));
+  });
+
+  it('refuses an unknown taxRateId on edit_invoice before invoiceEdit', async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = String(init?.body || '');
+      bodies.push(body);
+      const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('taxRates')) {
+        return jsonResponse({ data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', tax: 7.75 }] } } });
+      }
+      return jsonResponse({
+        data: { invoice: { ...invoiceNode(), invoiceStatus: 'awaiting_payment', issuedDate: '2026-09-01' } },
+      });
+    };
+    await assert.rejects(
+      () => editInvoice({ invoiceId: INVOICE_ID, taxRateId: 'missing-rate' }, { fetchImpl, token: 'test' }),
+      /not in the Jobber tax rate list/
+    );
+    assert.equal(bodies.some((body) => body.includes('invoiceEdit')), false);
+  });
+
+  it('refuses taxRateId and noTax together on edit_invoice before any Jobber call', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    await assert.rejects(
+      () => editInvoice({ invoiceId: INVOICE_ID, taxRateId: 'sd-tax', noTax: true }, { fetchImpl, token: 'test' }),
+      /cannot set both taxRateId and noTax/
+    );
+    assert.equal(calls, 0);
   });
 
   it('sends invoiceEdit with message only and does not mark the invoice sent', async () => {
@@ -391,6 +478,18 @@ describe('createInvoiceDraftFromJob', () => {
             invoiceCreate: {
               invoice: { id: INVOICE_ID, invoiceNumber: '5810', invoiceStatus: 'draft', subject: 'Job 8801' },
               userErrors: [],
+            },
+          },
+        });
+      }
+      if (query.includes('taxRates')) {
+        return jsonResponse({
+          data: {
+            taxRates: {
+              nodes: [
+                { id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 },
+                { id: 'riverside-tax', name: 'Riverside county', label: 'Riverside county (7.75%)', tax: 7.75 },
+              ],
             },
           },
         });
@@ -540,7 +639,7 @@ describe('createInvoiceDraftFromJob', () => {
     };
 
     const result = await createInvoiceDraftFromJob(
-      { jobId: JOB_ID, message: 'Thanks for choosing Southern California Well Service!' },
+      { jobId: JOB_ID, message: 'Thanks for choosing Southern California Well Service!', noTax: true },
       { fetchImpl, token: 'test' }
     );
     assert.equal(result.invoice.invoiceNumber, '5811');
@@ -584,6 +683,18 @@ describe('createInvoiceDraftFromJob', () => {
             invoiceCreate: {
               invoice: { id: INVOICE_ID, invoiceNumber: '9001', invoiceStatus: 'draft' },
               userErrors: [],
+            },
+          },
+        });
+      }
+      if (query.includes('taxRates')) {
+        return jsonResponse({
+          data: {
+            taxRates: {
+              nodes: [
+                { id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 },
+                { id: 'riverside-tax', name: 'Riverside county', label: 'Riverside county (7.75%)', tax: 7.75 },
+              ],
             },
           },
         });
@@ -640,5 +751,117 @@ describe('createInvoiceDraftFromJob', () => {
     assert.deepEqual(creates[1].tax, { taxCalculationMethod: 'EXCLUSIVE', taxRateId: 'riverside-tax' });
     assert.equal('issuedDate' in creates[1], false);
     assert.equal('taxRateId' in creates[1], false);
+  });
+
+  it('refuses noTax when a passed line is taxable and does not call Jobber', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    await assert.rejects(
+      () =>
+        createInvoiceDraftFromJob(
+          {
+            jobId: JOB_ID,
+            message: 'Thanks for having us out.',
+            noTax: true,
+            lineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }],
+          },
+          { fetchImpl, token: 'test' }
+        ),
+      /cannot use noTax when a line is taxable \(Pump\)/
+    );
+    assert.equal(calls, 0);
+  });
+
+  it('refuses noTax when a copied job line is taxable and does not call invoiceCreate', async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = String(init?.body || '');
+      bodies.push(body);
+      const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('McpJobLinesForInvoice')) {
+        return jsonResponse({
+          data: {
+            job: {
+              id: JOB_ID,
+              lineItems: { nodes: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }] },
+            },
+          },
+        });
+      }
+      if (query.includes('job(id:') || query.includes('McpJobById')) {
+        return jsonResponse({
+          data: {
+            job: {
+              id: JOB_ID,
+              jobNumber: 8801,
+              title: 'Pull pump',
+              jobStatus: 'active',
+              client: { id: 'client-1', name: 'Pat', firstName: 'Pat' },
+              property: { id: 'prop-1', address: { city: 'Ramona' } },
+              noteAttachments: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+            },
+          },
+        });
+      }
+      return jsonResponse({ errors: [{ message: 'invoiceCreate must not be called' }] });
+    };
+    await assert.rejects(
+      () =>
+        createInvoiceDraftFromJob(
+          { jobId: JOB_ID, message: 'Thanks for having us out.', noTax: true },
+          { fetchImpl, token: 'test' }
+        ),
+      /cannot use noTax when a line is taxable \(Pump\)/
+    );
+    assert.ok(bodies.every((body) => !body.includes('invoiceCreate')));
+  });
+
+  it('refuses a create with no tax choice and does not call Jobber', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    await assert.rejects(
+      () =>
+        createInvoiceDraftFromJob(
+          {
+            jobId: JOB_ID,
+            message: 'Thanks for having us out.',
+            lineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }],
+          },
+          { fetchImpl, token: 'test' }
+        ),
+      /requires taxRateId/
+    );
+    assert.equal(calls, 0);
+  });
+
+  it('refuses an unknown taxRateId before invoiceCreate', async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      bodies.push(String(init?.body || ''));
+      return jsonResponse({
+        data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 }] } },
+      });
+    };
+    await assert.rejects(
+      () =>
+        createInvoiceDraftFromJob(
+          {
+            jobId: JOB_ID,
+            message: 'Thanks for having us out.',
+            lineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }],
+            taxRateId: 'not-a-rate',
+          },
+          { fetchImpl, token: 'test' }
+        ),
+      /not in the Jobber tax rate list/
+    );
+    assert.ok(bodies.some((body) => body.includes('taxRates')));
+    assert.ok(bodies.every((body) => !body.includes('invoiceCreate')));
   });
 });

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   assertDraftQuoteLineEdits,
   assertQuoteIsDraftUnsent,
+  assertQuoteUpdateTax,
   assertQuoteUnchangedExceptSalesperson,
   buildDraftQuoteEditAttributes,
   buildSalespersonOnlyEditAttributes,
@@ -170,6 +171,11 @@ describe('updateUnsentQuoteDraft', () => {
       const body = String(init?.body || '');
       bodies.push(body);
       const parsed = JSON.parse(body || '{}') as { query?: string };
+      if (parsed.query?.includes('taxRates')) {
+        return jsonResponse({
+          data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', tax: 7.75 }] } },
+        });
+      }
       if (parsed.query?.includes('McpQuoteById')) {
         return jsonResponse({
           data: {
@@ -195,6 +201,7 @@ describe('updateUnsentQuoteDraft', () => {
     await updateUnsentQuoteDraft(
       {
         quoteId: 'quote-1',
+        taxRateId: 'sd-tax',
         addLineItems: [
           {
             name: 'Goulds 25GBC',
@@ -484,6 +491,9 @@ describe('draft quote line edits', () => {
       bodies.push(body);
       const parsed = JSON.parse(body || '{}') as { query?: string; variables?: Record<string, unknown> };
       const query = parsed.query || '';
+      if (query.includes('taxRates')) {
+        return jsonResponse({ data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', tax: 7.75 }] } } });
+      }
       if (query.includes('McpQuoteById')) {
         return jsonResponse({ data: { quote: DRAFT_LINES } });
       }
@@ -511,6 +521,7 @@ describe('draft quote line edits', () => {
     await updateUnsentQuoteDraft(
       {
         quoteId: 'quote-1',
+        taxRateId: 'sd-tax',
         addLineItems: [{ name: 'Replacement', quantity: 1, unitPrice: 50, taxable: true }],
         updateLineItems: [{ lineItemId: 'li-2', name: 'Labor revised', optional: true, recommended: true }],
         removeLineItemIds: ['li-1'],
@@ -531,6 +542,189 @@ describe('draft quote line edits', () => {
     assert.deepEqual(deleteBody.variables?.lineItemIds, ['li-1']);
     assert.ok(bodies.every((body) => !quoteEditUsedForbiddenFields(body)));
     assert.equal(bodies.some((body) => body.includes('saveToProductsAndServices') && body.includes('quoteEditLineItems')), false);
+  });
+
+  it('refuses marking a taxable line non-taxable unless the quote would have no rate and no taxable lines', () => {
+    const rated = { ...DRAFT_LINES, taxRate: { id: 'sd-tax' } };
+    assert.doesNotThrow(() =>
+      assertQuoteUpdateTax(DRAFT_LINES, { updateLineItems: [{ lineItemId: 'li-1', taxable: false }] })
+    );
+    assert.throws(
+      () => assertQuoteUpdateTax(DRAFT_LINES, { updateLineItems: [{ lineItemId: 'li-2', taxable: false }] }),
+      /Pass taxRateId from list_tax_rates/
+    );
+    let flipToTaxable = '';
+    try {
+      assertQuoteUpdateTax(DRAFT_LINES, { updateLineItems: [{ lineItemId: 'li-2', taxable: true }] });
+    } catch (error) {
+      flipToTaxable = error instanceof Error ? error.message : '';
+    }
+    assert.match(flipToTaxable, /Pass taxRateId from list_tax_rates/);
+    assert.doesNotMatch(flipToTaxable, /keeps a tax rate/);
+    assert.throws(
+      () =>
+        assertQuoteUpdateTax(rated, {
+          noTax: true,
+          updateLineItems: [{ lineItemId: 'li-1', taxable: false }],
+        }),
+      /still has a tax rate/
+    );
+    assert.doesNotThrow(() =>
+      assertQuoteUpdateTax(DRAFT_LINES, {
+        noTax: true,
+        updateLineItems: [{ lineItemId: 'li-1', taxable: false }],
+      })
+    );
+  });
+
+  it('refuses a taxable line on a quote with no tax rate unless taxRateId is passed', async () => {
+    const laborOnly = {
+      ...DRAFT_LINES,
+      lineItems: { nodes: [{ id: 'li-2', name: 'Labor', quantity: 1, unitPrice: 200, taxable: false }] },
+    };
+    const refuse = async (
+      input: Parameters<typeof updateUnsentQuoteDraft>[0],
+      pattern: RegExp
+    ) => {
+      const bodies: string[] = [];
+      const fetchImpl: typeof fetch = async (_url, init) => {
+        bodies.push(String(init?.body || ''));
+        return jsonResponse({ data: { quote: laborOnly } });
+      };
+      await assert.rejects(() => updateUnsentQuoteDraft(input, { fetchImpl, token: 'test' }), pattern);
+      assert.equal(bodies.some((body) => /quoteCreateLineItems|quoteEditLineItems|mutation/.test(body)), false);
+      const message = await updateUnsentQuoteDraft(input, { fetchImpl, token: 'test' }).then(
+        () => '',
+        (error: unknown) => (error instanceof Error ? error.message : '')
+      );
+      assert.doesNotMatch(message, /keeps a tax rate/);
+    };
+    await refuse(
+      { quoteId: 'quote-1', addLineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }] },
+      /Pass taxRateId from list_tax_rates/
+    );
+    await refuse(
+      { quoteId: 'quote-1', updateLineItems: [{ lineItemId: 'li-2', taxable: true }] },
+      /Pass taxRateId from list_tax_rates/
+    );
+
+    const allow = async (input: Parameters<typeof updateUnsentQuoteDraft>[0]) => {
+      const bodies: string[] = [];
+      const fetchImpl: typeof fetch = async (_url, init) => {
+        const body = String(init?.body || '');
+        bodies.push(body);
+        const query = (JSON.parse(body || '{}') as { query?: string }).query || '';
+        if (query.includes('taxRates')) {
+          return jsonResponse({ data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', tax: 7.75 }] } } });
+        }
+        if (query.includes('McpQuoteCreateLineItems')) {
+          return jsonResponse({ data: { quoteCreateLineItems: { createdLineItems: [{ id: 'li-9' }], userErrors: [] } } });
+        }
+        if (query.includes('McpQuoteEditLineItems')) {
+          return jsonResponse({ data: { quoteEditLineItems: { modifiedLineItems: [{ id: 'li-2' }], userErrors: [] } } });
+        }
+        return jsonResponse({ data: { quote: laborOnly } });
+      };
+      await updateUnsentQuoteDraft(input, { fetchImpl, token: 'test' });
+      assert.ok(bodies.some((body) => body.includes('quoteCreateLineItems') || body.includes('quoteEditLineItems')));
+    };
+    await allow({
+      quoteId: 'quote-1',
+      taxRateId: 'sd-tax',
+      addLineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }],
+    });
+    await allow({
+      quoteId: 'quote-1',
+      taxRateId: 'sd-tax',
+      updateLineItems: [{ lineItemId: 'li-2', taxable: true }],
+    });
+  });
+
+  it('refuses the update when a later quote line page cannot be read', async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = String(init?.body || '');
+      bodies.push(body);
+      const query = (JSON.parse(body || '{}') as { query?: string }).query || '';
+      if (query.includes('McpQuoteLinesPage')) {
+        return jsonResponse({ errors: [{ message: 'page failed' }] });
+      }
+      return jsonResponse({
+        data: {
+          quote: {
+            ...DRAFT_LINES,
+            lineItems: {
+              nodes: [{ id: 'li-2', name: 'Labor', taxable: false }],
+              pageInfo: { hasNextPage: true, endCursor: 'cursor-1' },
+            },
+          },
+        },
+      });
+    };
+    await assert.rejects(
+      () => updateUnsentQuoteDraft({ quoteId: 'quote-1', title: 'New title' }, { fetchImpl, token: 'test' }),
+      /could not read every quote line/
+    );
+    assert.equal(bodies.some((body) => body.includes('mutation')), false);
+  });
+
+  it('refuses a taxable-to-non-taxable flip through update_quote_draft, with or without noTax while a rate is set', async () => {
+    const rated = { ...DRAFT_LINES, taxRate: { id: 'sd-tax', name: 'San Diego' } };
+    for (const noTax of [false, true]) {
+      const bodies: string[] = [];
+      const fetchImpl: typeof fetch = async (_url, init) => {
+        bodies.push(String(init?.body || ''));
+        return jsonResponse({ data: { quote: rated, taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego' }] } } });
+      };
+      await assert.rejects(
+        () =>
+          updateUnsentQuoteDraft(
+            {
+              quoteId: 'quote-1',
+              noTax: noTax || undefined,
+              updateLineItems: [{ lineItemId: 'li-1', taxable: false }],
+            },
+            { fetchImpl, token: 'test' }
+          ),
+        noTax ? /cannot use noTax/ : /cannot mark a taxable line non-taxable/
+      );
+      assert.equal(bodies.some((body) => body.includes('quoteEditLineItems')), false);
+      assert.equal(bodies.some((body) => body.includes('quoteEdit')), false);
+    }
+  });
+
+  it('refuses an unknown taxRateId on update_quote_draft before quoteEdit', async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      bodies.push(String(init?.body || ''));
+      const query = (JSON.parse(String(init?.body || '{}')) as { query?: string }).query || '';
+      if (query.includes('taxRates')) {
+        return jsonResponse({ data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego' }] } } });
+      }
+      return jsonResponse({ data: { quote: DRAFT_LINES } });
+    };
+    await assert.rejects(
+      () => updateUnsentQuoteDraft({ quoteId: 'quote-1', taxRateId: 'missing-rate' }, { fetchImpl, token: 'test' }),
+      /not in the Jobber tax rate list/
+    );
+    assert.equal(bodies.some((body) => body.includes('quoteEdit')), false);
+  });
+
+  it('refuses taxRateId and noTax together on update_quote_draft before any Jobber call', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    await assert.rejects(
+      () =>
+        updateUnsentQuoteDraft(
+          { quoteId: 'quote-1', taxRateId: 'sd-tax', noTax: true },
+          { fetchImpl, token: 'test' }
+        ),
+      /cannot set both taxRateId and noTax/
+    );
+    assert.equal(calls, 0);
   });
 
   it('refuses line edits on a sent quote before any line mutation', async () => {

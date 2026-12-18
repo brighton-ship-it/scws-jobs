@@ -4,6 +4,8 @@ import {
   assertQuoteSalespersonApplied,
   assertUnsentQuoteAttributes,
   BRIGHTON_SALESPERSON_ID,
+  assertDraftTaxChoice,
+  assertTaxRateExists,
   buildUnsentQuoteAttributes,
   createUnsentQuote,
   fetchTaxRates,
@@ -152,6 +154,8 @@ describe('unsent quote attributes', () => {
     assert.equal(attributes.propertyId, 'prop-1');
     assert.equal(attributes.taxRateId, 'sd-tax');
     assert.equal(attributes.salespersonId, 'brighton-1');
+    assert.equal(attributes.allowClientHubCreditCardPayments, true);
+    assert.equal(attributes.allowClientHubAchPayments, true);
     const withPayments = buildUnsentQuoteAttributes({
       clientId: 'client-1',
       propertyId: 'prop-1',
@@ -193,6 +197,66 @@ describe('unsent quote attributes', () => {
     );
   });
 
+  it('requires taxRateId or noTax and rejects an unknown rate before quoteCreate', async () => {
+    assert.throws(() => assertDraftTaxChoice({}, 'quote'), /requires taxRateId/);
+    assert.equal(assertDraftTaxChoice({ noTax: true }, 'quote'), null);
+    assert.throws(() => assertDraftTaxChoice({ taxRateId: 'sd-tax', noTax: true }, 'quote'), /cannot set both/);
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      bodies.push(String(init?.body || ''));
+      return jsonResponse({
+        data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 }] } },
+      });
+    };
+    await assert.rejects(
+      () =>
+        createUnsentQuote(
+          {
+            clientId: 'client-1',
+            propertyId: 'prop-1',
+            title: 'Pull well pump and evaluate',
+            message: 'Proposal to pull the well pump and evaluate the pumping system.',
+            lineItems: [{ name: 'BT2', quantity: 1, unitPrice: 600, taxable: false }],
+            taxRateId: 'missing-rate',
+          },
+          { fetchImpl, token: 'test' }
+        ),
+      /not in the Jobber tax rate list/
+    );
+    assert.ok(bodies.every((body) => !body.includes('quoteCreate')));
+    await assertTaxRateExists('sd-tax', { fetchImpl, token: 'test' });
+  });
+
+  it('reuses the tax rate list for a few seconds', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({
+        data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', tax: 7.75 }] } },
+      });
+    };
+    const deps = { fetchImpl, token: 'cache-test' };
+    const first = await fetchTaxRates(deps);
+    const second = await fetchTaxRates(deps);
+    assert.equal(first[0]?.id, 'sd-tax');
+    assert.equal(second[0]?.id, 'sd-tax');
+    assert.equal(calls, 1);
+  });
+
+  it('does not cache a failed tax rate list fetch', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      if (calls === 1) return jsonResponse({ errors: [{ message: 'throttled' }] });
+      return jsonResponse({ data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', tax: 7.75 }] } } });
+    };
+    const deps = { fetchImpl, token: 'fail-cache' };
+    await assert.rejects(() => fetchTaxRates(deps), /throttled/);
+    const rates = await fetchTaxRates(deps);
+    assert.equal(rates[0]?.id, 'sd-tax');
+    assert.equal(calls, 2);
+  });
+
   it('throws if someone tries to send the quote', () => {
     assert.throws(
       () => assertUnsentQuoteAttributes({ clientId: 'x', transitionQuoteTo: 'sent' }),
@@ -208,7 +272,8 @@ describe('unsent quote attributes', () => {
             clientId: 'client-1',
             title: 'Replace pressure tank — FLAG under 60% GP',
             message: 'FLAG PM260 street $1370 vs cost $616.50 = 55% GP (60% would be $1541 — not applied)',
-            lineItems: [{ name: '86-gal Promax PM260', quantity: 1, unitPrice: 1370, taxable: true }],
+            lineItems: [{ name: '86-gal Promax PM260', quantity: 1, unitPrice: 1370, taxable: false }],
+            noTax: true,
           },
           {
             fetchImpl: async () =>
@@ -395,6 +460,7 @@ describe('Brighton salesperson default', () => {
             message: 'Proposal to pull the well pump and evaluate the pumping system.',
             salespersonId: BRIGHTON_SALESPERSON_ID,
             lineItems: [{ name: 'BT2', quantity: 1, unitPrice: 600, taxable: false }],
+            noTax: true,
           },
           { fetchImpl, token: 'test' }
         ),
@@ -507,6 +573,7 @@ describe('Jobber quote create (mocked)', () => {
         title: 'Pull well pump and evaluate',
         message: 'Proposal to pull the well pump and evaluate the pumping system.',
         lineItems: [{ name: 'BT2', quantity: 1, unitPrice: 600, taxable: false }],
+        noTax: true,
       },
       { fetchImpl, token: 'test' }
     );
@@ -573,6 +640,7 @@ describe('Jobber quote create (mocked)', () => {
             title: 'Pull well pump and evaluate',
             message: 'Proposal to pull the well pump and evaluate the pumping system.',
             lineItems: [{ name: 'BT2', quantity: 1, unitPrice: 600, taxable: false }],
+            noTax: true,
           },
           { fetchImpl, token: 'test' }
         ),
