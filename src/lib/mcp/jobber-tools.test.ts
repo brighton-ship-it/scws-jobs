@@ -87,7 +87,7 @@ describe('JOBBER_MCP_TOOLS', () => {
     assert.ok(names.includes('create_products'));
     assert.ok(names.includes('list_products'));
     assert.equal(names.includes('delete_product'), false);
-    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.18.0');
+    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.19.2');
     for (const qboWrite of [
       'qbo_journal_entry',
       'qbo_deposit',
@@ -1385,10 +1385,33 @@ describe('callJobberMcpTool', () => {
     assert.equal(recorded.isError, true);
     assert.match(recorded.content[0].text, /cannot send, mark sent, record, or collect/i);
 
+    const paidInvoiceId = 'Z2lkOi8vSm9iYmVyL0ludm9pY2UvNTgwNg';
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      bodies.push(String(init?.body || ''));
+      return jsonResponse({
+        data: {
+          invoice: {
+            id: paidInvoiceId,
+            invoiceNumber: '5806',
+            subject: 'Well',
+            invoiceStatus: 'paid',
+            issuedDate: '2026-09-01',
+            dueDate: '2026-09-15',
+            createdAt: '2026-09-01T00:00:00Z',
+            clientHubUri: null,
+            jobberWebUri: 'https://secure.getjobber.com/invoices/5806',
+            amounts: { total: 100, paymentsTotal: 100, invoiceBalance: 0 },
+            client: { id: 'c1', name: 'Pat', emails: [] },
+            lineItems: { nodes: [{ id: 'li-1', name: 'Pump', description: null, quantity: 1, unitPrice: 100, taxable: true }] },
+          },
+        },
+      });
+    };
     const lines = await callJobberMcpTool(
       'edit_invoice',
       {
-        invoiceNumber: '5806',
+        invoiceId: paidInvoiceId,
         allowCardPayments: true,
         addLineItems: [
           {
@@ -1399,29 +1422,201 @@ describe('callJobberMcpTool', () => {
           },
         ],
       },
-      { token: 'test' }
+      { fetchImpl, token: 'test' }
     );
     assert.equal(lines.isError, true);
-    assert.match(lines.content[0].text, /Jobber's API cannot edit invoice line items; use the Jobber web UI/);
+    assert.match(lines.content[0].text, /only an unsent draft can change lines/);
+    assert.equal(bodies.some((body) => /invoiceEdit|invoiceCreateLineItems/.test(body)), false);
   });
 
-  it('rejects invoice line edits and does not call Jobber', async () => {
-    let calls = 0;
-    const fetchImpl: typeof fetch = async () => {
-      calls += 1;
-      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+  it('edits lines on an unsent draft and refuses the same edit on a sent invoice', async () => {
+    const invoiceId = 'Z2lkOi8vSm9iYmVyL0ludm9pY2UvNTc2NA';
+    const bodies: string[] = [];
+    let reads = 0;
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = String(init?.body || '');
+      bodies.push(body);
+      const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('invoiceEditLineItems')) {
+        return jsonResponse({
+          data: { invoiceEditLineItems: { modifiedLineItems: [{ id: 'li-1', name: 'Pump' }], userErrors: [] } },
+        });
+      }
+      reads += 1;
+      return jsonResponse({
+        data: {
+          invoice: {
+            id: invoiceId,
+            invoiceNumber: '5764',
+            subject: 'Well',
+            invoiceStatus: 'draft',
+            issuedDate: null,
+            dueDate: null,
+            createdAt: '2026-09-01T00:00:00Z',
+            clientHubUri: null,
+            jobberWebUri: 'https://secure.getjobber.com/invoices/5764',
+            amounts: { total: 80, taxAmount: 0, paymentsTotal: 0, invoiceBalance: 80 },
+            client: { id: 'c1', name: 'Pat', emails: [] },
+            lineItems: {
+              nodes: [
+                {
+                  id: 'li-1',
+                  name: reads > 1 ? 'Pump revised' : 'Pump',
+                  description: null,
+                  quantity: 1,
+                  unitPrice: reads > 1 ? 80 : 100,
+                  taxable: true,
+                },
+              ],
+            },
+          },
+        },
+      });
     };
     const result = await callJobberMcpTool(
       'edit_invoice',
       {
-        invoiceNumber: '5764',
-        updateLineItems: [{ lineItemId: 'li-1', name: 'Pump', quantity: 1, unitPrice: 100 }],
+        invoiceId,
+        updateLineItems: [{ lineItemId: 'li-1', name: 'Pump revised', unitPrice: 80 }],
       },
       { fetchImpl, token: 'test' }
     );
+    assert.equal(result.isError, undefined);
+    assert.match(result.content[0].text, /invoiceEditLineItems/);
+    assert.match(result.content[0].text, /still a draft/);
+    assert.match(result.content[0].text, /"emailed": false/);
+    const edit = JSON.parse(bodies.find((body) => body.includes('invoiceEditLineItems')) || '{}') as {
+      variables?: { input?: { lineItems?: Array<Record<string, unknown>> } };
+    };
+    assert.deepEqual(edit.variables?.input?.lineItems, [
+      { lineItemId: 'li-1', name: 'Pump revised', unitPrice: 80 },
+    ]);
+    assert.ok(bodies.every((body) => !/invoiceMarkAsSent|invoiceSend|requireReferralCreditToFit/.test(body)));
+
+    const sentBodies: string[] = [];
+    const sentFetch: typeof fetch = async (_url, init) => {
+      sentBodies.push(String(init?.body || ''));
+      return jsonResponse({
+        data: {
+          invoice: {
+            id: invoiceId,
+            invoiceNumber: '5764',
+            subject: 'Well',
+            invoiceStatus: 'sent_not_due',
+            issuedDate: '2026-09-01',
+            dueDate: null,
+            createdAt: '2026-09-01T00:00:00Z',
+            amounts: { total: 100, paymentsTotal: 0, invoiceBalance: 100 },
+            client: { id: 'c1', name: 'Pat', emails: [] },
+            lineItems: { nodes: [{ id: 'li-1', name: 'Pump', description: null, quantity: 1, unitPrice: 100, taxable: true }] },
+          },
+        },
+      });
+    };
+    const refused = await callJobberMcpTool(
+      'edit_invoice',
+      { invoiceId, updateLineItems: [{ lineItemId: 'li-1', name: 'Pump revised', unitPrice: 80 }] },
+      { fetchImpl: sentFetch, token: 'test' }
+    );
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0].text, /sent_not_due/);
+    assert.equal(sentBodies.some((body) => body.includes('invoiceEditLineItems')), false);
+  });
+
+  it('returns re-read lines and says not to retry when tax drops after a line edit', async () => {
+    const invoiceId = 'Z2lkOi8vSm9iYmVyL0ludm9pY2UvNTc2NA';
+    let reads = 0;
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const query = (JSON.parse(String(init?.body || '')) as { query?: string }).query || '';
+      if (query.includes('invoiceEditLineItems')) {
+        return jsonResponse({
+          data: { invoiceEditLineItems: { modifiedLineItems: [{ id: 'li-1', name: 'Pump revised' }], userErrors: [] } },
+        });
+      }
+      reads += 1;
+      return jsonResponse({
+        data: {
+          invoice: {
+            id: invoiceId,
+            invoiceNumber: '5764',
+            subject: 'Well',
+            invoiceStatus: 'draft',
+            issuedDate: null,
+            dueDate: null,
+            createdAt: '2026-09-01T00:00:00Z',
+            taxRate: { id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 },
+            amounts: { total: 107.75, taxAmount: reads > 1 ? 0 : 7.75, paymentsTotal: 0, invoiceBalance: 107.75 },
+            client: { id: 'c1', name: 'Pat', emails: [] },
+            lineItems: {
+              nodes: [{ id: 'li-1', name: reads > 1 ? 'Pump revised' : 'Pump', description: null, quantity: 1, unitPrice: 100, taxable: true }],
+            },
+          },
+        },
+      });
+    };
+    const result = await callJobberMcpTool(
+      'edit_invoice',
+      { invoiceId, updateLineItems: [{ lineItemId: 'li-1', name: 'Pump revised' }] },
+      { fetchImpl, token: 'test' }
+    );
     assert.equal(result.isError, true);
-    assert.match(result.content[0].text, /Jobber's API cannot edit invoice line items; use the Jobber web UI/);
-    assert.equal(calls, 0);
+    const payload = JSON.parse(result.content[0].text) as {
+      retry?: boolean;
+      lines?: Array<{ name?: string | null }>;
+      error?: string;
+    };
+    assert.equal(payload.retry, false);
+    assert.match(payload.error || '', /Do not retry/);
+    assert.equal(payload.lines?.[0]?.name, 'Pump revised');
+  });
+
+  it('returns allowTaxChange and the tax amounts when the flag allows a tax drop', async () => {
+    const invoiceId = 'Z2lkOi8vSm9iYmVyL0ludm9pY2UvNTc2NA';
+    let reads = 0;
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const query = (JSON.parse(String(init?.body || '')) as { query?: string }).query || '';
+      if (query.includes('invoiceEditLineItems')) {
+        return jsonResponse({
+          data: { invoiceEditLineItems: { modifiedLineItems: [{ id: 'li-1', name: 'Pump revised' }], userErrors: [] } },
+        });
+      }
+      reads += 1;
+      return jsonResponse({
+        data: {
+          invoice: {
+            id: invoiceId,
+            invoiceNumber: '5764',
+            subject: 'Well',
+            invoiceStatus: 'draft',
+            issuedDate: null,
+            dueDate: null,
+            createdAt: '2026-09-01T00:00:00Z',
+            taxRate: { id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 },
+            amounts: { total: 100, taxAmount: reads > 1 ? 0 : 7.75, paymentsTotal: 0, invoiceBalance: 100 },
+            client: { id: 'c1', name: 'Pat', emails: [] },
+            lineItems: {
+              nodes: [{ id: 'li-1', name: reads > 1 ? 'Pump revised' : 'Pump', description: null, quantity: 1, unitPrice: 100, taxable: true }],
+            },
+          },
+        },
+      });
+    };
+    const result = await callJobberMcpTool(
+      'edit_invoice',
+      { invoiceId, allowTaxChange: true, updateLineItems: [{ lineItemId: 'li-1', name: 'Pump revised' }] },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(result.isError, undefined);
+    const payload = JSON.parse(result.content[0].text) as {
+      allowTaxChange?: boolean;
+      taxBefore?: number;
+      taxAfter?: number;
+      taxDropped?: boolean;
+    };
+    assert.equal(payload.allowTaxChange, true);
+    assert.equal(payload.taxBefore, 7.75);
+    assert.equal(payload.taxAfter, 0);
+    assert.equal(payload.taxDropped, true);
   });
 
   it('refuses tax and payment edits on an unissued draft', async () => {
@@ -1601,6 +1796,19 @@ describe('callJobberMcpTool', () => {
     assert.deepEqual(create?.inputSchema.required, ['message']);
     assert.equal(typeof create?.inputSchema.properties?.message, 'object');
     assert.equal(typeof edit?.inputSchema.properties?.message, 'object');
+    assert.match(edit?.description || '', /invoiceCreateLineItems/);
+    assert.match(edit?.description || '', /unsent draft/);
+    assert.equal(/are rejected/.test(edit?.description || ''), false);
+    const add = edit?.inputSchema.properties?.addLineItems as { description?: string; items?: { properties?: Record<string, unknown> } };
+    assert.match(add?.description || '', /unsent draft/);
+    assert.equal(add?.items?.properties?.optional, undefined);
+    assert.ok(add?.items?.properties?.productOrServiceId);
+    assert.match(JOBBER_MCP_INSTRUCTIONS, /invoiceDeleteLineItems/);
+    assert.equal(
+      (edit?.inputSchema.properties?.allowTaxChange as { type?: string } | undefined)?.type,
+      'boolean'
+    );
+    assert.match(edit?.description || '', /allowTaxChange/);
   });
 });
 
