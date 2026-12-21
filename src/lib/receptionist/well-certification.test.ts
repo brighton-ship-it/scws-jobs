@@ -171,6 +171,7 @@ describe('well certification referral', () => {
       'the lender wants a well inspection, pump not working',
       'well inspection for the sale, the pump is broken',
       'selling our house and need a well inspection, the pump is broken',
+      'can you inspect the well? we are selling the house, the pump is broken',
       'please certify the well, the pump is not working',
       'we need a cert for the well, pump not working',
     ]) {
@@ -202,6 +203,42 @@ describe('well certification referral', () => {
     assert.equal(isExplicitWellCertification('selling our house and need a well inspection'), true);
     assert.equal(isExplicitWellCertification('potability test'), false);
     assert.equal(isExplicitWellCertification('nitrate test'), false);
+
+    for (const text of [
+      'can you inspect the well? we are selling the house',
+      "we're closing on a house and need to have the well inspected",
+      'inspect our well before the sale',
+      'inspect my well for the lender',
+      'inspect a well for escrow',
+      'inspecting the well because we are selling',
+      'need to get the well inspected for escrow',
+      'the realtor asked us to inspect the well',
+    ]) {
+      assert.equal(isExplicitWellCertification(text), true, text);
+      assert.equal(isWellCertificationRequest(text), true, text);
+      assert.equal(shouldRefuseWellCertification(text), true, text);
+      assert.equal(shouldRefuseWellCertificationBooking({ notes: text }), true, text);
+    }
+
+    for (const text of [
+      'need someone to look at the well',
+      'home inspection found the pressure tank leaking',
+      'can you inspect the well pump? it\'s leaking',
+      'can you inspect the well pump? it\'s not turning on',
+      'buying a house, pump not working',
+      'the house is in escrow and the pump failed, no water',
+    ]) {
+      assert.equal(isWellCertificationRequest(text), false, text);
+      assert.equal(shouldRefuseWellCertification(text), false, text);
+      assert.equal(shouldRefuseWellCertificationBooking({ notes: text }), false, text);
+    }
+
+    const escrowRepair = 'escrow inspection, the pump is leaking';
+    assert.equal(isExplicitWellCertification(escrowRepair), false);
+    assert.equal(isWellCertificationRequest(escrowRepair), true);
+    assert.equal(hasBookableRepair(escrowRepair), true);
+    assert.equal(shouldRefuseWellCertification(escrowRepair), false);
+    assert.equal(shouldRefuseWellCertificationBooking({ notes: escrowRepair }), false);
 
     for (const text of [
       'test my water pressure',

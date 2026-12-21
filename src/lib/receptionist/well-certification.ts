@@ -8,8 +8,11 @@
  * escrow "inspection" that does not say certification, cert, or certify is
  * the same: the repair is booked. An explicit certification, or a well
  * inspection for FHA, VA, escrow, a lender, or a sale, is still not booked
- * when the pump is also failing. Talking about water test results they
- * already have is not a request to perform a test.
+ * when the pump is also failing. Verb forms such as "inspect the well" or
+ * "have the well inspected" count as that well inspection in the same
+ * selling, escrow, lender, and real-estate contexts. Inspecting the well
+ * pump, tank, or pressure is still a repair. Talking about water test
+ * results they already have is not a request to perform a test.
  */
 
 export const OASIS_REFERRAL_NAME = 'Liam';
@@ -24,7 +27,7 @@ export const WELL_CERT_REFERRAL_SPOKEN =
   `Do not offer a time and do not book a visit for a well certification, an escrow or lender well inspection, or a water test.`;
 
 export const WELL_CERT_RULE = `## Well certifications and water testing (HARD RULE)
-If they want a well certification (a "well cert" counts), a certification for their well, an escrow, lender, bank, FHA, or VA certification, a well inspection for FHA, VA, escrow, a lender, a sale, or because they are selling, or a water test (including water quality testing, potability, a nitrate test, an arsenic test, a coliform test, a water analysis, a lab test of the water, a water sample, or a bacteria test): do not call checkSchedule or book_job. ${WELL_CERT_REFERRAL_SPOKEN}
+If they want a well certification (a "well cert" counts), a certification for their well, an escrow, lender, bank, FHA, or VA certification, a well inspection for FHA, VA, escrow, a lender, a sale, or because they are selling (including asking to inspect the well, inspecting the well, or to have or get the well inspected), or a water test (including water quality testing, potability, a nitrate test, an arsenic test, a coliform test, a water analysis, a lab test of the water, a water sample, or a bacteria test): do not call checkSchedule or book_job. ${WELL_CERT_REFERRAL_SPOKEN}
 A pump repair, pressure or tank problem, water-pressure or flow-rate check, no-water or low-water call, or a real-estate or escrow pump or equipment repair is still a normal service call: book that. Mentioning escrow, a lender, or real estate without asking for a certification or inspection is still that service call. A bank, lender, or escrow inspection that does not say certification, cert, or certify, when they also have a real repair (pump broken or not working, leaking, or no water), is still that service call. A standalone escrow, lender, or bank inspection with no repair is not. Talking about water test results they already have, when the well or pump has a problem, is that service call. If they explicitly ask for a well, escrow, or lender certification, or for a well inspection such as an FHA well inspection, do not book a visit, even when the pump is also not working. Performing the test or the certification is not.`;
 
 /** Escrow, lender, bank, and loan-program words. "va" and "fha" are whole words only. */
@@ -33,6 +36,18 @@ const TRANSACTION = String.raw`escrow|lenders?|lending|banks?|fha|va|hud|loans?|
 const CERT_WORD = String.raw`certifications?|certificates?`;
 /** Sale words that make a well inspection a certification, including "selling". */
 const SALE = String.raw`selling|sale|closing`;
+/** Loan, sale, and real-estate words that turn a well inspection into a certification. */
+const WELL_INSPECT_CONTEXT = String.raw`${TRANSACTION}|real\s+estate|realtors?|${SALE}`;
+/**
+ * The well itself. A following pump, tank, pressure, or switch is equipment
+ * repair language, not a well inspection.
+ */
+const WELL_ITSELF = String.raw`(?:the\s+|my\s+|our\s+|a\s+|your\s+)?well\b(?!\s+(?:pumps?|tanks?|pressure|switch(?:es)?|motors?|equipment))`;
+/**
+ * Noun "well inspection" and verb forms: inspect/inspecting the well,
+ * inspect our/my/a well, have/get the well inspected.
+ */
+const WELL_INSPECT_ASK = String.raw`(?:well\s+inspections?\b|inspect(?:s|ing|ed)?\s+${WELL_ITSELF}|${WELL_ITSELF}\s+(?:to\s+be\s+)?inspected\b)`;
 
 function within(left: string, right: string, gap: number): RegExp {
   return new RegExp(String.raw`\b(?:${left})\b[^.]{0,${gap}}\b(?:${right})\b`);
@@ -46,6 +61,8 @@ function eitherOrder(a: string, b: string, gap: number): RegExp[] {
  * Explicit certification or well-inspection cert. A repair symptom does not
  * make these bookable. A bank, lender, or escrow "inspection" with no
  * certification, cert, or certify word, and no well inspection, is not explicit.
+ * "Inspect the well" and "have the well inspected" are the same ask as
+ * "well inspection" when the sale, escrow, lender, or real-estate context is present.
  */
 const EXPLICIT_CERT_PATTERNS: RegExp[] = [
   /\bwell[-\s]+(?:certs?|certifications?|certificates?)\b/,
@@ -55,9 +72,10 @@ const EXPLICIT_CERT_PATTERNS: RegExp[] = [
   ...eitherOrder(TRANSACTION, CERT_WORD, 80),
   ...eitherOrder(TRANSACTION, String.raw`certs?`, 40),
   within(TRANSACTION, String.raw`well\s+(?:inspections?|test(?:s|ing)?|certs?|certifications?|certificates?)`, 40),
+  within(TRANSACTION, WELL_INSPECT_ASK, 40),
   within(String.raw`well\s+test(?:s|ing)?`, TRANSACTION, 40),
-  new RegExp(String.raw`\bwell\s+inspections?\b[^.]{0,80}\b(?:(?:${TRANSACTION}|real\s+estate|realtors?|${SALE})\b|certif\w*)`),
-  new RegExp(String.raw`\b(?:${TRANSACTION}|real\s+estate|realtors?|${SALE})\b[^.]{0,80}\bwell\s+inspections?\b`),
+  new RegExp(String.raw`\b(?:${WELL_INSPECT_ASK})[^.]{0,80}\b(?:(?:${WELL_INSPECT_CONTEXT})\b|certif\w*)`),
+  new RegExp(String.raw`\b(?:${WELL_INSPECT_CONTEXT})\b[^.]{0,80}(?:${WELL_INSPECT_ASK})`),
   /\breal\s+estate\s+well\s+(?:certs?|certifications?|certificates?|inspections?|test(?:s|ing)?)\b/,
 ];
 
@@ -138,8 +156,9 @@ export function hasBookableRepair(text: string): boolean {
 /**
  * Refuse a schedule offer or a booking for a certification or a water test.
  * An explicit certification (certification, cert, certify, or a well inspection
- * for a loan program, escrow, lender, or sale) is refused even when the text
- * also describes a pump, pressure, tank, or no-water repair. A bank, lender, or
+ * or a request to inspect the well for a loan program, escrow, lender, or sale)
+ * is refused even when the text also describes a pump, pressure, tank, or
+ * no-water repair. A bank, lender, or
  * escrow inspection that does not say certification or cert, and a water-quality
  * phrase, are refused only when there is no bookable repair. Escrow or
  * real-estate mentions without a certification or inspection ask stay bookable.
