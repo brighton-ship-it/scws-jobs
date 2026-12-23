@@ -171,6 +171,68 @@ describe('createDrillQuote', () => {
     }
   });
 
+  it('fails closed when the county has no Jobber tax rate and does not create a draft', async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const href = String(url);
+      if (href.startsWith(DWR_WELLS_ENDPOINT)) {
+        return jsonResponse(
+          dwrFeatures([
+            {
+              WCRNumber: 'WCR-1',
+              PlannedUseFormerUse: 'Domestic',
+              TotalCompletedDepth: 400,
+              DecimalLatitude: 33.042,
+              DecimalLongitude: -116.87,
+            },
+          ])
+        );
+      }
+      const body = String(init?.body || '');
+      bodies.push(body);
+      const q = (JSON.parse(body || '{}') as { query?: string }).query || '';
+      if (q.includes('ClientSearch')) {
+        return jsonResponse({
+          data: {
+            clients: {
+              nodes: [
+                {
+                  id: 'client-1',
+                  name: 'Pat Example',
+                  properties: [{ id: 'prop-1', address: { street1: '1077 Main St', city: 'Ramona' } }],
+                  quotes: { nodes: [] },
+                },
+              ],
+            },
+          },
+        });
+      }
+      if (q.includes('JobberTaxRates')) {
+        return jsonResponse({ data: { taxRates: { nodes: [{ id: 'orange-tax', name: 'Orange County' }] } } });
+      }
+      if (q.includes('mutation') && q.includes('QuoteCreate')) {
+        return jsonResponse({ errors: [{ message: 'quoteCreate must not be called' }] });
+      }
+      return jsonResponse({ data: {} });
+    };
+
+    await assert.rejects(
+      () =>
+        createDrillQuote(
+          {
+            lat: 33.0414,
+            lng: -116.8686,
+            city: 'Ramona',
+            address: '1077 Main St, Ramona CA',
+            clientName: 'Pat Example',
+          },
+          { fetchImpl, token: 'test', env: {} }
+        ),
+      /requires taxRateId/
+    );
+    assert.ok(bodies.every((body) => !body.includes('QuoteCreate')));
+  });
+
   it('refuses to create a client when none exists', async () => {
     const fetchImpl: typeof fetch = async (url) => {
       const href = String(url);

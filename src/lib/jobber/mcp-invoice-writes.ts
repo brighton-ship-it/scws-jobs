@@ -67,7 +67,13 @@ import {
 } from './client.ts';
 import { getInvoice, type JobberInvoiceSummary } from './mcp-invoices.ts';
 import { getJob } from './mcp-jobs.ts';
-import type { JobberDeps } from './quotes.ts';
+import {
+  assertDraftTaxChoice,
+  assertNoTaxLinesAreUntaxed,
+  assertTaxRateExists,
+  defaultClientHubPayment,
+  type JobberDeps,
+} from './quotes.ts';
 
 export const INVOICE_TAX_METHODS = ['EXCLUSIVE', 'INCLUSIVE'] as const;
 export type InvoiceTaxMethod = (typeof INVOICE_TAX_METHODS)[number];
@@ -274,6 +280,7 @@ export function buildUnsentInvoiceCreateInput(input: {
   allowCardPayments?: boolean | null;
   allowAchPayments?: boolean | null;
   allowPartialPayments?: boolean | null;
+  noTax?: boolean | null;
 }): Record<string, unknown> {
   if (!input.lineItems.length) {
     throw new Error('lineItems is required to create a Jobber invoice draft');
@@ -282,6 +289,8 @@ export function buildUnsentInvoiceCreateInput(input: {
   if (!message) {
     throw new Error('message is required (customer-facing client message on the invoice)');
   }
+  const taxRateId = assertDraftTaxChoice(input, 'invoice');
+  if (input.noTax === true) assertNoTaxLinesAreUntaxed(input.lineItems, 'invoice');
   const method = input.taxCalculationMethod || 'EXCLUSIVE';
   if (!INVOICE_TAX_METHODS.includes(method)) {
     throw new Error('taxCalculationMethod must be EXCLUSIVE or INCLUSIVE');
@@ -291,8 +300,7 @@ export function buildUnsentInvoiceCreateInput(input: {
   if (input.invoiceNet != null) dueDetails.invoiceNet = input.invoiceNet;
   const tax: Record<string, unknown> = { taxCalculationMethod: method };
   // TaxInputType.taxRateId. A top-level taxRateId is rejected:
-  // "Field is not defined on InvoiceCreateInput".
-  const taxRateId = input.taxRateId?.trim();
+  // "Field is not defined on InvoiceCreateInput". noTax omits the rate on purpose.
   if (taxRateId) tax.taxRateId = taxRateId;
   const attributes: Record<string, unknown> = {
     clientId: input.clientId,
@@ -302,16 +310,10 @@ export function buildUnsentInvoiceCreateInput(input: {
     dueDetails,
     tax,
     lineItems: input.lineItems.map(linePayload),
+    allowClientHubCreditCardPayments: defaultClientHubPayment(input.allowCardPayments),
+    allowClientHubAchPayments: defaultClientHubPayment(input.allowAchPayments),
+    allowPartialPayments: defaultClientHubPayment(input.allowPartialPayments),
   };
-  if (typeof input.allowCardPayments === 'boolean') {
-    attributes.allowClientHubCreditCardPayments = input.allowCardPayments;
-  }
-  if (typeof input.allowAchPayments === 'boolean') {
-    attributes.allowClientHubAchPayments = input.allowAchPayments;
-  }
-  if (typeof input.allowPartialPayments === 'boolean') {
-    attributes.allowPartialPayments = input.allowPartialPayments;
-  }
   // Unissued draft. Never set issuedDate, and never call invoiceMarkAsSent.
   if ('issuedDate' in attributes || 'taxRateId' in attributes) {
     throw new Error('Invoice drafts must not set issuedDate or a top-level taxRateId');
@@ -465,9 +467,15 @@ export async function editInvoice(
     allowCardPayments?: boolean | null;
     allowAchPayments?: boolean | null;
     allowPartialPayments?: boolean | null;
+    noTax?: boolean | null;
   },
   deps?: JobberDeps
 ): Promise<JobberInvoiceSummary> {
+  if (input.noTax === true && input.taxRateId?.trim()) {
+    throw new Error(
+      'edit_invoice cannot set both taxRateId and noTax. Pass taxRateId from list_tax_rates on an already issued invoice. Nothing was sent to Jobber.'
+    );
+  }
   const attributes = buildInvoiceEditInput(input);
   const existing = await getInvoice(
     {
@@ -478,6 +486,7 @@ export async function editInvoice(
     deps
   );
   assertInvoiceEditKeepsDraft(existing, input);
+  if (input.taxRateId?.trim()) await assertTaxRateExists(input.taxRateId, deps);
   const edited = await graphql(INVOICE_EDIT, { invoiceId: existing.id, input: attributes }, deps);
   assertNoJobberErrors(edited, 'invoiceEdit');
   const payload = edited.data?.invoiceEdit;
@@ -525,6 +534,7 @@ export async function createInvoiceDraftFromJob(
     allowCardPayments?: boolean | null;
     allowAchPayments?: boolean | null;
     allowPartialPayments?: boolean | null;
+    noTax?: boolean | null;
   },
   deps?: JobberDeps
 ): Promise<{
@@ -532,6 +542,11 @@ export async function createInvoiceDraftFromJob(
   invoiceStatus: string | null;
   omittedPaymentFields: InvoiceCreatePaymentField[];
 }> {
+  const taxRateId = assertDraftTaxChoice(input, 'invoice');
+  if (input.noTax === true && input.lineItems?.length) {
+    assertNoTaxLinesAreUntaxed(input.lineItems, 'invoice');
+  }
+  if (taxRateId) await assertTaxRateExists(taxRateId, deps);
   const job = await getJob({ jobId: input.jobId, jobNumber: input.jobNumber }, deps);
   const clientId = job.client?.id?.trim();
   if (!clientId) throw new Error(`Job ${job.jobNumber ?? job.id} has no client id`);
@@ -539,6 +554,7 @@ export async function createInvoiceDraftFromJob(
   if (!lineItems.length) {
     throw new Error('Pass lineItems. This job has no line items the API can copy onto an invoice.');
   }
+  if (input.noTax === true) assertNoTaxLinesAreUntaxed(lineItems, 'invoice');
   const subject =
     input.subject?.trim() ||
     (job.title?.trim() ? job.title.trim() : '') ||
@@ -556,6 +572,7 @@ export async function createInvoiceDraftFromJob(
     allowCardPayments: input.allowCardPayments,
     allowAchPayments: input.allowAchPayments,
     allowPartialPayments: input.allowPartialPayments,
+    noTax: input.noTax,
   });
   const omittedPaymentFields: InvoiceCreatePaymentField[] = [];
   let payloadInput = attributes;

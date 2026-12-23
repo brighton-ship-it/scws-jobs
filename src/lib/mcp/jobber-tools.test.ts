@@ -87,7 +87,7 @@ describe('JOBBER_MCP_TOOLS', () => {
     assert.ok(names.includes('create_products'));
     assert.ok(names.includes('list_products'));
     assert.equal(names.includes('delete_product'), false);
-    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.18.0');
+    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.18.4');
     for (const qboWrite of [
       'qbo_journal_entry',
       'qbo_deposit',
@@ -279,6 +279,7 @@ describe('callJobberMcpTool', () => {
         propertyId: 'prop-1',
         title: 'Pull well pump and evaluate',
         message: 'Proposal to pull the well pump and evaluate the pumping system.',
+        noTax: true,
         lineItems: [{ name: 'BT2', quantity: 1, unitPrice: 600, taxable: false }],
       },
       { fetchImpl, token: 'test' }
@@ -355,6 +356,7 @@ describe('callJobberMcpTool', () => {
         clientId: 'client-1',
         title: 'Pull well pump and evaluate',
         message: 'Proposal to pull the well pump and evaluate the pumping system.',
+        noTax: true,
         lineItems: [{ name: 'BT2', quantity: 1, unitPrice: 600, taxable: false }],
       },
       { fetchImpl, token: 'test' }
@@ -394,6 +396,7 @@ describe('callJobberMcpTool', () => {
         clientId: 'client-1',
         title: 'Pull well pump and evaluate',
         message: 'Proposal to pull the well pump and evaluate the pumping system.',
+        noTax: true,
         lineItems: [{ name: 'BT2', quantity: 1, unitPrice: 600, taxable: false }],
       },
       { fetchImpl, token: 'test' }
@@ -789,6 +792,12 @@ describe('callJobberMcpTool', () => {
           ? jsonResponse({ data: { users: { nodes: [{ id: 'brighton-1', name: 'Brighton' }] } } })
           : null,
       (query) =>
+        query.includes('JobberTaxRates')
+          ? jsonResponse({
+              data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 }] } },
+            })
+          : null,
+      (query) =>
         query.includes('QuoteCreate') && query.includes('mutation')
           ? jsonResponse({
               data: {
@@ -814,6 +823,7 @@ describe('callJobberMcpTool', () => {
         propertyId: 'prop-1',
         title: 'Pump options',
         message: 'Choose a pump.',
+        taxRateId: 'sd-tax',
         lineItems: [
           {
             name: 'Goulds 25GBC',
@@ -899,6 +909,29 @@ describe('callJobberMcpTool', () => {
     assert.deepEqual(body.quote.salesperson, { id: 'brighton-1', name: 'Brighton Scala' });
   });
 
+  it('refuses noTax when a quote line is taxable and does not call quoteCreate', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    const result = await callJobberMcpTool(
+      'create_quote_draft',
+      {
+        clientId: 'client-1',
+        propertyId: 'prop-1',
+        title: 'Pump options',
+        message: 'Choose a pump.',
+        noTax: true,
+        lineItems: [{ name: 'Goulds 25GBC', quantity: 1, unitPrice: 899, taxable: true }],
+      },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /cannot use noTax when a line is taxable \(Goulds 25GBC\)/);
+    assert.equal(calls, 0);
+  });
+
   it('defaults salesperson to the known Brighton id when the user lookup errors', async () => {
     const { fetchImpl, bodies } = mockJobberFetch([
       (query) =>
@@ -931,6 +964,7 @@ describe('callJobberMcpTool', () => {
         propertyId: 'prop-1',
         title: 'Pull well pump and evaluate',
         message: 'Proposal to pull the well pump and evaluate the pumping system.',
+        noTax: true,
         lineItems: [{ name: 'BT2', quantity: 1, unitPrice: 600, taxable: false }],
       },
       { fetchImpl, token: 'test' }
@@ -1465,6 +1499,11 @@ describe('callJobberMcpTool', () => {
       const body = String(init?.body || '');
       bodies.push(body);
       const query = (JSON.parse(body) as { query?: string }).query || '';
+      if (query.includes('taxRates')) {
+        return jsonResponse({
+          data: { taxRates: { nodes: [{ id: 'sd-tax', name: 'San Diego', label: 'San Diego (7.75%)', tax: 7.75 }] } },
+        });
+      }
       if (query.includes('invoiceEdit')) {
         return jsonResponse({
           data: {
@@ -1581,6 +1620,49 @@ describe('callJobberMcpTool', () => {
     };
     assert.deepEqual(edit.variables?.input, { message: clientMessage });
     assert.ok(bodies.every((body) => !/invoiceMarkAsSent|invoiceSend|sendInvoice/.test(body)));
+  });
+
+  it('refuses taxRateId and noTax together on edit_invoice and update_quote_draft before any Jobber call', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    const invoice = await callJobberMcpTool(
+      'edit_invoice',
+      { invoiceId: 'Z2lkOi8vSm9iYmVyL0ludm9pY2UvNTc2NA', taxRateId: 'sd-tax', noTax: true },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(invoice.isError, true);
+    assert.match(invoice.content[0].text, /cannot set both taxRateId and noTax/);
+    const quote = await callJobberMcpTool(
+      'update_quote_draft',
+      { quoteId: 'Z2lkOi8vSm9iYmVyL1F1b3RlLzE', taxRateId: 'sd-tax', noTax: true },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(quote.isError, true);
+    assert.match(quote.content[0].text, /cannot set both taxRateId and noTax/);
+    assert.equal(calls, 0);
+  });
+
+  it('refuses create_invoice_draft without taxRateId or noTax and does not call Jobber', async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return jsonResponse({ errors: [{ message: 'should not be called' }] });
+    };
+    const result = await callJobberMcpTool(
+      'create_invoice_draft',
+      {
+        jobId: 'Z2lkOi8vSm9iYmVyL0pvYi84ODAx',
+        message: 'Thanks for having us out.',
+        lineItems: [{ name: 'Pump', quantity: 1, unitPrice: 100, taxable: true }],
+      },
+      { fetchImpl, token: 'test' }
+    );
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /requires taxRateId/);
+    assert.equal(calls, 0);
   });
 
   it('requires message on create_invoice_draft', async () => {
