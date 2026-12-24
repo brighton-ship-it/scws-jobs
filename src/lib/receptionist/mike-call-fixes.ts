@@ -374,14 +374,40 @@ function userConfirms(text: string, address: string, city: string): boolean {
 export type AddressTurn = { role: 'bot' | 'user'; text: string };
 
 export type AddressDecision =
-  | { ok: true }
-  | { ok: false; result: Record<string, unknown> };
+  | { ok: true; verified: true }
+  | {
+      ok: false;
+      verified: false;
+      missingAddress: true;
+      result: Record<string, unknown>;
+    }
+  | {
+      ok: false;
+      verified: false;
+      missingAddress: false;
+      why: string;
+      warning: string;
+    };
 
 export const ADDRESS_CONFIRM_RETRY_LIMIT = 2;
+
+/** Office and tech warning when the call transcript did not cleanly confirm the street and city. */
+export const ADDRESS_VERIFICATION_WARNING =
+  'ADDRESS ISSUE: There was an issue verifying the address on the call. Double-check the address before dispatch.';
+
+export function withAddressVerificationNote(notes: unknown, warning: string = ADDRESS_VERIFICATION_WARNING): string {
+  const current = typeof notes === 'string' ? notes.trim() : '';
+  const tag = warning.trim();
+  if (!tag) return current;
+  if (current.includes(tag)) return current;
+  return current ? `${tag} ${current}` : tag;
+}
 
 function addressReject(why: string): AddressDecision {
   return {
     ok: false,
+    verified: false,
+    missingAddress: true,
     result: {
       booked: false,
       canConfirm: false,
@@ -396,19 +422,44 @@ function addressReject(why: string): AddressDecision {
   };
 }
 
-function addressFallback(): AddressDecision {
+function addressUnverified(why: string): AddressDecision {
   return {
     ok: false,
-    result: {
-      booked: false,
-      canConfirm: false,
-      mayBook: false,
-      addressConfirmationRequired: false,
-      fallback: 'createCallback',
-      message:
-        `NOT BOOKED. The street and city were not confirmed after ${ADDRESS_CONFIRM_RETRY_LIMIT} tries. ` +
-        'Call createCallback once with their name, number, and the street and city you have. Do not call book_job again.',
-    },
+    verified: false,
+    missingAddress: false,
+    why,
+    warning: ADDRESS_VERIFICATION_WARNING,
+  };
+}
+
+export type BookJobAddressPrep =
+  | { proceed: false; result: Record<string, unknown> }
+  | { proceed: true; addressVerificationNote: string | null };
+
+/**
+ * book_job still needs a street and a city. A failed or unclear readback does
+ * not block the booking: the job is created and the office/tech get a warning.
+ */
+export function prepareBookJobAddress(
+  params: Record<string, unknown>,
+  turns: AddressTurn[] = [],
+): BookJobAddressPrep {
+  const address = checkServiceAddressConfirmation(params, turns);
+  if (address.ok) return { proceed: true, addressVerificationNote: null };
+  if (address.missingAddress) return { proceed: false, result: address.result };
+  return { proceed: true, addressVerificationNote: address.warning };
+}
+
+export function withAddressVerificationResult(
+  result: Record<string, unknown>,
+  note: string | null | undefined,
+): Record<string, unknown> {
+  const warning = typeof note === 'string' ? note.trim() : '';
+  if (!warning) return result;
+  return {
+    ...result,
+    addressVerificationIssue: true,
+    addressVerificationNote: warning,
   };
 }
 
@@ -417,8 +468,9 @@ function str(value: unknown): string {
 }
 
 /**
- * book_job must have a street and a city the caller confirmed.
+ * Readback check for the street and city on book_job.
  * An address on file, or the city of the line they dialed, is not confirmation.
+ * A failed check is recorded as a warning; it does not by itself refuse the booking.
  */
 export function checkServiceAddressConfirmation(
   params: Record<string, unknown>,
@@ -440,20 +492,22 @@ export function checkServiceAddressConfirmation(
     for (let j = i + 1; j < turns.length && turns[j].role === 'user'; j++) reply.push(turns[j].text);
     if (reply.some((text) => userConfirms(text, address, city))) agreed = true;
   }
-  if (agreed) return { ok: true };
+  if (agreed) return { ok: true, verified: true };
 
   const claimed = users.map(claimedServiceTown).find((town) => town && normalizeServicePlace(town) !== normalizeServicePlace(city));
-  if (claimed && asks < ADDRESS_CONFIRM_RETRY_LIMIT) {
-    return addressReject(`the caller said ${claimed}, not ${city}`);
+  if (claimed) {
+    return addressUnverified(`the caller said ${claimed}, not ${city}`);
   }
-  if (asks >= ADDRESS_CONFIRM_RETRY_LIMIT) return addressFallback();
+  if (asks >= ADDRESS_CONFIRM_RETRY_LIMIT) {
+    return addressUnverified('the street and city were not confirmed after the readback');
+  }
 
   if (!hasTranscript) {
     const confirmed = str(params.addressConfirmed) || str(params.callerAddressYes);
-    if (confirmed && isAffirmative(confirmed) && !contradicts(confirmed, city)) return { ok: true };
-    return addressReject('the street and city were not confirmed');
+    if (confirmed && isAffirmative(confirmed) && !contradicts(confirmed, city)) return { ok: true, verified: true };
+    return addressUnverified('the street and city were not confirmed');
   }
 
-  if (!asks) return addressReject('you have not read back the street and the city');
-  return addressReject('the caller has not said yes to that street and city');
+  if (!asks) return addressUnverified('the street and city were not read back cleanly');
+  return addressUnverified('the caller has not said yes to that street and city');
 }

@@ -988,6 +988,73 @@ describe('handleBookServiceCall', () => {
     assert.equal(normalJob.variables?.input?.lineItems?.[0].unitPrice, SERVICE_CALL_PRICE_USD);
   });
 
+  it('books with an address-verification warning on the job and visit, and omits it when the readback was clean', async () => {
+    const slot = firstOpenSlot(THU_530PM, 'user-brian', 'Brian Eads');
+    const warning = 'ADDRESS ISSUE: There was an issue verifying the address on the call. Double-check the address before dispatch.';
+    const createdJob = {
+      id: 'job-hawley',
+      title: SERVICE_CALL_TITLE,
+      visits: {
+        nodes: [
+          {
+            id: 'visit-hawley',
+            startAt: slot.startAt,
+            endAt: slot.endAt,
+            assignedUsers: { nodes: [{ id: 'user-brian', name: { full: 'Brian Eads' } }] },
+          },
+        ],
+      },
+    };
+
+    const book = async (addressVerificationNote?: string) => {
+      const bodies: string[] = [];
+      const inner = mockJobber({ createdJob });
+      const { result } = await handleBookServiceCall(
+        {
+          phone: '6195550183',
+          name: 'Rodney Luzaich',
+          address: '10183 Hawley Rd',
+          city: 'El Cajon',
+          startAt: slot.startAt,
+          notes: addressVerificationNote ? `${warning} no water` : 'no water',
+          addressVerificationNote,
+        },
+        {
+          now: THU_530PM,
+          accessToken: 'test-token',
+          fetchFn: async (url, init) => {
+            bodies.push(String(init?.body || ''));
+            return inner(url, init);
+          },
+        },
+      );
+      const jobBody = JSON.parse(bodies.find((body) => body.includes('JobCreate')) || '{}') as {
+        variables?: { input?: { instructions?: string } };
+      };
+      const visitBody = JSON.parse(bodies.find((body) => body.includes('VisitCreate')) || '{}') as {
+        variables?: { input?: { visits?: Array<{ instructions?: string }> } };
+      };
+      return { result, jobInstructions: jobBody.variables?.input?.instructions, visitInstructions: visitBody.variables?.input?.visits?.[0]?.instructions };
+    };
+
+    const flagged = await book(warning);
+    assert.equal(flagged.result.booked, true);
+    assert.equal(flagged.result.canConfirm, true);
+    assert.equal(flagged.result.addressVerificationIssue, true);
+    assert.equal(flagged.result.addressVerificationNote, warning);
+    assert.match(String(flagged.jobInstructions), /ADDRESS ISSUE: There was an issue verifying the address on the call/);
+    assert.match(String(flagged.visitInstructions), /Double-check the address before dispatch/);
+    assert.match(flagged.result.message, /scheduled/i);
+    assert.doesNotMatch(flagged.result.message, /ADDRESS ISSUE/);
+
+    const clean = await book();
+    assert.equal(clean.result.booked, true);
+    assert.equal(clean.result.addressVerificationIssue, undefined);
+    assert.equal(clean.result.addressVerificationNote, undefined);
+    assert.doesNotMatch(String(clean.jobInstructions || ''), /ADDRESS ISSUE/);
+    assert.doesNotMatch(String(clean.visitInstructions || ''), /ADDRESS ISSUE/);
+  });
+
   it('refuses to confirm when Jobber assigns the visit to Travis', async () => {
     const slot = firstOpenSlot(THU_530PM, 'user-brian', 'Brian Eads');
     const { result } = await handleBookServiceCall(

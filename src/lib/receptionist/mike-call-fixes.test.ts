@@ -8,6 +8,7 @@ import {
   ADDRESS_CONFIRM_HEADING,
   ADDRESS_CONFIRM_RETRY_LIMIT,
   ADDRESS_ON_FILE_RULE,
+  ADDRESS_VERIFICATION_WARNING,
   LOST_PRESSURE_HEADING,
   MIKE_SPANISH_RULE,
   PRESSURE_EMERGENCY_TAG,
@@ -17,6 +18,9 @@ import {
   applyMikeCallFixes,
   callerNeedsSpanish,
   checkServiceAddressConfirmation,
+  prepareBookJobAddress,
+  withAddressVerificationNote,
+  withAddressVerificationResult,
   isLostPressureEmergency,
   isSameAsNoWaterEmergency,
   sameAsNoWaterBookingSuffix,
@@ -127,7 +131,7 @@ test('booking confirms street and city even for an existing customer', () => {
     ],
   );
   assert.equal(callerCorrects.ok, false);
-  if (!callerCorrects.ok) assert.match(String(callerCorrects.result.message), /Escondido/);
+  if (!callerCorrects.ok && !callerCorrects.missingAddress) assert.match(callerCorrects.why, /Escondido/);
 
   const onFileNotEnough = checkServiceAddressConfirmation(
     { address: 'S Citrus Ave', city: 'Escondido', existingCustomer: true, addressOnFile: 'S Citrus Ave, Escondido' },
@@ -199,9 +203,62 @@ test('booking confirms street and city even for an existing customer', () => {
   const giveUp = checkServiceAddressConfirmation({ address: '12 Main St', city: 'Ramona' }, asks);
   assert.equal(giveUp.ok, false);
   if (!giveUp.ok) {
-    assert.equal(giveUp.result.fallback, 'createCallback');
-    assert.match(String(giveUp.result.message), /Do not call book_job again/);
+    assert.equal(giveUp.missingAddress, false);
+    if (!giveUp.missingAddress) assert.equal(giveUp.warning, ADDRESS_VERIFICATION_WARNING);
   }
+  const giveUpBook = prepareBookJobAddress({ address: '12 Main St', city: 'Ramona' }, asks);
+  assert.equal(giveUpBook.proceed, true);
+  if (giveUpBook.proceed) assert.equal(giveUpBook.addressVerificationNote, ADDRESS_VERIFICATION_WARNING);
+});
+
+test('Hawley vs Holly STT drift still books and attaches the address warning', () => {
+  const hawleyHolly = [
+    { role: 'bot' as const, text: 'Just to confirm, the well is at 10183 Holly Road in El Cajon?' },
+    { role: 'user' as const, text: 'Yes.' },
+    { role: 'bot' as const, text: 'Just to confirm, the well is at 1 1 8. 3 Holly Road in El Cajon?' },
+    { role: 'user' as const, text: 'Yes.' },
+  ];
+  const mismatch = checkServiceAddressConfirmation(
+    { address: '10183 Hawley Rd', city: 'El Cajon' },
+    hawleyHolly,
+  );
+  assert.equal(mismatch.ok, false);
+  const bookedAnyway = prepareBookJobAddress({ address: '10183 Hawley Rd', city: 'El Cajon' }, hawleyHolly);
+  assert.equal(bookedAnyway.proceed, true);
+  if (bookedAnyway.proceed) assert.equal(bookedAnyway.addressVerificationNote, ADDRESS_VERIFICATION_WARNING);
+
+  const missingReadback = prepareBookJobAddress(
+    { address: '10183 Hawley Rd', city: 'El Cajon' },
+    [
+      { role: 'bot', text: 'I can send someone tomorrow morning.' },
+      { role: 'user', text: 'Yes, book it.' },
+    ],
+  );
+  assert.equal(missingReadback.proceed, true);
+  if (missingReadback.proceed) assert.equal(missingReadback.addressVerificationNote, ADDRESS_VERIFICATION_WARNING);
+
+  const clean = prepareBookJobAddress(
+    { address: '10183 Hawley Rd', city: 'El Cajon' },
+    [
+      { role: 'bot', text: 'Just to confirm, the well is at 10183 Hawley Rd in El Cajon?' },
+      { role: 'user', text: 'Yes.' },
+    ],
+  );
+  assert.equal(clean.proceed, true);
+  if (clean.proceed) assert.equal(clean.addressVerificationNote, null);
+
+  const missingStreet = prepareBookJobAddress({ city: 'El Cajon' }, []);
+  assert.equal(missingStreet.proceed, false);
+
+  assert.equal(
+    withAddressVerificationNote('no water'),
+    `${ADDRESS_VERIFICATION_WARNING} no water`,
+  );
+  const stamped = withAddressVerificationResult({ booked: true, canConfirm: true }, ADDRESS_VERIFICATION_WARNING);
+  assert.equal(stamped.booked, true);
+  assert.equal(stamped.addressVerificationIssue, true);
+  assert.equal(stamped.addressVerificationNote, ADDRESS_VERIFICATION_WARNING);
+  assert.deepEqual(withAddressVerificationResult({ booked: true }, null), { booked: true });
 });
 
 test('prompt patch leaves greeting, voice, and routing alone and stays idempotent', () => {
@@ -238,6 +295,9 @@ test('prompt patch leaves greeting, voice, and routing alone and stays idempoten
   assert.equal(route.includes('MIKE_CALLBACKS_ENABLED'), false);
   assert.equal(route.includes('params.notes = [params.notes, callerText]'), false);
   assert.match(route, /withEmergencyNote/);
+  assert.match(route, /prepareBookJobAddress/);
+  assert.match(route, /addressVerificationNote/);
+  assert.equal(route.includes('Do not call book_job again'), false);
   assert.equal(inbound.includes('mike-call-fixes'), false);
   assert.equal(roll.includes('mike-call-fixes'), false);
   assert.equal(inbound.includes('SPANISH_ONLY_LINE'), false);
