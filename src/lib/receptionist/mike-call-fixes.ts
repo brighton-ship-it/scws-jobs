@@ -43,6 +43,10 @@ Never offer or book a slot that starts at 4:00 PM Pacific or later, or that runs
 export const ADDRESS_ON_FILE_RULE =
   'Before book_job, confirm the street address and the city out loud, even for an existing customer. Ask: "Just to confirm, the well is at [street] in [city]?" and wait for a yes. Do not assume the city from the line they called. addressOnFile is only a suggestion until they confirm the street and the city. If they give a different street or city, use what they said. Never use the caller\'s name as the town.';
 
+/** Office/tech warning when the call transcript did not cleanly confirm the street and city. */
+export const ADDRESS_VERIFICATION_NOTE =
+  'ADDRESS ISSUE: There was a problem verifying the street address on this call. Double-check the address before dispatch.';
+
 const INSERT_BEFORE = '## NEVER GO SILENT (hard rule)';
 
 /** Returned on lookupCustomer so the live assistant sees the rules before booking. */
@@ -167,6 +171,45 @@ export function withEmergencyNote(notes: unknown, text: string): string {
   if (!tag) return current;
   if (current.includes(tag)) return current;
   return current ? `${tag}. ${current}` : tag;
+}
+
+export function addressVerificationNote(address?: unknown, city?: unknown): string {
+  const street = typeof address === 'string' ? address.trim() : '';
+  const town = typeof city === 'string' ? city.trim() : '';
+  const where = [street, town].filter(Boolean).join(', ');
+  if (!where) return ADDRESS_VERIFICATION_NOTE;
+  return `ADDRESS ISSUE: There was a problem verifying the street address on this call (booked as ${where}). Double-check the address before dispatch.`;
+}
+
+export function withAddressVerificationNote(notes: unknown, address?: unknown, city?: unknown): string {
+  const tag = addressVerificationNote(address, city);
+  const current = typeof notes === 'string' ? notes.trim() : '';
+  if (current.includes('ADDRESS ISSUE:')) return current;
+  return current ? `${tag} ${current}` : tag;
+}
+
+export function notesHaveAddressVerificationIssue(notes: unknown): boolean {
+  return typeof notes === 'string' && notes.includes('ADDRESS ISSUE:');
+}
+
+/**
+ * Address-readback mismatch does not block booking. Attach the office warning
+ * so Jobber, the call record, and the end-of-call email all see it.
+ */
+export function prepareBookJobAddress(
+  params: Record<string, unknown>,
+  turns: AddressTurn[] = [],
+): Record<string, unknown> {
+  if (!addressReadbackNeedsReview(params, turns)) return params;
+  return {
+    ...params,
+    notes: withAddressVerificationNote(
+      params.notes,
+      params.address || params.serviceAddress || params.street,
+      params.city || params.town,
+    ),
+    addressVerificationIssue: true,
+  };
 }
 
 export function isSameAsNoWaterEmergency(text: string): boolean {
@@ -417,8 +460,20 @@ function str(value: unknown): string {
 }
 
 /**
- * book_job must have a street and a city the caller confirmed.
+ * True when the transcript did not cleanly confirm the street and city.
+ * book_job still proceeds; the office gets ADDRESS_VERIFICATION_NOTE.
+ */
+export function addressReadbackNeedsReview(
+  params: Record<string, unknown>,
+  turns: AddressTurn[] = [],
+): boolean {
+  return !checkServiceAddressConfirmation(params, turns).ok;
+}
+
+/**
+ * Detect whether the street and city were confirmed on the call.
  * An address on file, or the city of the line they dialed, is not confirmation.
+ * A failed check is a review flag, not a booking refusal.
  */
 export function checkServiceAddressConfirmation(
   params: Record<string, unknown>,

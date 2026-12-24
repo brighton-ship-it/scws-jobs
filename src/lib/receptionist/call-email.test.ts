@@ -51,6 +51,14 @@ describe('one email per call: outcome and subject', () => {
     assert.doesNotMatch(buildCallEmail({ outcome: extractCallOutcome(calls([...book])) }).text, /Office review/);
   });
 
+  it('booked with an address-readback issue renders the office warning', () => {
+    const outcome = extractCallOutcome(calls(['c9', 'book_job', { phone: '+16196547137', callerName: 'Rodney Luzaich', address: '10183 Hawley Rd', city: 'El Cajon' }, { ...bookResult, addressVerificationIssue: true }]));
+    assert.equal(outcome.booked, true);
+    assert.equal(outcome.addressVerificationIssue, true);
+    assert.match(buildCallEmail({ outcome }).text, /ADDRESS ISSUE: There was a problem verifying the street address/);
+    assert.doesNotMatch(buildCallEmail({ outcome: extractCallOutcome(calls([...book])) }).text, /ADDRESS ISSUE/);
+  });
+
   it('booked only', () => {
     const outcome = extractCallOutcome(calls([...book]));
     const mail = buildCallEmail({ outcome });
