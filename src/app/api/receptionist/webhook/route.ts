@@ -9,13 +9,12 @@ import { handleSendPayEmail, handleSendPayLink, paymentHostForLog } from '@/lib/
 import { authorizeVapiWebhook } from '@/lib/receptionist/vapi-webhook-auth';
 import { handleCheckSchedule } from '@/lib/receptionist/check-schedule';
 import { handleBookServiceCall } from '@/lib/receptionist/book-service-call';
-import { buildCallEmail, extractCallOutcome } from '@/lib/receptionist/call-email';
+import { bookedAddressIssueNote, buildCallEmail, extractCallOutcome } from '@/lib/receptionist/call-email';
 import { deliverMikeCallEmail } from '@/lib/phone-calls/missed-alert';
 import { diversionNumbers, jobberClientLine, leadSourceLine, resolveLeadSource, vapiAnsweredNumber, type RecordingHint } from '@/lib/receptionist/lead-source';
 import { formatDurationLabel, resolveCallDurationSec } from '@/lib/receptionist/call-duration';
 import { callerUtteranceText, isCallerUrgent } from '@/lib/receptionist/caller-urgency';
 import {
-  addressVerificationNote,
   callerNeedsSpanish,
   isSameAsNoWaterEmergency,
   prepareBookJobAddress,
@@ -339,9 +338,12 @@ export async function POST(request: NextRequest) {
       city,
       issue: serviceNeeded,
     });
-    const addressIssueNote = bookedOutcome.addressVerificationIssue
-      ? addressVerificationNote(bookedOutcome.address || address, bookedOutcome.city || city)
-      : '';
+    const addressIssueNote = bookedAddressIssueNote({
+      booked: bookedOutcome.booked,
+      addressVerificationIssue: bookedOutcome.addressVerificationIssue,
+      address: bookedOutcome.address || address,
+      city: bookedOutcome.city || city,
+    });
 
     const updateReceptionistCall = async (patch: Record<string, unknown>, selectRow: boolean) => {
       const run = (body: Record<string, unknown>) => {

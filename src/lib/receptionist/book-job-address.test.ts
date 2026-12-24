@@ -6,9 +6,14 @@ import {
   checkServiceAddressConfirmation,
   prepareBookJobAddress,
 } from './mike-call-fixes.ts';
-import { handleBookServiceCall, isRepeatVisitRequest } from './book-service-call.ts';
+import {
+  REPEAT_VISIT_TITLE_PREFIX,
+  SERVICE_CALL_TITLE,
+  handleBookServiceCall,
+  isRepeatVisitRequest,
+} from './book-service-call.ts';
 import { computeOpenSlots } from './open-slots.ts';
-import { extractCallOutcome, buildCallEmail } from './call-email.ts';
+import { bookedAddressIssueNote, extractCallOutcome, buildCallEmail } from './call-email.ts';
 import { testToolResult } from './test-call.ts';
 
 const THU_530PM = new Date('2026-09-04T00:30:00.000Z');
@@ -104,6 +109,12 @@ describe('book_job address readback no longer blocks booking', () => {
     assert.equal('addressConfirmationRequired' in prepared, false);
     assert.equal(isRepeatVisitRequest({ notes: `${String(prepared.notes)}. Repeat visit: pump` }), false);
     assert.equal(isRepeatVisitRequest({ notes: `ADDRESS ISSUE: There was a problem verifying the street address on this call (booked as 10183 Hawley Rd, El Cajon). Double-check the address before dispatch. Repeat visit: pump` }), true);
+    assert.equal(
+      isRepeatVisitRequest({
+        notes: 'Emergency: no water. ADDRESS ISSUE: There was a problem verifying the street address on this call (booked as 10183 Hawley Rd, El Cajon). Double-check the address before dispatch. Repeat visit: pump',
+      }),
+      true,
+    );
 
     const slot = firstOpenSlot();
     const bodies: string[] = [];
@@ -283,6 +294,7 @@ describe('book_job address readback no longer blocks booking', () => {
     assert.equal(route.includes('addressConfirmationRequired'), false);
     assert.match(route, /addressVerificationIssue/);
     assert.equal(route.includes('MIKE_CALLBACKS_ENABLED'), false);
+    assert.match(route, /bookedAddressIssueNote/);
 
     const simulated = testToolResult('book_job', {
       startAt: '2026-12-24T16:00:00.000Z',
@@ -291,5 +303,70 @@ describe('book_job address readback no longer blocks booking', () => {
     }) as { result: { booked: boolean; addressVerificationIssue?: boolean } };
     assert.equal(simulated.result.booked, true);
     assert.equal(simulated.result.addressVerificationIssue, true);
+  });
+
+  it('repeat visit still zeros the fee when emergency and ADDRESS ISSUE prefixes are both present', async () => {
+    const notes =
+      'Emergency: no water. ADDRESS ISSUE: There was a problem verifying the street address on this call (booked as 10183 Hawley Rd, El Cajon). Double-check the address before dispatch. Repeat visit: pump after April motor job';
+    assert.equal(isRepeatVisitRequest({ notes }), true);
+
+    const slot = firstOpenSlot();
+    const title = `${REPEAT_VISIT_TITLE_PREFIX}: ${SERVICE_CALL_TITLE}`;
+    const bodies: string[] = [];
+    const { result } = await handleBookServiceCall(
+      {
+        phone: '6196547137',
+        name: 'Rodney Luzaich',
+        address: '10183 Hawley Rd',
+        city: 'El Cajon',
+        startAt: slot.startAt,
+        notes,
+        addressVerificationIssue: true,
+      },
+      {
+        now: THU_530PM,
+        accessToken: 'test-token',
+        fetchFn: async (url, init) => {
+          bodies.push(String(init?.body || ''));
+          return mockJobber({
+            id: 'job-repeat-address',
+            title,
+            visits: {
+              nodes: [{
+                id: 'visit-repeat-address',
+                startAt: slot.startAt,
+                endAt: slot.endAt,
+                assignedUsers: { nodes: [{ id: 'user-brian', name: { full: 'Brian Eads' } }] },
+              }],
+            },
+          })(url, init);
+        },
+      },
+    );
+    assert.equal(result.booked, true);
+    const jobBody = JSON.parse(bodies.find((body) => body.includes('JobCreate')) || '{}') as {
+      variables?: { input?: { title?: string; lineItems?: Array<{ unitPrice?: number }> } };
+    };
+    assert.equal(jobBody.variables?.input?.title, title);
+    assert.equal(jobBody.variables?.input?.lineItems?.[0].unitPrice, 0);
+  });
+
+  it('does not write an ADDRESS ISSUE office note when book_job was flagged but did not book', () => {
+    const notes =
+      'ADDRESS ISSUE: There was a problem verifying the street address on this call (booked as 10183 Hawley Rd, El Cajon). Double-check the address before dispatch. no water';
+    const failed = extractCallOutcome([
+      { role: 'tool_calls', toolCalls: [{ id: 'b3', type: 'function', function: { name: 'book_job', arguments: JSON.stringify({ callerName: 'Rodney Luzaich', phone: '+16196547137', address: '10183 Hawley Rd', city: 'El Cajon', notes, addressVerificationIssue: true }) } }] },
+      { role: 'tool_call_result', name: 'book_job', toolCallId: 'b3', result: JSON.stringify({ booked: false, canConfirm: false, bookingBlockReason: 'slot_not_open' }) },
+    ]);
+    assert.equal(failed.booked, false);
+    assert.equal(failed.addressVerificationIssue, undefined);
+    assert.equal(bookedAddressIssueNote(failed), '');
+
+    const booked = extractCallOutcome([
+      { role: 'tool_calls', toolCalls: [{ id: 'b4', type: 'function', function: { name: 'book_job', arguments: JSON.stringify({ callerName: 'Rodney Luzaich', phone: '+16196547137', address: '10183 Hawley Rd', city: 'El Cajon', notes }) } }] },
+      { role: 'tool_call_result', name: 'book_job', toolCallId: 'b4', result: JSON.stringify({ booked: true, addressVerificationIssue: true, visit: { jobId: '1', date: 'Thursday, December 24', time: 'between 8:00 AM and 10:00 AM', technicians: ['Brian Eads'] } }) },
+    ]);
+    assert.equal(booked.booked, true);
+    assert.match(bookedAddressIssueNote(booked), /ADDRESS ISSUE:/);
   });
 });

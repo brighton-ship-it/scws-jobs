@@ -8,7 +8,12 @@
  * emergency/callback if the end-of-call report never arrives.
  */
 import { formatPhoneDisplay, joinUniqueTexts } from './office-callback.ts';
-import { ADDRESS_VERIFICATION_NOTE, isSameAsNoWaterEmergency } from './mike-call-fixes.ts';
+import {
+  ADDRESS_VERIFICATION_NOTE,
+  addressVerificationNote,
+  isSameAsNoWaterEmergency,
+  stripAddressVerificationNote,
+} from './mike-call-fixes.ts';
 
 export type CallOutcomeKind = 'booked' | 'emergency' | 'callback' | 'none';
 
@@ -222,6 +227,17 @@ export function extractCallOutcome(
   return outcome;
 }
 
+/** Office DB note for an address-readback issue. Empty unless the visit actually booked. */
+export function bookedAddressIssueNote(outcome: {
+  booked?: boolean;
+  addressVerificationIssue?: boolean;
+  address?: string;
+  city?: string;
+}): string {
+  if (outcome.booked !== true || outcome.addressVerificationIssue !== true) return '';
+  return addressVerificationNote(outcome.address, outcome.city);
+}
+
 function who(outcome: CallOutcome, fallbackName: string): string {
   const name = outcome.name || fallbackName;
   return name || (outcome.phone ? formatPhoneDisplay(outcome.phone) : 'Unknown caller');
@@ -279,7 +295,8 @@ export function buildCallEmail(input: CallEmailInput): { subject: string; text: 
   const name = outcome.name || input.fallbackName || '';
   const phone = outcome.phone || input.fallbackPhone || '';
   const address = [outcome.address || input.fallbackAddress || '', outcome.city].filter(Boolean).join(', ');
-  const issue = outcome.issue || input.fallbackIssue || '';
+  const rawIssue = outcome.issue || input.fallbackIssue || '';
+  const issue = outcome.addressVerificationIssue ? stripAddressVerificationNote(rawIssue) : rawIssue;
   const app = input.appUrl || 'https://scws-jobs.vercel.app';
   const text = [
     `Outcome: ${whatMikeDid(outcome)}`,

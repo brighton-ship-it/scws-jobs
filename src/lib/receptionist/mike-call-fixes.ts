@@ -192,6 +192,30 @@ export function notesHaveAddressVerificationIssue(notes: unknown): boolean {
   return typeof notes === 'string' && notes.includes('ADDRESS ISSUE:');
 }
 
+const ADDRESS_ISSUE_PREFIX =
+  /^ADDRESS ISSUE:\s*There was a problem verifying the street address on this call(?:\s*\(booked as [^)]+\))?\. Double-check the address before dispatch\.\s*/i;
+const EMERGENCY_NOTE_PREFIX =
+  /^(?:Emergency: no water|Emergency: pressure gone, wants today)\.\s*/i;
+
+/** Drop leading Emergency / ADDRESS ISSUE prefixes so later note checks still see the original text. */
+export function stripLeadingBookingNotePrefixes(notes: unknown): string {
+  let current = typeof notes === 'string' ? notes.trim() : '';
+  for (;;) {
+    const next = current.replace(EMERGENCY_NOTE_PREFIX, '').replace(ADDRESS_ISSUE_PREFIX, '').trim();
+    if (next === current) return current;
+    current = next;
+  }
+}
+
+/** Remove the ADDRESS ISSUE warning sentences from a free-text issue line. */
+export function stripAddressVerificationNote(text: unknown): string {
+  return String(text || '')
+    .replace(/ADDRESS ISSUE:\s*There was a problem verifying the street address on this call(?:\s*\(booked as [^)]+\))?\.?\s*/gi, '')
+    .replace(/Double-check the address before dispatch\.?\s*/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * Address-readback mismatch does not block booking. Attach the office warning
  * so Jobber, the call record, and the end-of-call email all see it.

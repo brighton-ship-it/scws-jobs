@@ -59,6 +59,7 @@ import { decideBookingArea, type ServiceAreaResult } from './service-area.ts';
 import {
   addressVerificationNote,
   notesHaveAddressVerificationIssue,
+  stripLeadingBookingNotePrefixes,
 } from './mike-call-fixes.ts';
 
 const FORBIDDEN_SARAH_JOB = /\b(drill|drilling|pump|quote|estimate|rehab|rehabilitation|crew)\b/i;
@@ -83,10 +84,7 @@ export const REPEAT_VISIT_INSTRUCTIONS = 'Do not collect service-call fee until 
 
 /** repeatVisit flag, or notes that already start with "Repeat visit". */
 export function isRepeatVisitRequest(input: { repeatVisit?: unknown; notes?: string | null }): boolean {
-  const notes = String(input.notes || '')
-    .replace(/^ADDRESS ISSUE:.*?before dispatch\.\s*/i, '')
-    .replace(/^(?:Emergency: no water|Emergency: pressure gone, wants today)\.\s*/i, '')
-    .trim();
+  const notes = stripLeadingBookingNotePrefixes(input.notes);
   if (/^repeat visit\b/i.test(notes)) return true;
   const flag = input.repeatVisit;
   if (flag === true) return true;
