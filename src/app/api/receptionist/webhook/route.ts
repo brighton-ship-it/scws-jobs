@@ -16,10 +16,12 @@ import { formatDurationLabel, resolveCallDurationSec } from '@/lib/receptionist/
 import { callerUtteranceText, isCallerUrgent } from '@/lib/receptionist/caller-urgency';
 import {
   callerNeedsSpanish,
-  checkServiceAddressConfirmation,
   isSameAsNoWaterEmergency,
+  prepareBookJobAddress,
   spanishSpeechResult,
   spanishToolBlock,
+  withAddressVerificationNote,
+  withAddressVerificationResult,
   withEmergencyNote,
   withSpanishSpeakerFlag,
 } from '@/lib/receptionist/mike-call-fixes';
@@ -308,6 +310,14 @@ export async function POST(request: NextRequest) {
 
     // Urgency keywords come from the caller's lines, not Sarah's questions.
     const rawMessages = artifact.messages || message.messages || call.messages || [];
+    const callOutcomePreview = extractCallOutcome(rawMessages, {
+      name: customerName,
+      phone,
+      address,
+      city,
+      issue: serviceNeeded,
+    });
+    const addressVerificationNote = callOutcomePreview.addressVerificationNote || '';
     const callerSaid = callerUtteranceText(transcript, rawMessages);
     const spanishCaller = callerNeedsSpanish(callerSaid);
     const isUrgent = isCallerUrgent({
@@ -360,15 +370,21 @@ export async function POST(request: NextRequest) {
       city: city || null,
       service_needed: serviceNeeded || null,
       transcript: transcript,
-      summary: summary || null,
+      summary: addressVerificationNote
+        ? [addressVerificationNote, summary].filter(Boolean).join('\n')
+        : (summary || null),
       duration_sec: durationSec,
       status: 'pending',
       priority: isUrgent ? 'urgent' : 'normal',
       called_at: startedAt || new Date().toISOString(),
-      ...((missedService.flag || spanishCaller)
+      ...((missedService.flag || spanishCaller || addressVerificationNote)
         ? {
-            notes: [missedService.flag ? missedService.notes : '', spanishCaller ? 'Spanish speaker' : ''].filter(Boolean).join('\n'),
-            needs_callback: true,
+            notes: [
+              addressVerificationNote,
+              missedService.flag ? missedService.notes : '',
+              spanishCaller ? 'Spanish speaker' : '',
+            ].filter(Boolean).join('\n'),
+            ...(missedService.flag || spanishCaller ? { needs_callback: true } : {}),
           }
         : {}),
     }, true);
@@ -387,6 +403,7 @@ export async function POST(request: NextRequest) {
         ? `📞 Mike: ${summary}` 
         : `📞 Call from ${customerName || formatPhone(phone)} - ${serviceNeeded || 'Phone inquiry'}`;
       const bookingNotes = [
+        addressVerificationNote,
         spanishCaller ? 'Spanish speaker' : '',
         missedService.flag ? missedService.bookingNotesPrefix : '',
         notesText,
@@ -710,11 +727,15 @@ async function handleVapiTools(body: any) {
       Object.assign(params, withSpanishSpeakerFlag(params));
     }
     if (BOOK_TOOL_NAMES.has(call.name)) {
-      const address = checkServiceAddressConfirmation(params, consentTurns);
-      if (!address.ok) {
+      const address = prepareBookJobAddress(params, consentTurns);
+      if (!address.proceed) {
         console.warn(`[Receptionist] book refused (address)${testCall ? ' (test call)' : ''}`);
         executed[i] = { id: call.id, body: { result: address.result } };
         continue;
+      }
+      if (address.addressVerificationNote) {
+        params.addressVerificationNote = address.addressVerificationNote;
+        console.warn(`[Receptionist] book proceeding with address verification note${testCall ? ' (test call)' : ''}`);
       }
       const consent = checkBookingConsent(params, consentTurns);
       if (!consent.ok) {
@@ -729,11 +750,25 @@ async function handleVapiTools(body: any) {
       params.needNow = true;
       params.notes = withEmergencyNote(params.notes, problemText);
     }
+    if (typeof params.addressVerificationNote === 'string' && params.addressVerificationNote.trim()) {
+      params.notes = withAddressVerificationNote(params.notes, params.addressVerificationNote);
+    }
     // Test line: side-effect tools are simulated (no Jobber, no booking row, no alert).
     const simulated = testCall ? testToolResult(call.name, params) : null;
     if (simulated) {
       if (spanish && call.name === 'createCallback' && simulated.result && typeof simulated.result === 'object') {
         simulated.result = spanishSpeechResult(simulated.result as Record<string, unknown>);
+      }
+      if (
+        BOOK_TOOL_NAMES.has(call.name) &&
+        typeof params.addressVerificationNote === 'string' &&
+        simulated.result &&
+        typeof simulated.result === 'object'
+      ) {
+        simulated.result = withAddressVerificationResult(
+          simulated.result as Record<string, unknown>,
+          params.addressVerificationNote,
+        );
       }
       executed[i] = { id: call.id, body: simulated };
       continue;
@@ -855,6 +890,7 @@ async function executeTool(name: string, params: any, phone: string, callId: str
           notes: params.notes || params.reason,
           repeatVisit: params.repeatVisit,
           differentProblem: params.differentProblem ?? params.secondJob,
+          addressVerificationNote: params.addressVerificationNote,
         },
         {
           // The weekend-emergency flag is folded into the end-of-call email

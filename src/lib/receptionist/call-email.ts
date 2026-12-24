@@ -33,6 +33,9 @@ export type CallOutcome = {
   jobId: string;
   /** Booking reused another client's property by address; the caller is someone else. */
   addressMatchReview?: { clientName: string; callerName: string; callerPhone: string; reason: string } | null;
+  /** Transcript did not cleanly confirm the street and city. Job still booked. */
+  addressVerificationIssue?: boolean;
+  addressVerificationNote?: string;
 };
 
 type AnyRecord = Record<string, unknown>;
@@ -206,6 +209,12 @@ export function extractCallOutcome(
             reason: String(review.reason || `address matched existing client ${String(review.clientName || '')}, caller differs`),
           };
         }
+        const addressNote = typeof result.addressVerificationNote === 'string' ? result.addressVerificationNote.trim() : '';
+        if (result.addressVerificationIssue === true || addressNote) {
+          outcome.addressVerificationIssue = true;
+          outcome.addressVerificationNote = addressNote
+            || 'ADDRESS ISSUE: There was an issue verifying the address on the call. Double-check the address before dispatch.';
+        }
       }
     }
   }
@@ -283,6 +292,9 @@ export function buildCallEmail(input: CallEmailInput): { subject: string; text: 
     input.autoFlagged ? 'Auto-flagged: needs callback' : null,
     outcome.addressMatchReview
       ? `⚠️ Office review: ${outcome.addressMatchReview.reason}. Booked under ${outcome.addressMatchReview.clientName || 'that client'}; caller is ${outcome.addressMatchReview.callerName || 'Unknown'} ${outcome.addressMatchReview.callerPhone || ''}. Check the client on this job.`.replace(/ +\./g, '.')
+      : null,
+    outcome.addressVerificationNote
+      ? `⚠️ ${outcome.addressVerificationNote}`
       : null,
     '',
     `Caller: ${name || 'Unknown'}`,
