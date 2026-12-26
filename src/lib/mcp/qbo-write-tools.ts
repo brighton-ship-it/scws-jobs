@@ -105,7 +105,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
   ),
   tool(
     'qbo_payment',
-    'Create a QuickBooks payment and apply it to one or more invoices. Preview is the default. confirm:true posts to whatever environment the env vars select. Pass txnDate for the payment date. totalAmt must equal the applications unless allowUnapplied is true. Does not email, and does not record a Jobber payment.',
+    'Create a QuickBooks payment and apply it to one or more invoices. Preview is the default. confirm:true posts to whatever environment the env vars select. Pass txnDate for the payment date. totalAmt must equal the applications unless allowUnapplied is true. unappliedOnly:true with a customerId and no invoice lines creates a fully unapplied payment in Undeposited Funds (account 36). Does not email, and does not record a Jobber payment.',
     {
       customerId: { type: 'string' },
       totalAmt: { type: 'number' },
@@ -114,6 +114,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
       paymentRefNum: { type: 'string' },
       depositToAccountId: { type: 'string', description: 'Omit to leave the payment in Undeposited Funds.' },
       allowUnapplied: { type: 'boolean' },
+      unappliedOnly: { type: 'boolean', description: 'Create a payment with no invoice lines. Requires customerId and totalAmt. The payment is deposited to Undeposited Funds, account 36.' },
       applications: {
         type: 'array',
         maxItems: 50,
@@ -125,7 +126,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
         },
       },
     },
-    ['customerId', 'totalAmt', 'applications']
+    ['customerId', 'totalAmt']
   ),
   tool(
     'qbo_invoice',
@@ -398,7 +399,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
   ),
   tool(
     'qbo_relink_deposit',
-    'Replace one deposit line that posts to an income account with a payment of the same amount, then link that payment on the deposit. The deposit total does not change. Pass existingPaymentId to use a payment that already exists (nothing is created and nothing is deleted). Otherwise it creates a ReceivePayment applied to the invoice. That payment must be in Undeposited Funds, with no deposit link and unapplied 0. Its customer and amount must match the deposit line, or the customer must be listed in customerAliasIds. Preview is the default and does not read QuickBooks. confirm:true posts to whatever environment the env vars select and requires batchId. qbo_revert_batch restores the deposit, then deletes a payment this call created. It does not delete an existingPaymentId. salesAccountId is the QuickBooks account id. Pass lineId when more than one line has that amount. Each relink gets its own Intuit requestid. requestId is not accepted. Retries must pass identical arguments. Before creating a payment it refuses when the invoice already has an unlinked payment for that amount and customer. After the write, the saved deposit must have a higher SyncToken, link the payment, and keep the same total, or the call throws.',
+    'Replace one deposit line that posts to an income account with a payment of the same amount, then link that payment on the deposit. The deposit total does not change. Pass existingPaymentId to use a payment that already exists (nothing is created and nothing is deleted). A fully unapplied payment (unapplied amount equals its total) can replace a non-linked 4010 Sales line (account 25). When that payment customer differs from the line customer, pass expectedOldCustomerId for the customer on the line. Preview and confirm read TransactionList is_cleared and refuse R or a missing row. The amount, unapplied amount, and customer ids are on the preview and the request id. Otherwise it creates a ReceivePayment applied to the invoice. That payment must be in Undeposited Funds, with no deposit link and unapplied 0. Its customer and amount must match the deposit line, or the customer must be listed in customerAliasIds. Preview is the default and does not read QuickBooks for a newly created payment. confirm:true posts to whatever environment the env vars select and requires batchId. qbo_revert_batch restores the deposit, then deletes a payment this call created. It does not delete an existingPaymentId. salesAccountId is the QuickBooks account id. Pass lineId when more than one line has that amount. Each relink gets its own Intuit requestid. requestId is not accepted. Retries must pass identical arguments. Before creating a payment it refuses when the invoice already has an unlinked payment for that amount and customer. After the write, the saved deposit must have a higher SyncToken, link the payment, and keep the same total, or the call throws. A fully unapplied replacement also checks that every other line, TxnDate, PrivateNote, CurrencyRef, and DepositToAccountRef stayed the same.',
     {
       depositId: { type: 'string' },
       lineId: { type: 'string', description: 'Deposit line id to remove. Optional when amount and salesAccountId match one line.' },
@@ -411,6 +412,7 @@ export const QBO_WRITE_MCP_TOOLS: McpToolDefinition[] = [
       privateNote: { type: 'string' },
       existingPaymentId: { type: 'string', description: 'Link this existing payment instead of creating one. salesAccountId is required. The payment must be in Undeposited Funds (account id, not the account name), with no deposit link and unapplied 0. Preview reads the deposit and payment and shows the line customer, payment customer, invoice DocNumber, and line description. An alias is accepted only when that DocNumber or PaymentRefNum appears on the line, such as Invoice #5977 for DocNumber 5977.' },
       customerAliasIds: { type: 'array', items: { type: 'string' }, description: 'Other customer ids for the same person as the deposit line. Used only when the payment customer differs, and only if the line text contains the payment invoice DocNumber or PaymentRefNum.' },
+      expectedOldCustomerId: { type: 'string', description: 'Required when a fully unapplied payment customer differs from the 4010 line customer. Must be the customer currently on that line. Gary Steele is 16505 when the payment is William Moran 16472.' },
     },
     ['depositId', 'amount']
   ),
