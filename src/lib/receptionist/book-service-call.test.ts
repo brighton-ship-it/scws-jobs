@@ -19,6 +19,7 @@ import { handleCheckSchedule } from './check-schedule.ts';
 import { arrivalWindowPastCutoff, computeOpenSlots } from './open-slots.ts';
 import { joinUniqueTexts, appendOfficeNotes } from './office-callback.ts';
 import { DRIVE_SURCHARGE_LINE_NAME } from './drive-surcharge.ts';
+import { MOUNTAIN_SERVICE_CALL_USD } from './mountain-service-price.ts';
 
 const THU_4PM = new Date('2026-09-03T23:00:00.000Z');
 const THU_530PM = new Date('2026-09-04T00:30:00.000Z');
@@ -1351,6 +1352,36 @@ describe('initial-service drive surcharge on the Jobber booking', () => {
     assert.equal(schedule.result.bookable, true);
     assert.ok((schedule.result.driveSurchargeUsd || 0) > 0);
     assert.match(schedule.result.bookingMessage || '', /\$100 per hour of drive time beyond 1 hour/);
+  });
+
+  it('books Big Bear at $400 with no extra drive surcharge', async () => {
+    const { result, lines, instructions } = await book({
+      city: 'Big Bear Lake',
+      address: '123 Pine Knot Ave',
+    });
+    assert.equal(result.booked, true);
+    assert.equal(result.serviceCallPriceUsd, MOUNTAIN_SERVICE_CALL_USD);
+    assert.equal(result.driveSurchargeUsd, 0);
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].name, SERVICE_CALL_TITLE);
+    assert.equal(lines[0].unitPrice, MOUNTAIN_SERVICE_CALL_USD);
+    assert.equal(instructions, undefined);
+    assert.doesNotMatch(result.message, /\$100 per hour/);
+
+    const lakeArrowhead = await book({
+      city: 'Lake Arrowhead',
+      address: '500 Highway 173',
+    });
+    assert.equal(lakeArrowhead.result.booked, true);
+    assert.equal(lakeArrowhead.lines.length, 1);
+    assert.equal(lakeArrowhead.lines[0].unitPrice, MOUNTAIN_SERVICE_CALL_USD);
+    assert.equal(lakeArrowhead.result.driveSurchargeUsd, 0);
+
+    const zipOnly = await book({
+      city: 'Big Bear City',
+      address: '10 Village Dr, 92314',
+    });
+    assert.equal(zipOnly.lines[0].unitPrice, MOUNTAIN_SERVICE_CALL_USD);
   });
 
   it('does not add the drive surcharge on a repeat visit', async () => {

@@ -20,6 +20,12 @@ import {
   type DriveLine,
   type DriveSurcharge,
 } from './drive-surcharge.ts';
+import {
+  STANDARD_SERVICE_CALL_USD,
+  isMountainServiceZone,
+  serviceCallPriceSpoken,
+  serviceCallPriceUsd,
+} from './mountain-service-price.ts';
 
 const SERVICE_TOWNS = [
   // San Diego County (scwellservice.com)
@@ -124,9 +130,22 @@ const SERVICE_TOWNS = [
   'Victorville',
   'Big Bear',
   'Big Bear Lake',
+  'Big Bear City',
+  'Sugarloaf',
+  'Fawnskin',
+  'Baldwin Lake',
+  'Erwin Lake',
+  'Moonridge',
   'Lake Arrowhead',
   'Crestline',
+  'Blue Jay',
+  'Skyforest',
+  'Twin Peaks',
   'Running Springs',
+  'Arrowbear Lake',
+  'Green Valley Lake',
+  'Angelus Oaks',
+  'Forest Falls',
   'Wrightwood',
   'Landers',
   'Joshua Tree',
@@ -308,6 +327,8 @@ export type ServiceAreaResult = {
   driveInstructions: string | null;
   /** Jobber line for the initial-service drive charge. */
   driveLine: DriveLine | null;
+  /** $200 standard, or $400 in the Big Bear / San Bernardino Mountain zone. */
+  serviceCallPriceUsd: number;
   bookingRule: string;
 };
 
@@ -479,6 +500,7 @@ function unresolved(outOfArea: boolean): ServiceAreaResult {
     driveSpoken: '',
     driveInstructions: null,
     driveLine: null,
+    serviceCallPriceUsd: STANDARD_SERVICE_CALL_USD,
     bookingRule: 'The office will confirm this place.',
   };
 }
@@ -487,31 +509,39 @@ function bookableResult(input: {
   county: BookableCounty | null;
   matchedName: string | null;
   drive: DriveSurcharge | null;
+  mountain: boolean;
+  priceUsd: number;
 }): ServiceAreaResult {
-  const drive = input.drive;
+  const drive = input.mountain ? null : input.drive;
   const driveSpoken = drive ? driveSurchargeSpoken(drive) : '';
+  const priceSpoken = serviceCallPriceSpoken(input.priceUsd);
   const where = input.matchedName
     ? `Yes, we service ${input.matchedName}! We'd be happy to help you.`
     : 'Yes, we service that area! We cover San Diego, Riverside, and San Bernardino counties.';
+  const priceRule = input.mountain
+    ? ` The service call is $${input.priceUsd}, which covers travel and the first hour. Do not quote $200 and do not add a separate drive surcharge.`
+    : ` The service call is $${input.priceUsd}, which covers the first hour.`;
   const bookingRule = driveSpoken
-    ? `Book this address. It is in ${input.county ? `${input.county} County` : 'San Diego, Riverside, or San Bernardino County'}. Do not hand off, soft-reject, or treat it as referral-only. ${driveSpoken} Drive time does not refuse the booking.`
-    : `Book this address. It is in ${input.county ? `${input.county} County` : 'San Diego, Riverside, or San Bernardino County'}. Do not hand off, soft-reject, or treat it as referral-only. Drive time does not refuse the booking.`;
+    ? `Book this address. It is in ${input.county ? `${input.county} County` : 'San Diego, Riverside, or San Bernardino County'}. Do not hand off, soft-reject, or treat it as referral-only.${priceRule} ${driveSpoken} Drive time does not refuse the booking.`
+    : `Book this address. It is in ${input.county ? `${input.county} County` : 'San Diego, Riverside, or San Bernardino County'}. Do not hand off, soft-reject, or treat it as referral-only.${priceRule} Drive time does not refuse the booking.`;
+  const spokenBits = [where, input.mountain ? priceSpoken : '', driveSpoken].filter(Boolean);
   return {
     inServiceArea: true,
-    message: driveSpoken ? `${where} ${driveSpoken}` : where,
+    message: spokenBits.join(' '),
     bookable: true,
     outOfArea: false,
     referralOnly: false,
     handoff: false,
     county: input.county,
-    nearerShop: drive?.nearerShop ?? null,
-    nearerShopLabel: drive?.nearerShopLabel ?? null,
-    driveHours: drive?.driveHours ?? null,
+    nearerShop: drive?.nearerShop ?? input.drive?.nearerShop ?? null,
+    nearerShopLabel: drive?.nearerShopLabel ?? input.drive?.nearerShopLabel ?? null,
+    driveHours: drive?.driveHours ?? input.drive?.driveHours ?? null,
     excessHours: drive?.excessHours ?? 0,
     driveSurchargeUsd: drive?.amountUsd ?? 0,
     driveSpoken,
     driveInstructions: drive && drive.amountUsd > 0 ? driveSurchargeInstructions(drive) : null,
     driveLine: drive ? driveSurchargeLine(drive) : null,
+    serviceCallPriceUsd: input.priceUsd,
     bookingRule,
   };
 }
@@ -555,7 +585,24 @@ export function decideBookingArea(input: BookingAreaInput | string | null | unde
       ? { lat: fields.lat, lng: fields.lng }
       : placeDrivePoint(matchedName) || placeDrivePoint(fields.city) || placeDrivePoint(full);
   const drive = point ? nearerShopDrive(point) : null;
-  return bookableResult({ county, matchedName, drive });
+  const mountain = isMountainServiceZone({
+    location: full,
+    address: fields.address,
+    city: fields.city,
+    zip: zip,
+  });
+  return bookableResult({
+    county,
+    matchedName,
+    drive,
+    mountain,
+    priceUsd: serviceCallPriceUsd({
+      location: full,
+      address: fields.address,
+      city: fields.city,
+      zip: zip,
+    }),
+  });
 }
 
 export function isBookablePlace(value: string | null | undefined): boolean {

@@ -56,6 +56,7 @@ import {
 } from './tech-assignment.ts';
 import { jobberClientProperties, type JobberProperties } from '../jobber/quotes.ts';
 import { decideBookingArea, type ServiceAreaResult } from './service-area.ts';
+import { serviceCallPriceUsd } from './mountain-service-price.ts';
 
 const FORBIDDEN_SARAH_JOB = /\b(drill|drilling|pump|quote|estimate|rehab|rehabilitation|crew)\b/i;
 
@@ -145,6 +146,8 @@ export type BookServiceCallResult = {
   nearerShop?: 'ramona' | 'anza' | null;
   county?: ServiceAreaResult['county'];
   outOfArea?: boolean;
+  /** $200 standard, or $400 in the Big Bear / San Bernardino Mountain zone. */
+  serviceCallPriceUsd?: number;
   /** Address-only client match where the caller is not that client. Rendered in the end-of-call email. */
   addressMatchReview?: AddressMatchReview;
 };
@@ -543,7 +546,7 @@ export function weekendEmergencyFlag(input: BookServiceCallInput): OfficeFlag {
     kind: 'weekend_emergency',
     subject: `Mike: weekend emergency — do not book Monday — ${name}`,
     text: [
-      'Sarah did NOT book a Monday $200 service call.',
+      `Sarah did NOT book a Monday $${serviceCallPriceUsd({ address: input.address, city: input.city, zip: input.zip || input.postalCode })} service call.`,
       'Caller needs someone this weekend (emergency / STR / now). Surface for the shop — do not treat this as scheduled.',
       '',
       `Name: ${name}`,
@@ -750,7 +753,7 @@ export async function bookServiceCall(
   if (requestedTitle && !isSarahServiceCallTitle(requestedTitle)) {
     return blockedResult(
       'forbidden_job_type',
-      "I can only book a $200 service call. I won't put a drill, pump, or quote visit on the calendar. I'll have the office call you back.",
+      `I can only book a $${serviceCallPriceUsd({ address: input.address, city: input.city, zip: input.zip || input.postalCode })} service call. I won't put a drill, pump, or quote visit on the calendar. I'll have the office call you back.`,
       NO_VISIT_CONFIRMATION_RULE
     );
   }
@@ -906,7 +909,13 @@ export async function bookServiceCall(
       city: input.city,
       zip: input.zip || input.postalCode,
     });
+    const servicePriceUsd = serviceCallPriceUsd({
+      address: input.address,
+      city: input.city,
+      zip: input.zip || input.postalCode,
+    });
     // Drive surcharge is the initial service only. Repeat / warranty visits stay at $0.
+    // Mountain $400 already covers travel, so that zone does not also get a drive line.
     const driveLine = !repeatVisit && area.bookable ? area.driveLine : null;
     const driveInstructions =
       [differs?.instructions, driveLine ? area.driveInstructions : null].filter(Boolean).join('\n') || null;
@@ -928,7 +937,7 @@ export async function bookServiceCall(
               name: SERVICE_CALL_TITLE,
               description: repeatVisit ? REPEAT_VISIT_LINE_DESCRIPTION : 'Service call',
               quantity: 1,
-              unitPrice: repeatVisit ? 0 : SERVICE_CALL_PRICE_USD,
+              unitPrice: repeatVisit ? 0 : servicePriceUsd,
               saveToProductsAndServices: false,
             },
             ...(driveLine ? [driveLine] : []),
@@ -1010,7 +1019,7 @@ export async function bookServiceCall(
         clientCreated: created,
         error: `Jobber returned title ${job.title}`,
         message:
-          "I can only book a $200 service call. I'll have the office call you back.",
+          `I can only book a $${servicePriceUsd} service call. I'll have the office call you back.`,
         confirmationRule: NO_VISIT_CONFIRMATION_RULE,
       };
     }
@@ -1076,6 +1085,7 @@ export async function bookServiceCall(
       nearerShop: area.nearerShop,
       county: area.county,
       outOfArea: false,
+      serviceCallPriceUsd: repeatVisit ? 0 : servicePriceUsd,
       confirmationRule:
         'You may confirm only this visit (date, time, technician) from the book response. Do not invent another time.',
       visit,
