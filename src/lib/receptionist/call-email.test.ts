@@ -51,6 +51,18 @@ describe('one email per call: outcome and subject', () => {
     assert.doesNotMatch(buildCallEmail({ outcome: extractCallOutcome(calls([...book])) }).text, /Office review/);
   });
 
+  it('booked Big Bear reports the $400 service call', () => {
+    const outcome = extractCallOutcome(calls([
+      'c9',
+      'book_job',
+      { phone: '+19095550111', callerName: 'Mountain Caller', address: '9 Pine Knot Ave', city: 'Big Bear Lake' },
+      { ...bookResult, serviceCallPriceUsd: 400 },
+    ]));
+    assert.equal(outcome.booked, true);
+    assert.equal(outcome.serviceCallPriceUsd, 400);
+    assert.match(buildCallEmail({ outcome }).text, /Booked a \$400 service call/);
+  });
+
   it('booked only', () => {
     const outcome = extractCallOutcome(calls([...book]));
     const mail = buildCallEmail({ outcome });

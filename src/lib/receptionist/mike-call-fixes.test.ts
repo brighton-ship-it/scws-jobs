@@ -212,6 +212,8 @@ test('prompt patch leaves greeting, voice, and routing alone and stays idempoten
   assert.match(once, new RegExp(SPANISH_HEADING.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.match(once, new RegExp(ADDRESS_CONFIRM_HEADING.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.match(once, /No appointments after 4:00 PM/);
+  assert.match(once, /Big Bear mountain service call \(HARD RULE\)/);
+  assert.match(once, /four hundred dollar service call/);
   assert.match(once, /no 4:00–6:00 PM window/);
   assert.match(once, /\(760\) 496-4882/);
   assert.match(once, /Oasisutilityservices@outlook.com/);

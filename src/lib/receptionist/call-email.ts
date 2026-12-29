@@ -9,6 +9,7 @@
  */
 import { formatPhoneDisplay, joinUniqueTexts } from './office-callback.ts';
 import { isSameAsNoWaterEmergency } from './mike-call-fixes.ts';
+import { STANDARD_SERVICE_CALL_USD, serviceCallPriceUsd } from './mountain-service-price.ts';
 
 export type CallOutcomeKind = 'booked' | 'emergency' | 'callback' | 'none';
 
@@ -33,6 +34,8 @@ export type CallOutcome = {
   jobId: string;
   /** Booking reused another client's property by address; the caller is someone else. */
   addressMatchReview?: { clientName: string; callerName: string; callerPhone: string; reason: string } | null;
+  zip: string;
+  serviceCallPriceUsd: number;
 };
 
 type AnyRecord = Record<string, unknown>;
@@ -127,6 +130,8 @@ export function extractCallOutcome(
     technician: '',
     jobberUrl: '',
     jobId: '',
+    zip: '',
+    serviceCallPriceUsd: STANDARD_SERVICE_CALL_USD,
   };
 
   const argsById = new Map<string, { name: string; params: AnyRecord }>();
@@ -141,6 +146,7 @@ export function extractCallOutcome(
     outcome.email = str(params, ['email', 'callerEmail']) || outcome.email;
     outcome.address = str(params, ['address', 'serviceAddress', 'street']) || outcome.address;
     outcome.city = str(params, ['city', 'town']) || outcome.city;
+    outcome.zip = str(params, ['zip', 'postalCode', 'postal_code']) || outcome.zip;
     issues.push(str(params, ['reason', 'issue', 'description', 'notes', 'summary', 'problem']));
     issues.push(str(params, ['message']));
     issues.push(str(params, ['details']));
@@ -197,6 +203,8 @@ export function extractCallOutcome(
         outcome.windowShort = shortWindow(date, time);
         const techs = Array.isArray(visit.technicians) ? visit.technicians.map(String) : [];
         outcome.technician = techs.join(' and ') || String(result.assignedTechName || '');
+        const bookedPrice = Number(result.serviceCallPriceUsd);
+        if (Number.isFinite(bookedPrice) && bookedPrice > 0) outcome.serviceCallPriceUsd = bookedPrice;
         const review = asRecord(result.addressMatchReview);
         if (review) {
           outcome.addressMatchReview = {
@@ -211,6 +219,13 @@ export function extractCallOutcome(
   }
 
   if (bookArgs && (outcome.booked || !outcome.name)) takeParams(bookArgs);
+  if (outcome.booked && outcome.serviceCallPriceUsd === STANDARD_SERVICE_CALL_USD) {
+    outcome.serviceCallPriceUsd = serviceCallPriceUsd({
+      city: outcome.city,
+      address: outcome.address,
+      zip: outcome.zip,
+    });
+  }
   if (bookSameAsNoWater) outcome.emergency = true;
   const joined = joinUniqueTexts(issues);
   if (joined) outcome.issue = joined;
@@ -238,7 +253,8 @@ export function callEmailSubject(outcome: CallOutcome, opts: { fallbackName?: st
 export function whatMikeDid(outcome: CallOutcome): string {
   const lines: string[] = [];
   if (outcome.booked) {
-    lines.push(`Booked a $200 service call: ${outcome.window || 'see Jobber'}${outcome.technician ? ` with ${outcome.technician}` : ''}.`);
+    const price = outcome.serviceCallPriceUsd || serviceCallPriceUsd({ city: outcome.city, address: outcome.address, zip: outcome.zip });
+    lines.push(`Booked a $${price} service call: ${outcome.window || 'see Jobber'}${outcome.technician ? ` with ${outcome.technician}` : ''}.`);
   }
   if (outcome.emergency) {
     lines.push(outcome.booked

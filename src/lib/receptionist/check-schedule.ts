@@ -7,6 +7,7 @@
 
 import { getValidJobberAccessToken } from '../jobber/auth.ts';
 import { decideBookingArea } from './service-area.ts';
+import { serviceCallPriceUsd } from './mountain-service-price.ts';
 import { isSameAsNoWaterEmergency, sameAsNoWaterBookingSuffix } from './mike-call-fixes.ts';
 import { WELL_CERT_REFERRAL_SPOKEN, shouldRefuseWellCertification } from './well-certification.ts';
 import {
@@ -93,6 +94,7 @@ export type ScheduleLookupResult = {
   driveSurchargeUsd?: number;
   nearerShop?: 'ramona' | 'anza' | null;
   driveSpoken?: string;
+  serviceCallPriceUsd?: number;
   /** Upcoming shop-wide closed days (RECEPTIONIST_CLOSED_DATES), PT YYYY-MM-DD. */
   shopClosedDates?: string[];
   /** Rule for Mike when shopClosedDates is set: never offer/book those days. */
@@ -758,6 +760,9 @@ export async function handleCheckSchedule(
       zip: input.zip || input.postalCode,
     });
     const driveSpoken = area.bookable ? area.driveSpoken : '';
+    const servicePriceUsd = area.bookable
+      ? area.serviceCallPriceUsd
+      : serviceCallPriceUsd({ city: input.city, address: input.address, zip: input.zip || input.postalCode });
     return {
       result: {
         ...result,
@@ -775,9 +780,10 @@ export async function handleCheckSchedule(
         driveSurchargeUsd: area.bookable ? area.driveSurchargeUsd : 0,
         nearerShop: area.nearerShop,
         driveSpoken,
+        serviceCallPriceUsd: servicePriceUsd,
         bookingMessage:
           (slots.openSlots.length > 0
-            ? `I have ${slots.openSlots.length} open Jobber slot${slots.openSlots.length === 1 ? '' : 's'} for a $200 service call.${driveSpoken ? ` ${driveSpoken}` : ''}`
+            ? `I have ${slots.openSlots.length} open Jobber slot${slots.openSlots.length === 1 ? '' : 's'} for a $${servicePriceUsd} service call.${driveSpoken ? ` ${driveSpoken}` : ''}`
             : "I don't see an open Jobber slot I can book. I'll have the office call you back.")
           + sameAsNoWaterBookingSuffix(scheduleUrgencyText(input), slots.openSlots)
           + (closedNote ? ` ${closedNote}` : ''),

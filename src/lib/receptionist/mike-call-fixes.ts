@@ -6,6 +6,7 @@
  * This file does not call Vapi.
  */
 
+import { MIKE_MOUNTAIN_SERVICE_PRICE_RULE } from './mountain-service-price-prompt.ts';
 import { matchedTownName, normalizeServicePlace } from './service-area.ts';
 import { WELL_CERT_RULE } from './well-certification.ts';
 
@@ -52,6 +53,7 @@ export const MIKE_CALL_RULES = [
   MIKE_ADDRESS_CONFIRM_RULE,
   MIKE_BOOKING_CUTOFF_RULE,
   WELL_CERT_RULE,
+  MIKE_MOUNTAIN_SERVICE_PRICE_RULE,
 ].join('\n\n');
 
 const RULES = [
@@ -60,6 +62,7 @@ const RULES = [
   MIKE_ADDRESS_CONFIRM_RULE,
   MIKE_BOOKING_CUTOFF_RULE,
   WELL_CERT_RULE,
+  MIKE_MOUNTAIN_SERVICE_PRICE_RULE,
 ] as const;
 
 function headingOf(section: string): string {

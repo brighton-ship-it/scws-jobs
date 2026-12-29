@@ -44,6 +44,7 @@ describe('handleLookupCustomer', () => {
     assert.match(result.mikeRules || '', /same path as no water/i);
     assert.match(result.mikeRules || '', /Say only this exact line/);
     assert.match(result.mikeRules || '', /even for an existing customer/i);
+    assert.match(result.mikeRules || '', /Big Bear mountain service call/);
     assert.match(seen[0], /properties/);
     assert.match(seen[0], /billingAddress/);
   });
