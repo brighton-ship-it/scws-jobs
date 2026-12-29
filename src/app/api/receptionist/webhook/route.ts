@@ -42,6 +42,7 @@ import {
 } from '@/lib/receptionist/office-callback';
 import { BOOK_TOOL_NAMES, checkBookingConsent, consentTurnsFromVapiBody } from '@/lib/receptionist/booking-consent';
 import { buildMissedServiceFlag, isMissingNeedsCallbackColumn } from '@/lib/receptionist/missed-service-flag';
+import { isMissingCutoffColumn, vapiEndedReason } from '@/lib/receptionist/cutoff-sms';
 import { callerTownContext, rememberLookupCaller, withTownGuard } from '@/lib/receptionist/town-guard';
 
 interface VapiMessage {
@@ -348,6 +349,18 @@ export async function POST(request: NextRequest) {
         const { needs_callback: _drop, ...rest } = patch;
         result = await run(rest);
       }
+      if (
+        result.error &&
+        (Object.prototype.hasOwnProperty.call(patch, 'ended_reason') || Object.prototype.hasOwnProperty.call(patch, 'call_outcome')) &&
+        isMissingCutoffColumn(result.error)
+      ) {
+        console.warn(
+          '[Receptionist] receptionist_calls.ended_reason/call_outcome is missing. Apply supabase/migrations/20261229_receptionist_calls_cutoff.sql',
+        );
+        const { ended_reason: _ended, call_outcome: _outcome, ...rest } = patch;
+        if (Object.keys(rest).length) result = await run(rest);
+        else result = { data: null, error: null } as unknown as typeof result;
+      }
       return result;
     };
 
@@ -362,6 +375,7 @@ export async function POST(request: NextRequest) {
       transcript: transcript,
       summary: summary || null,
       duration_sec: durationSec,
+      ended_reason: vapiEndedReason(body),
       status: 'pending',
       priority: isUrgent ? 'urgent' : 'normal',
       called_at: startedAt || new Date().toISOString(),
@@ -513,6 +527,7 @@ export async function POST(request: NextRequest) {
       outcome.emergency = true;
       outcome.kind = outcome.booked ? 'booked' : 'emergency';
     }
+    await updateReceptionistCall({ call_outcome: outcome.kind }, false);
     // Where the lead came from: the dialed number (SIP Diversion) plus any Twilio
     // tracking-line recording for this caller just before Mike answered.
     let leadLine: string | null = null;

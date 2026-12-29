@@ -34,6 +34,7 @@ import {
   type TwilioLeg,
 } from './missed-call-text.ts';
 import { runTextAgent, type ChatModel, type TextAgentTools, type ThreadMessage } from './text-agent.ts';
+import { usableCallerName } from './cutoff-sms.ts';
 
 export class TextNotAllowedError extends Error {
   constructor(to: string) {
@@ -186,8 +187,27 @@ export async function loadTextSnapshot(db: any, env: NodeJS.ProcessEnv, now: Dat
       return [] as any[];
     }
   };
-  const [mike, office, texts, inboundLines, jobs, jobberRequests, twilio] = await Promise.all([
-    read('mike calls', db.from('receptionist_calls').select('vapi_call_id, phone, customer_name, summary, transcript, duration_sec, called_at').gte('called_at', since).limit(500)),
+  const mikeSelect = 'vapi_call_id, phone, customer_name, summary, transcript, duration_sec, called_at, ended_reason, call_outcome';
+  const mikeSelectLegacy = 'vapi_call_id, phone, customer_name, summary, transcript, duration_sec, called_at';
+  const readMike = async () => {
+    try {
+      const first = await db.from('receptionist_calls').select(mikeSelect).gte('called_at', since).limit(500);
+      if (!first.error) return first.data ?? [];
+      if (!/ended_reason|call_outcome/i.test(first.error.message || '')) {
+        notes.push(`mike calls: ${first.error.message}`);
+        return [] as any[];
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'error';
+      if (!/ended_reason|call_outcome/i.test(msg)) {
+        notes.push(`mike calls: ${msg}`);
+        return [] as any[];
+      }
+    }
+    return read('mike calls', db.from('receptionist_calls').select(mikeSelectLegacy).gte('called_at', since).limit(500));
+  };
+  const [mike, office, texts, inboundLines, jobs, jobberRequests, twilio, smsRows] = await Promise.all([
+    readMike(),
     read('office requests', db.from('booking_requests').select('vapi_call_id, phone, service_type, created_at').gte('created_at', sinceWide).limit(1000)),
     read('texts', db.from('missed_call_texts').select('missed_call_key, caller_phone, outcome, sent_at').gte('missed_at', new Date(now.getTime() - 3 * 86400_000).toISOString()).limit(2000)),
     // Mike rows have no called number. Match the inbound recording so a hang-up on Main
@@ -196,6 +216,7 @@ export async function loadTextSnapshot(db: any, env: NodeJS.ProcessEnv, now: Dat
     read('jobber jobs', db.from('jobber_jobs').select('id, client_id, created_at').gte('created_at', sinceWide).limit(2000)),
     readRequests(),
     fetchTwilioCallLegs(since, env, fetchImpl),
+    read('sms conversations', db.from('sms_conversations').select('phone_number, messages, updated_at').gte('updated_at', sinceWide).limit(2000)),
   ]);
   if (twilio.note) notes.push(twilio.note);
 
@@ -258,6 +279,10 @@ export async function loadTextSnapshot(db: any, env: NodeJS.ProcessEnv, now: Dat
       summary,
       spam: f.spam,
       vendor: f.vendor,
+      endedReason: mikeRow?.ended_reason ?? null,
+      callOutcome: mikeRow?.call_outcome ?? null,
+      durationSec: mikeRow?.duration_sec ?? null,
+      transcript: mikeRow?.transcript ?? null,
     }];
   });
   const covered = (call: { phone: string | null; at: string }) => shopAnswered.some((row) => sameTextEpisode(call, row))
@@ -282,7 +307,22 @@ export async function loadTextSnapshot(db: any, env: NodeJS.ProcessEnv, now: Dat
       summary: r.summary ?? null,
       spam: f.spam,
       vendor: f.vendor,
+      endedReason: r.ended_reason ?? null,
+      callOutcome: r.call_outcome ?? null,
+      durationSec: r.duration_sec ?? null,
+      transcript: r.transcript ?? null,
     });
+  }
+  const inboundSms: Array<{ phone: string | null; at: string }> = [];
+  for (const row of smsRows) {
+    const messages = Array.isArray(row.messages) ? row.messages : [];
+    for (const message of messages) {
+      if (!message || typeof message !== 'object') continue;
+      if (message.role && message.role !== 'user') continue;
+      const at = typeof message.timestamp === 'string' ? message.timestamp : typeof message.at === 'string' ? message.at : row.updated_at;
+      if (!at) continue;
+      inboundSms.push({ phone: row.phone_number ?? null, at });
+    }
   }
   const ctx: TextContext = {
     laterInbound: base.ctx.laterInbound.concat(mike.map((r) => ({ phone: r.phone, at: r.called_at }))),
@@ -296,13 +336,14 @@ export async function loadTextSnapshot(db: any, env: NodeJS.ProcessEnv, now: Dat
     texts: texts.map((t) => ({ key: t.missed_call_key, phone: t.caller_phone, outcome: t.outcome, sentAt: t.sent_at })),
     staffPhones: staffPhoneSet(env),
     bookings,
+    inboundSms,
   };
   return { calls: newestPerPhone(kept), ctx, notes };
 }
 
 /** A failed exclusion read must not text anyone. Open invoices, holds, and active jobs are not exclusions. */
 export function textPassBlocked(notes: string[]): string | null {
-  return notes.find((n) => /^(mike calls|office requests|texts|opt-outs|jobber jobs|jobber clients|jobber requests):/.test(n)) ?? null;
+  return notes.find((n) => /^(mike calls|office requests|texts|opt-outs|jobber jobs|jobber clients|jobber requests|sms conversations):/.test(n)) ?? null;
 }
 
 export async function runMissedCallTextPass(db: any, env: NodeJS.ProcessEnv, now: Date, fetchImpl: typeof fetch = fetch): Promise<TextRunSummary> {
@@ -455,7 +496,15 @@ export async function handleTextReply(input: {
 
   const model = input.model === undefined ? openAiChatModel(input.env) : input.model;
   if (!model) return { handled: false, reason: 'no_model' };
-  const result = await runTextAgent({ phone: `+1${digits10(input.from)}`, inbound: input.body, thread, now: input.now, model, tools: input.tools });
+  let knownName = usableCallerName(row.customer_name);
+  if (!knownName) {
+    try {
+      const phone = digits10(input.from);
+      const calls = await input.db.from('receptionist_calls').select('customer_name, called_at').eq('phone', phone).order('called_at', { ascending: false }).limit(1);
+      knownName = usableCallerName(calls?.data?.[0]?.customer_name);
+    } catch { /* name stays unknown; the texter can still be asked */ }
+  }
+  const result = await runTextAgent({ phone: `+1${digits10(input.from)}`, inbound: input.body, thread, now: input.now, model, tools: input.tools, knownName });
   let sentSid: string | null = null;
   try {
     sentSid = (await sendTextMessage({ to: `+1${digits10(input.from)}`, body: result.reply }, input.env)).sid;

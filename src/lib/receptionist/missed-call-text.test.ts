@@ -11,7 +11,7 @@ const call = (over: Partial<TextCandidate> = {}): TextCandidate => ({
 });
 const ctx = (over: Partial<TextContext> = {}): TextContext => ({
   laterInbound: [], voiceAttempts: [], work: new Map(), activeJobPhones: new Set(), unpaidPhones: new Set(),
-  holdPhones: new Set(), holdNotes: [], dncPhones: new Set(), texts: [], staffPhones: new Set(), bookings: [], ...over,
+  holdPhones: new Set(), holdNotes: [], dncPhones: new Set(), texts: [], staffPhones: new Set(), bookings: [], inboundSms: [], ...over,
 });
 const FULL = { MISSED_CALL_TEXT_ENABLED: 'true' } as NodeJS.ProcessEnv;
 
@@ -190,14 +190,19 @@ describe('Brighton 10/29: text unless there was a real booking', () => {
     }
   });
 
-  it('texts a Mike call that only filed a callback request', () => {
+  it('does not text a Mike call that already filed a callback request', () => {
     const row = one([parent('CAm', 90), child('CAmike', 'CAm', MIKE, 70)]);
     assert.equal(row.candidate?.trigger, 'mike_unfinished');
     const callback = { vapiCallId: 'v-cb', phone: CALLER, at: '2026-10-19T16:56:00Z', serviceType: 'Callback', kind: 'booking_request' as const };
     assert.equal(mikeCallFinished({ vapiCallId: 'v-cb', phone: CALLER, at }, [callback]), false);
-    const sent = decideText({ ...row.candidate!, vapiCallId: 'v-cb' }, ctx({ bookings: [callback] }), f, NOW, 'mobile');
-    assert.equal(sent.action, 'send');
-    if (sent.action === 'send') assert.match(sent.body, /cut off/);
+    const skipped = decideText({
+      ...row.candidate!,
+      vapiCallId: 'v-cb',
+      durationSec: 115,
+      endedReason: 'assistant-ended-call',
+      transcript: 'AI: What is going on?\nUser: Need a booster pump\nAI: I will have the office call you.',
+    }, ctx({ bookings: [callback] }), f, NOW, 'mobile');
+    assert.deepEqual(skipped, { action: 'skip', reason: 'callback' });
   });
 
   it('skips a Mike call that ended in a real booking', () => {

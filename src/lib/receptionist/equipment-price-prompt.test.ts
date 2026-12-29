@@ -36,6 +36,8 @@ describe('equipment sale price rule', () => {
     const next = applyEquipmentSalePriceRule(BEFORE);
     assert.match(next, /Equipment sale price \(HARD RULE\)/);
     assert.match(next, /equipment-only ballpark/);
+    assert.match(next, /first ask horsepower \(HP\) and phase/);
+    assert.match(next, /Do not give any ballpark price until HP and phase are known/);
     assert.match(next, /Do not require a service call first/);
     assert.match(next, /diagnose a problem, help size the equipment, or install it/);
     assert.match(next, /one-man service call is two hundred dollars/);
@@ -51,7 +53,8 @@ describe('equipment sale price rule', () => {
     assert.match(MIKE_EQUIPMENT_SALE_PRICE, /Goulds J5S/);
     assert.match(MIKE_EQUIPMENT_SALE_PRICE, /thirteen hundred twenty-nine dollars/);
     assert.match(MIKE_EQUIPMENT_SALE_PRICE, /not a price for every unit/);
-    assert.match(MIKE_EQUIPMENT_SALE_PRICE, /Do not use thirteen twenty-nine for a different/);
+    assert.match(MIKE_EQUIPMENT_SALE_PRICE, /Do not use thirteen twenty-nine for a different horsepower/);
+    assert.match(MIKE_EQUIPMENT_SALE_PRICE, /first ask horsepower \(HP\) and phase/);
     assert.match(MIKE_EQUIPMENT_SALE_PRICE, /honest ballpark range/);
     assert.match(MIKE_EQUIPMENT_SALE_PRICE, /office can confirm the exact price/);
   });

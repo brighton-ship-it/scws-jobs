@@ -8,6 +8,7 @@
 
 import { matchedTownName, normalizeServicePlace } from './service-area.ts';
 import { WELL_CERT_RULE } from './well-certification.ts';
+import { MIKE_LOOKUP_FILLER_RULE, MIKE_SPEAK_TO_PERSON_RULE } from './mike-prompt-dec29.ts';
 
 export const SPANISH_ONLY_LINE =
   'Sí, un miembro de nuestro equipo que habla español le devolverá la llamada pronto. ¿Cuál es su nombre y número?';
@@ -52,6 +53,8 @@ export const MIKE_CALL_RULES = [
   MIKE_ADDRESS_CONFIRM_RULE,
   MIKE_BOOKING_CUTOFF_RULE,
   WELL_CERT_RULE,
+  MIKE_LOOKUP_FILLER_RULE,
+  MIKE_SPEAK_TO_PERSON_RULE,
 ].join('\n\n');
 
 const RULES = [

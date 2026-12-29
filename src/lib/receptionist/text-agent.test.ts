@@ -103,6 +103,12 @@ describe('runTextAgent', () => {
     assert.match(prompt, /Oasisutilityservices@outlook.com/);
     assert.match(prompt, /do not call checkSchedule or book_job/i);
   });
+  it('uses a known name from the Mike call and does not ask for it again', () => {
+    const prompt = textAgentSystemPrompt(NOW, '+19515634527', 'Gabriel Serna');
+    assert.match(prompt, /Their name is Gabriel Serna/);
+    assert.match(prompt, /do not ask for their name again/);
+    assert.match(prompt, /name only if you do not already know it/);
+  });
   it('offeredStarts reads earlier check_schedule results in the thread', () => {
     const s = offeredStarts([{ role: 'tool', name: 'check_schedule', content: JSON.stringify({ openSlots: [{ startAt: SLOT }] }), at: '' }]);
     assert.ok(s.has(SLOT));
