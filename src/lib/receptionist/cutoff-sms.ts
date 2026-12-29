@@ -84,13 +84,31 @@ export function lastTranscriptSpeaker(transcript: string | null | undefined): 'u
   return null;
 }
 
+const PLACEHOLDER_NAME =
+  /^(unknown(\s+caller)?|caller|anonymous|anon|no\s*name|n\/?a|none|null|undefined|not\s+provided)$/i;
+
 export function usableCallerName(name: string | null | undefined): string | null {
   const value = String(name || '').trim();
   if (!value) return null;
   if (/^caller:/i.test(value)) return null;
   if (/^texter:/i.test(value)) return null;
+  if (PLACEHOLDER_NAME.test(value)) return null;
   if (/^\(?\d{3}\)?/.test(value) && /\d{3}.*\d{4}/.test(value)) return null;
   return value;
+}
+
+/** Phone forms receptionist_calls may store: 10-digit, 1+10, or +1+10. */
+export function receptionistPhoneForms(phone: string | null | undefined): string[] {
+  const ten = digits10(phone);
+  if (!ten) return [];
+  return [ten, `1${ten}`, `+1${ten}`];
+}
+
+export const NAME_LOOKUP_WINDOW_MS = 72 * 3600_000;
+
+export function omitCutoffColumns(patch: Record<string, unknown>): Record<string, unknown> {
+  const { ended_reason: _ended, call_outcome: _outcome, ...rest } = patch;
+  return rest;
 }
 
 function sameCall(call: CutoffCall, row: OfficeOutcomeRow): boolean {
@@ -144,15 +162,23 @@ export function looksLikeGenuineDrop(call: CutoffCall): boolean {
   const duration = Number(call.durationSec);
   const turns = callerTurns(call.transcript);
   const last = lastTranscriptSpeaker(call.transcript);
-  if (Number.isFinite(duration) && duration > 0 && duration < CUTOFF_DROP_MAX_SECONDS) return true;
-  if (call.transcript && turns <= 1) return true;
-  if (isDropEnded(call.endedReason) && last === 'user' && (!Number.isFinite(duration) || duration < 60)) return true;
-  if (!call.endedReason && last === 'user' && (!Number.isFinite(duration) || duration < 60)) return true;
-  if (isDropEnded(call.endedReason) && (!Number.isFinite(duration) || duration < CUTOFF_DROP_MAX_SECONDS || turns <= 1)) {
+  const hasDuration = Number.isFinite(duration) && duration > 0;
+
+  // Greeting hang-up or a few seconds on the line is still a drop.
+  if (hasDuration && duration < 20) return true;
+  if (turns === 0 && (!hasDuration || duration < CUTOFF_DROP_MAX_SECONDS)) return true;
+
+  // Mike spoke last after the greeting: finished conversation, including pre-migration
+  // rows that have no ended_reason and only one caller turn.
+  if (last === 'assistant') return false;
+
+  // Dead air / abandon: the caller spoke last on a short or one-turn call.
+  if (last === 'user' && (turns <= 1 || !hasDuration || duration < 60)) return true;
+
+  if (isDropEnded(call.endedReason) && last !== 'assistant' && (!hasDuration || duration < CUTOFF_DROP_MAX_SECONDS || turns <= 1)) {
     return true;
   }
-  // No stored reason yet (column not applied): short or one-turn calls still count.
-  if (!call.endedReason && (!Number.isFinite(duration) || duration <= 0) && turns === 0) return true;
+  if (!call.endedReason && (!hasDuration || duration <= 0) && turns === 0) return true;
   return false;
 }
 

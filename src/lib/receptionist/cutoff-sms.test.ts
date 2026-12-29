@@ -115,5 +115,23 @@ describe('cut-off SMS exemptions', () => {
     assert.equal(vapiEndedReason({ message: { endedReason: 'assistant-ended-call' } }), 'assistant-ended-call');
     assert.equal(usableCallerName('Gabriel Serna'), 'Gabriel Serna');
     assert.equal(usableCallerName('Caller: (951) 563-4527'), null);
+    assert.equal(usableCallerName('Unknown'), null);
+    assert.equal(usableCallerName('unknown caller'), null);
+    assert.equal(usableCallerName('Caller'), null);
+    assert.equal(usableCallerName('Anonymous'), null);
+    assert.equal(usableCallerName('No Name'), null);
+    assert.equal(usableCallerName('N/A'), null);
+  });
+
+  it('does not treat a pre-migration clean ending with one caller turn as a drop', () => {
+    const clean = mike({
+      endedReason: null,
+      durationSec: 92,
+      callOutcome: null,
+      transcript: 'AI: What is going on with your well?\nUser: The pump is leaking.\nAI: I have the details and the office will follow up.',
+    });
+    assert.equal(looksLikeGenuineDrop(clean), false);
+    assert.equal(cutoffSkipReason(clean), 'finished_conversation');
+    assert.equal((decideText(clean, ctx(), FULL, NOW, 'mobile') as { reason?: string }).reason, 'finished_conversation');
   });
 });

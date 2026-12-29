@@ -42,7 +42,7 @@ import {
 } from '@/lib/receptionist/office-callback';
 import { BOOK_TOOL_NAMES, checkBookingConsent, consentTurnsFromVapiBody } from '@/lib/receptionist/booking-consent';
 import { buildMissedServiceFlag, isMissingNeedsCallbackColumn } from '@/lib/receptionist/missed-service-flag';
-import { isMissingCutoffColumn, vapiEndedReason } from '@/lib/receptionist/cutoff-sms';
+import { isMissingCutoffColumn, omitCutoffColumns, vapiEndedReason } from '@/lib/receptionist/cutoff-sms';
 import { callerTownContext, rememberLookupCaller, withTownGuard } from '@/lib/receptionist/town-guard';
 
 interface VapiMessage {
@@ -357,7 +357,7 @@ export async function POST(request: NextRequest) {
         console.warn(
           '[Receptionist] receptionist_calls.ended_reason/call_outcome is missing. Apply supabase/migrations/20261229_receptionist_calls_cutoff.sql',
         );
-        const { ended_reason: _ended, call_outcome: _outcome, ...rest } = patch;
+        const rest = omitCutoffColumns(patch);
         if (Object.keys(rest).length) result = await run(rest);
         else result = { data: null, error: null } as unknown as typeof result;
       }

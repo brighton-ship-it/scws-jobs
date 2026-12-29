@@ -306,16 +306,6 @@ export function decideText(
     },
   );
   if (cutoffSkip) return { action: 'skip', reason: cutoffSkip };
-  if (
-    (call.trigger !== 'mike_hangup' && call.trigger !== 'mike_unfinished')
-    && (ctx.inboundSms ?? []).some((row) => {
-      const same = digits10(row.phone) && digits10(row.phone) === phone;
-      const t = Date.parse(row.at);
-      return !!same && Number.isFinite(t) && t >= at - 24 * 3600_000 && t <= now.getTime() + 6 * 3600_000;
-    })
-  ) {
-    return { action: 'skip', reason: 'already_texted' };
-  }
 
   const to = `+1${phone}`;
   const body = textBody(call.trigger, config.option);
@@ -357,7 +347,7 @@ export function isRealBookingServiceType(serviceType: string | null | undefined)
   if (!t) return false;
   if (/^(callback|emergency)$/i.test(t)) return false;
   if (/phone inquiry|sms inquiry|^needs callback\b/i.test(t)) return false;
-  return /\bjob\b|assessment|service call/i.test(t);
+  return /\bjob\b|assessment/i.test(t);
 }
 
 function bookingCounts(row: BookingRow): boolean {
