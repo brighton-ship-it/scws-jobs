@@ -131,6 +131,9 @@ const SERVICE_TOWNS = [
   'Big Bear',
   'Big Bear Lake',
   'Big Bear City',
+  'Bigbear',
+  'Bigbear Lake',
+  'Bigbear City',
   'Sugarloaf',
   'Fawnskin',
   'Baldwin Lake',
@@ -138,6 +141,7 @@ const SERVICE_TOWNS = [
   'Moonridge',
   'Lake Arrowhead',
   'Crestline',
+  'Crest Park',
   'Blue Jay',
   'Skyforest',
   'Twin Peaks',
@@ -164,6 +168,9 @@ const SERVICE_TOWNS = [
   'Upland',
   'Adelanto',
   'Cedar Glen',
+  'Cedar Pines Park',
+  'Cedarpines Park',
+  'Lake Gregory',
   'Rimforest',
   'Phelan',
   'Pinon Hills',
@@ -585,23 +592,19 @@ export function decideBookingArea(input: BookingAreaInput | string | null | unde
       ? { lat: fields.lat, lng: fields.lng }
       : placeDrivePoint(matchedName) || placeDrivePoint(fields.city) || placeDrivePoint(full);
   const drive = point ? nearerShopDrive(point) : null;
-  const mountain = isMountainServiceZone({
-    location: full,
+  const mountainPlace = {
+    location: fields.location,
     address: fields.address,
     city: fields.city,
-    zip: zip,
-  });
+    zip: fields.zip,
+  };
+  const mountain = isMountainServiceZone(mountainPlace);
   return bookableResult({
     county,
     matchedName,
     drive,
     mountain,
-    priceUsd: serviceCallPriceUsd({
-      location: full,
-      address: fields.address,
-      city: fields.city,
-      zip: zip,
-    }),
+    priceUsd: serviceCallPriceUsd(mountainPlace),
   });
 }
 

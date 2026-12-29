@@ -74,6 +74,51 @@ describe('mountain service-call price', () => {
     assert.equal(serviceCallPriceUsd({ city: 'Ramona', zip: '92065' }), STANDARD_SERVICE_CALL_USD);
   });
 
+  it('does not price mountain-named streets as $400', () => {
+    const streets = [
+      '456 Big Bear Blvd, Ramona',
+      '789 Lake Arrowhead Dr, Escondido',
+      '12 Twin Peaks Ln, Julian',
+      '123 Sugarloaf Mountain Rd, Ramona',
+      'Moonridge Dr, Temecula',
+    ];
+    for (const address of streets) {
+      assert.equal(serviceCallPriceUsd(address), STANDARD_SERVICE_CALL_USD, address);
+      assert.equal(decideBookingArea(address).serviceCallPriceUsd, STANDARD_SERVICE_CALL_USD, address);
+      assert.equal(checkServiceArea(address).result.serviceCallPriceUsd, STANDARD_SERVICE_CALL_USD, address);
+    }
+    assert.equal(serviceCallPriceUsd({ address: '456 Big Bear Blvd', city: 'Ramona' }), STANDARD_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd({ address: '789 Lake Arrowhead Dr', city: 'Escondido' }), STANDARD_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd({ address: '12 Twin Peaks Ln', city: 'Julian' }), STANDARD_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd({ address: '123 Sugarloaf Mountain Rd', city: 'Ramona' }), STANDARD_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd({ address: 'Moonridge Dr', city: 'Temecula' }), STANDARD_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd('Ramona, 456 Big Bear Blvd'), STANDARD_SERVICE_CALL_USD);
+  });
+
+  it('does not treat a street number that looks like a ZIP as a mountain ZIP', () => {
+    assert.equal(serviceCallPriceUsd('92315 Main St, Ramona'), STANDARD_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd({ address: '92315 Main St', city: 'Ramona' }), STANDARD_SERVICE_CALL_USD);
+    assert.equal(decideBookingArea('92315 Main St, Ramona').serviceCallPriceUsd, STANDARD_SERVICE_CALL_USD);
+  });
+
+  it('lets an explicit non-mountain city win over a mountain ZIP', () => {
+    assert.equal(serviceCallPriceUsd({ city: 'Ramona', zip: '92315' }), STANDARD_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd({ city: 'Ramona', postalCode: '92315' }), STANDARD_SERVICE_CALL_USD);
+    assert.equal(
+      decideBookingArea({ city: 'Ramona', address: '100 Main St', zip: '92315' }).serviceCallPriceUsd,
+      STANDARD_SERVICE_CALL_USD,
+    );
+    assert.equal(serviceCallPriceUsd({ zip: '92315' }), MOUNTAIN_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd({ city: 'Big Bear Lake', zip: '92315' }), MOUNTAIN_SERVICE_CALL_USD);
+  });
+
+  it('recognizes Bigbear spellings and nearby mountain hamlets', () => {
+    for (const city of ['Bigbear', 'Bigbear Lake', 'Bigbear City', 'Crest Park', 'Cedar Pines Park', 'Lake Gregory']) {
+      assert.equal(serviceCallPriceUsd(city), MOUNTAIN_SERVICE_CALL_USD, city);
+      assert.equal(serviceCallPriceUsd({ city }), MOUNTAIN_SERVICE_CALL_USD, city);
+    }
+  });
+
   it('spoken mountain quote covers travel and the first hour', () => {
     assert.match(serviceCallPriceSpoken(400), /four hundred dollar service call/);
     assert.match(serviceCallPriceSpoken(400), /travel and the first hour/);
