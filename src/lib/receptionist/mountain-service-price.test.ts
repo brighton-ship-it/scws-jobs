@@ -117,6 +117,24 @@ describe('mountain service-call price', () => {
       assert.equal(serviceCallPriceUsd(city), MOUNTAIN_SERVICE_CALL_USD, city);
       assert.equal(serviceCallPriceUsd({ city }), MOUNTAIN_SERVICE_CALL_USD, city);
     }
+    assert.equal(serviceCallPriceUsd('Crest'), STANDARD_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd({ city: 'Crest' }), STANDARD_SERVICE_CALL_USD);
+  });
+
+  it('prices comma-less street addresses from the town after the street suffix', () => {
+    assert.equal(serviceCallPriceUsd('123 Pine St Big Bear Lake'), MOUNTAIN_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd('123 Pine St Big Bear Lake CA 92315'), MOUNTAIN_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd('123 Pine St. Big Bear Lake'), MOUNTAIN_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd({ address: '123 Pine St Big Bear Lake' }), MOUNTAIN_SERVICE_CALL_USD);
+    assert.equal(decideBookingArea('123 Pine St Big Bear Lake').serviceCallPriceUsd, MOUNTAIN_SERVICE_CALL_USD);
+    assert.equal(checkServiceArea('123 Pine St Big Bear Lake CA 92315').result.serviceCallPriceUsd, MOUNTAIN_SERVICE_CALL_USD);
+
+    assert.equal(serviceCallPriceUsd('456 Big Bear Blvd Ramona'), STANDARD_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd('92315 Main St Ramona'), STANDARD_SERVICE_CALL_USD);
+    assert.equal(decideBookingArea('456 Big Bear Blvd Ramona').serviceCallPriceUsd, STANDARD_SERVICE_CALL_USD);
+    assert.equal(decideBookingArea('92315 Main St Ramona').serviceCallPriceUsd, STANDARD_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd({ address: '456 Big Bear Blvd Ramona' }), STANDARD_SERVICE_CALL_USD);
+    assert.equal(serviceCallPriceUsd({ address: '92315 Main St Ramona' }), STANDARD_SERVICE_CALL_USD);
   });
 
   it('spoken mountain quote covers travel and the first hour', () => {

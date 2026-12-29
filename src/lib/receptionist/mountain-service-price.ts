@@ -6,9 +6,11 @@
  * and checkServiceArea all use this list.
  *
  * Town matching uses the explicit city when one is given, otherwise the
- * post-comma city segment. The street line is never scanned for a town name.
- * ZIP matching uses an explicit ZIP, or a 5-digit ZIP in the city/state/ZIP
- * portion. A street number such as "92315 Main St" is not a ZIP.
+ * post-comma city segment. On a comma-less street address, only the text
+ * after the street suffix is scanned for a town. The street name itself is
+ * never scanned. ZIP matching uses an explicit ZIP, a ZIP in the city/state
+ * portion, or a trailing ZIP. A leading street number such as "92315 Main St"
+ * is not a ZIP.
  */
 
 export const STANDARD_SERVICE_CALL_USD = 200;
@@ -67,7 +69,7 @@ export const MOUNTAIN_SERVICE_ZIPS = [
 const MOUNTAIN_ZIP_SET = new Set<string>(MOUNTAIN_SERVICE_ZIPS);
 
 const STREET_SUFFIX =
-  /\b(?:st|street|ave|avenue|rd|road|dr|drive|ln|lane|ct|court|blvd|boulevard|pl|place|hwy|highway|cir|circle|trl|trail|way|pkwy|parkway)\b/i;
+  /\b(?:st|street|ave|avenue|rd|road|dr|drive|ln|lane|ct|court|blvd|boulevard|pl|place|hwy|highway|cir|circle|trl|trail|way|pkwy|parkway)\b\.?/i;
 
 export type ServiceCallPlaceInput = {
   location?: string | null;
@@ -131,9 +133,38 @@ export function citySegmentFromAddress(value: string | null | undefined): string
   if (!text) return '';
   const parts = commaParts(text);
   if (!parts.length) return '';
-  if (parts.length === 1) return looksLikeStreetLine(parts[0]) ? '' : parts[0];
+  if (parts.length === 1) {
+    if (!looksLikeStreetLine(parts[0])) return parts[0];
+    return textAfterStreetSuffix(parts[0]);
+  }
   if (!parts.some((part) => looksLikeStreetLine(part))) return parts.join(', ');
   return parts.filter((part) => !looksLikeStreetLine(part)).join(', ');
+}
+
+/** Text after the last street suffix, or '' when the line has no suffix. */
+export function textAfterStreetSuffix(value: string | null | undefined): string {
+  const text = trimmed(value);
+  if (!text) return '';
+  const pattern = new RegExp(STREET_SUFFIX.source, 'gi');
+  let end = -1;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text))) end = match.index + match[0].length;
+  if (end < 0) return '';
+  return text.slice(end).replace(/^[\s,]+/, '').trim();
+}
+
+/** Trailing 5-digit ZIP. A leading street number is not a ZIP. */
+export function trailingMountainZip(value: string | null | undefined): string | null {
+  const text = trimmed(value);
+  const match = text.match(/(?:^|[\s,])(\d{5})(?:-\d{4})?\s*$/);
+  if (!match || match.index == null) return null;
+  const zip = match[1];
+  const leading = text.match(/^(\d{5})\b/);
+  if (leading && match.index === 0) return null;
+  if (leading && leading[1] === zip && !/(?:^|[\s,])\d{5}(?:-\d{4})?\s*$/.test(text.slice(leading[0].length))) {
+    return null;
+  }
+  return zip;
 }
 
 /** ZIP from an explicit field, including ZIP+4. */
@@ -153,7 +184,7 @@ export function extractZipFromPlacePortion(value: string | null | undefined): st
   if (!parts.length) return null;
   if (parts.length === 1) {
     if (/^\d{5}(?:-\d{4})?$/.test(parts[0])) return parts[0].slice(0, 5);
-    if (looksLikeStreetLine(parts[0])) return null;
+    if (looksLikeStreetLine(parts[0])) return trailingMountainZip(parts[0]);
     return extractMountainZip(parts[0]);
   }
   const placePortion = parts.filter((part) => !looksLikeStreetLine(part)).join(', ');
