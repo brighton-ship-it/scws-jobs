@@ -9,15 +9,15 @@ import { handleSendPayEmail, handleSendPayLink, paymentHostForLog } from '@/lib/
 import { authorizeVapiWebhook } from '@/lib/receptionist/vapi-webhook-auth';
 import { handleCheckSchedule } from '@/lib/receptionist/check-schedule';
 import { handleBookServiceCall } from '@/lib/receptionist/book-service-call';
-import { buildCallEmail, extractCallOutcome } from '@/lib/receptionist/call-email';
+import { bookedAddressIssueNote, buildCallEmail, extractCallOutcome } from '@/lib/receptionist/call-email';
 import { deliverMikeCallEmail } from '@/lib/phone-calls/missed-alert';
 import { diversionNumbers, jobberClientLine, leadSourceLine, resolveLeadSource, vapiAnsweredNumber, type RecordingHint } from '@/lib/receptionist/lead-source';
 import { formatDurationLabel, resolveCallDurationSec } from '@/lib/receptionist/call-duration';
 import { callerUtteranceText, isCallerUrgent } from '@/lib/receptionist/caller-urgency';
 import {
   callerNeedsSpanish,
-  checkServiceAddressConfirmation,
   isSameAsNoWaterEmergency,
+  prepareBookJobAddress,
   spanishSpeechResult,
   spanishToolBlock,
   withEmergencyNote,
@@ -331,6 +331,20 @@ export async function POST(request: NextRequest) {
       console.log('[Receptionist] auto-flag needs-callback', missedService.log);
     }
 
+    const bookedOutcome = extractCallOutcome(rawMessages, {
+      name: customerName,
+      phone,
+      address,
+      city,
+      issue: serviceNeeded,
+    });
+    const addressIssueNote = bookedAddressIssueNote({
+      booked: bookedOutcome.booked,
+      addressVerificationIssue: bookedOutcome.addressVerificationIssue,
+      address: bookedOutcome.address || address,
+      city: bookedOutcome.city || city,
+    });
+
     const updateReceptionistCall = async (patch: Record<string, unknown>, selectRow: boolean) => {
       const run = (body: Record<string, unknown>) => {
         const query = supabase.from('receptionist_calls').update(body as any).eq('id', callRecordId);
@@ -365,10 +379,10 @@ export async function POST(request: NextRequest) {
       status: 'pending',
       priority: isUrgent ? 'urgent' : 'normal',
       called_at: startedAt || new Date().toISOString(),
-      ...((missedService.flag || spanishCaller)
+      ...((missedService.flag || spanishCaller || addressIssueNote)
         ? {
-            notes: [missedService.flag ? missedService.notes : '', spanishCaller ? 'Spanish speaker' : ''].filter(Boolean).join('\n'),
-            needs_callback: true,
+            notes: [addressIssueNote, missedService.flag ? missedService.notes : '', spanishCaller ? 'Spanish speaker' : ''].filter(Boolean).join('\n'),
+            ...(missedService.flag || spanishCaller ? { needs_callback: true } : {}),
           }
         : {}),
     }, true);
@@ -387,6 +401,7 @@ export async function POST(request: NextRequest) {
         ? `📞 Mike: ${summary}` 
         : `📞 Call from ${customerName || formatPhone(phone)} - ${serviceNeeded || 'Phone inquiry'}`;
       const bookingNotes = [
+        addressIssueNote,
         spanishCaller ? 'Spanish speaker' : '',
         missedService.flag ? missedService.bookingNotesPrefix : '',
         notesText,
@@ -710,11 +725,10 @@ async function handleVapiTools(body: any) {
       Object.assign(params, withSpanishSpeakerFlag(params));
     }
     if (BOOK_TOOL_NAMES.has(call.name)) {
-      const address = checkServiceAddressConfirmation(params, consentTurns);
-      if (!address.ok) {
-        console.warn(`[Receptionist] book refused (address)${testCall ? ' (test call)' : ''}`);
-        executed[i] = { id: call.id, body: { result: address.result } };
-        continue;
+      const prepared = prepareBookJobAddress(params, consentTurns);
+      if (prepared.addressVerificationIssue === true) {
+        console.warn(`[Receptionist] address readback not confirmed; booking with an address-issue note${testCall ? ' (test call)' : ''}`);
+        Object.assign(params, prepared);
       }
       const consent = checkBookingConsent(params, consentTurns);
       if (!consent.ok) {
@@ -855,6 +869,7 @@ async function executeTool(name: string, params: any, phone: string, callId: str
           notes: params.notes || params.reason,
           repeatVisit: params.repeatVisit,
           differentProblem: params.differentProblem ?? params.secondJob,
+          addressVerificationIssue: params.addressVerificationIssue,
         },
         {
           // The weekend-emergency flag is folded into the end-of-call email

@@ -238,6 +238,9 @@ test('prompt patch leaves greeting, voice, and routing alone and stays idempoten
   assert.equal(route.includes('MIKE_CALLBACKS_ENABLED'), false);
   assert.equal(route.includes('params.notes = [params.notes, callerText]'), false);
   assert.match(route, /withEmergencyNote/);
+  assert.match(route, /prepareBookJobAddress/);
+  assert.equal(route.includes('book refused (address)'), false);
+  assert.equal(route.includes('addressConfirmationRequired'), false);
   assert.equal(inbound.includes('mike-call-fixes'), false);
   assert.equal(roll.includes('mike-call-fixes'), false);
   assert.equal(inbound.includes('SPANISH_ONLY_LINE'), false);

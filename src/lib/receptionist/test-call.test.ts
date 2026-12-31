@@ -15,6 +15,10 @@ test('side-effect tools are simulated, read-only tools run for real', () => {
   assert.equal(b.result.booked, true);
   assert.equal(b.result.testMode, true);
   assert.equal(b.result.visit.startAt, '2026-10-21T15:00:00.000Z');
+  assert.equal(b.result.addressVerificationIssue, undefined);
+  const flagged = testToolResult('book_job', { startAt: '2026-10-21T15:00:00.000Z', addressVerificationIssue: true }) as any;
+  assert.equal(flagged.result.booked, true);
+  assert.equal(flagged.result.addressVerificationIssue, true);
   assert.equal((testToolResult('createCallback') as any).result.success, true);
   assert.equal((testToolResult('flagEmergency') as any).result.success, true);
   assert.equal((testToolResult('sendPayLink') as any).result.success, false);

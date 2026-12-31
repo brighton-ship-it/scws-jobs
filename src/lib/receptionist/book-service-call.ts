@@ -56,6 +56,11 @@ import {
 } from './tech-assignment.ts';
 import { jobberClientProperties, type JobberProperties } from '../jobber/quotes.ts';
 import { decideBookingArea, type ServiceAreaResult } from './service-area.ts';
+import {
+  addressVerificationNote,
+  notesHaveAddressVerificationIssue,
+  stripLeadingBookingNotePrefixes,
+} from './mike-call-fixes.ts';
 
 const FORBIDDEN_SARAH_JOB = /\b(drill|drilling|pump|quote|estimate|rehab|rehabilitation|crew)\b/i;
 
@@ -79,10 +84,26 @@ export const REPEAT_VISIT_INSTRUCTIONS = 'Do not collect service-call fee until 
 
 /** repeatVisit flag, or notes that already start with "Repeat visit". */
 export function isRepeatVisitRequest(input: { repeatVisit?: unknown; notes?: string | null }): boolean {
-  if (/^repeat visit\b/i.test(String(input.notes || '').trim())) return true;
+  const notes = stripLeadingBookingNotePrefixes(input.notes);
+  if (/^repeat visit\b/i.test(notes)) return true;
   const flag = input.repeatVisit;
   if (flag === true) return true;
   return typeof flag === 'string' && /^(true|yes|1)$/i.test(flag.trim());
+}
+
+export function isAddressVerificationIssue(input: {
+  addressVerificationIssue?: unknown;
+  notes?: string | null;
+}): boolean {
+  if (notesHaveAddressVerificationIssue(input.notes)) return true;
+  const flag = input.addressVerificationIssue;
+  if (flag === true) return true;
+  return typeof flag === 'string' && /^(true|yes|1)$/i.test(flag.trim());
+}
+
+function joinInstructions(parts: Array<string | null | undefined>): string | null {
+  const text = parts.map((part) => String(part || '').trim()).filter(Boolean).join('\n');
+  return text || null;
 }
 
 export function serviceCallJobTitle(repeat: boolean): string {
@@ -109,6 +130,8 @@ export type BookServiceCallInput = WeekendNeedInput & {
   differentProblem?: boolean | string | null;
   /** Recent work. Prefixes the title and zeros the service-call line. No invoice. */
   repeatVisit?: boolean | string | null;
+  /** Transcript did not cleanly confirm the street/city. Book anyway and flag the job. */
+  addressVerificationIssue?: boolean | string | null;
 };
 
 export type BookedVisit = {
@@ -147,6 +170,9 @@ export type BookServiceCallResult = {
   outOfArea?: boolean;
   /** Address-only client match where the caller is not that client. Rendered in the end-of-call email. */
   addressMatchReview?: AddressMatchReview;
+  /** Street/city readback did not match cleanly. Job was still booked. */
+  addressVerificationIssue?: boolean;
+  addressVerificationNote?: string;
 };
 
 export type AddressMatchReview = { clientName: string; callerName: string; callerPhone: string; reason: string };
@@ -900,6 +926,8 @@ export async function bookServiceCall(
     const tech = assignShopTech(location);
 
     const repeatVisit = isRepeatVisitRequest(input);
+    const addressIssue = isAddressVerificationIssue(input);
+    const addressIssueNote = addressIssue ? addressVerificationNote(input.address, input.city) : null;
     const jobTitle = serviceCallJobTitle(repeatVisit) + (differs?.titleSuffix ?? '');
     const area = decideBookingArea({
       address: input.address,
@@ -908,8 +936,12 @@ export async function bookServiceCall(
     });
     // Drive surcharge is the initial service only. Repeat / warranty visits stay at $0.
     const driveLine = !repeatVisit && area.bookable ? area.driveLine : null;
-    const driveInstructions =
-      [differs?.instructions, driveLine ? area.driveInstructions : null].filter(Boolean).join('\n') || null;
+    const visitInstructions = joinInstructions([
+      addressIssueNote,
+      repeatVisit ? REPEAT_VISIT_INSTRUCTIONS : null,
+      differs?.instructions,
+      driveLine ? area.driveInstructions : null,
+    ]);
     const jobData = await jobberGraphql(
       token,
       JOB_CREATE,
@@ -917,11 +949,7 @@ export async function bookServiceCall(
         input: {
           propertyId,
           title: jobTitle,
-          ...(repeatVisit
-            ? { instructions: [REPEAT_VISIT_INSTRUCTIONS, differs?.instructions].filter(Boolean).join('\n') }
-            : driveInstructions
-              ? { instructions: driveInstructions }
-              : {}),
+          ...(visitInstructions ? { instructions: visitInstructions } : {}),
           allowReviewRequest: false,
           lineItems: [
             {
@@ -968,11 +996,7 @@ export async function bookServiceCall(
             visits: [
               {
                 title: jobTitle,
-                ...(repeatVisit
-                  ? { instructions: [REPEAT_VISIT_INSTRUCTIONS, differs?.instructions].filter(Boolean).join('\n') }
-                  : driveInstructions
-                    ? { instructions: driveInstructions }
-                    : {}),
+                ...(visitInstructions ? { instructions: visitInstructions } : {}),
                 schedule: buildScheduledItemAttributes({
                   startAt: chosen.startAt,
                   endAt: chosen.endAt,
@@ -1083,6 +1107,9 @@ export async function bookServiceCall(
       clientId: client.id,
       clientCreated: created,
       ...(differs ? { addressMatchReview: differs.review } : {}),
+      ...(addressIssue
+        ? { addressVerificationIssue: true, addressVerificationNote: addressIssueNote || addressVerificationNote(input.address, input.city) }
+        : {}),
     };
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Unknown error';

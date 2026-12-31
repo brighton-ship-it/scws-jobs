@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCallEmail, extractCallOutcome, jobberJobUrl, shortWindow } from './call-email.ts';
+import { bookedAddressIssueNote, buildCallEmail, extractCallOutcome, jobberJobUrl, shortWindow } from './call-email.ts';
 import { FALLBACK_MARKER, isFallbackCandidate } from './alert-fallback.ts';
 import { resolveOfficeToolBatch, type OfficeRequestDeps } from './office-callback.ts';
 
@@ -49,6 +49,27 @@ describe('one email per call: outcome and subject', () => {
     const mail = buildCallEmail({ outcome });
     assert.match(mail.text, /⚠️ Office review: address matched existing client Sharon Johnson, caller differs\. Booked under Sharon Johnson; caller is Nathan \(951\) 591-3295\. Check the client on this job\./);
     assert.doesNotMatch(buildCallEmail({ outcome: extractCallOutcome(calls([...book])) }).text, /Office review/);
+  });
+
+  it('booked with an address-readback issue renders the office warning', () => {
+    const notes = 'ADDRESS ISSUE: There was a problem verifying the street address on this call (booked as 10183 Hawley Rd, El Cajon). Double-check the address before dispatch. no water';
+    const outcome = extractCallOutcome(calls(['c9', 'book_job', { phone: '+16196547137', callerName: 'Rodney Luzaich', address: '10183 Hawley Rd', city: 'El Cajon', notes }, { ...bookResult, addressVerificationIssue: true }]));
+    assert.equal(outcome.booked, true);
+    assert.equal(outcome.addressVerificationIssue, true);
+    const mail = buildCallEmail({ outcome });
+    assert.match(mail.text, /⚠️ ADDRESS ISSUE: There was a problem verifying the street address/);
+    assert.equal((mail.text.match(/ADDRESS ISSUE:/g) || []).length, 1);
+    assert.match(mail.text, /Issue: no water/);
+    assert.doesNotMatch(buildCallEmail({ outcome: extractCallOutcome(calls([...book])) }).text, /ADDRESS ISSUE/);
+  });
+
+  it('flagged address issue on a failed booking does not create an office DB note', () => {
+    const notes = 'ADDRESS ISSUE: There was a problem verifying the street address on this call. Double-check the address before dispatch. no water';
+    const outcome = extractCallOutcome(calls(['c10', 'book_job', { phone: '+16196547137', callerName: 'Rodney Luzaich', address: '10183 Hawley Rd', city: 'El Cajon', notes, addressVerificationIssue: true }, { booked: false, lookupStatus: 'error' }]));
+    assert.equal(outcome.booked, false);
+    assert.equal(outcome.addressVerificationIssue, undefined);
+    assert.equal(bookedAddressIssueNote(outcome), '');
+    assert.doesNotMatch(buildCallEmail({ outcome }).text, /⚠️ ADDRESS ISSUE/);
   });
 
   it('booked only', () => {

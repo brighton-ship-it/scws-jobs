@@ -28,6 +28,8 @@ export function testToolResult(name: string, params: Record<string, unknown> = {
   if (name === 'flagEmergency') return { result: { success: true, testMode: true, message: EMERGENCY_SPOKEN_MESSAGE } };
   if (BOOK_TOOLS.has(name)) {
     const startAt = typeof params.startAt === 'string' ? params.startAt : typeof params.slotId === 'string' ? params.slotId : '';
+    const addressIssue = params.addressVerificationIssue === true
+      || (typeof params.notes === 'string' && params.notes.includes('ADDRESS ISSUE:'));
     return {
       result: {
         booked: true,
@@ -39,6 +41,7 @@ export function testToolResult(name: string, params: Record<string, unknown> = {
         visit: { startAt },
         message: "You're scheduled for the service call you picked.",
         confirmationRule: 'You may confirm only the slot the caller picked from checkSchedule (same day, window and technician).',
+        ...(addressIssue ? { addressVerificationIssue: true } : {}),
       },
     };
   }
