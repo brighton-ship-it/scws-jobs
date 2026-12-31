@@ -5,11 +5,12 @@
  * lookup, invoice reads plus unsent invoice drafts and tax/Client Hub edits,
  * requests (search, create, assessment schedule), job reads plus one-off
  * create, visit schedule, and close, task list plus task create (dryRun
- * defaults to true; taskEdit and taskDelete are not called), notes, tax
- * rates, and catalog cost reads plus a one-product price/cost/visibility
- * edit. Nothing sends, emails, or texts a client. jobComplete does not
- * exist. Products are not deleted. Per-invoice card / ACH / partial payment
- * toggles are not in Jobber's API.
+ * defaults to true; taskEdit and taskDelete are not called), timesheet
+ * reads, notes, tax rates, and catalog cost reads plus a one-product
+ * price/cost/visibility edit. Nothing sends, emails, or texts a client.
+ * jobComplete does not exist. Products are not deleted. Per-invoice card /
+ * ACH / partial payment toggles are not in Jobber's API. Timesheets are
+ * read-only.
  */
 
 import { mentionsGpFlag } from '../jobber/gross-profit.ts';
@@ -52,6 +53,7 @@ import { createClient, createProperty, listUsers, parseCreateClientArgs, parsePr
 import { editProperty, parseEditPropertyArgs } from '../jobber/mcp-property-edit.ts';
 import { listTasks } from '../jobber/mcp-tasks.ts';
 import { createTask, parseCreateTaskArgs } from '../jobber/mcp-task-create.ts';
+import { listTimesheetEntries } from '../jobber/mcp-timesheets.ts';
 import {
   closeJob,
   createJob,
@@ -89,7 +91,7 @@ import { isQboWriteTool } from '../quickbooks/write-payloads.ts';
 import { callQboWriteTool, QBO_WRITE_MCP_TOOLS } from './qbo-write-tools.ts';
 
 export const JOBBER_MCP_SERVER_NAME = 'scws-jobber';
-export const JOBBER_MCP_SERVER_VERSION = '1.18.0';
+export const JOBBER_MCP_SERVER_VERSION = '1.19.0';
 
 export const FORBIDDEN_JOBBER_MCP_TOOLS = [
   'send_quote',
@@ -142,12 +144,13 @@ export const FORBIDDEN_JOBBER_MCP_TOOLS = [
 
 export const JOBBER_MCP_INSTRUCTIONS = [
   'Shared SCWS Jobber gateway. Quote and invoice creates stay unsent. close_job marks a job closed. cancel_job, cancel_visit, and reschedule_visit are guarded (explicit ids, reason, refuse invoiced/paid/completed unless force, dryRun, audit log). create_client, create_property, edit_property, create_request, create_job, create_visit, create_note, and create_task write records. create_task and edit_property dryRun default to true. edit_property calls propertyEdit for the address only and cannot set a primary property. Nothing emails, texts, or notifies a client.',
-  'Never send, approve, or convert quotes. delete_quote_draft removes an unsent draft only, via quoteDelete or via quoteArchive when quoteDelete is not in the schema, and refuses sent, approved, converted, and archived quotes. Never send or mark an invoice sent. Never call jobComplete (removed). Never collect a payment. Never touch payroll. Never turn on a notify, reminder, or booking-confirmation flag.',
+  'Never send, approve, or convert quotes. delete_quote_draft removes an unsent draft only, via quoteDelete or via quoteArchive when quoteDelete is not in the schema, and refuses sent, approved, converted, and archived quotes. Never send or mark an invoice sent. Never call jobComplete (removed). Never collect a payment. Never write payroll. list_timesheet_entries is a read of Jobber hours only. Never turn on a notify, reminder, or booking-confirmation flag.',
   'create_invoice_draft sets tax as tax.taxRateId (not a top-level InvoiceCreateInput field) plus allowCardPayments, allowAchPayments, and allowPartialPayments. issuedDate is omitted. edit_invoice refuses tax and those payment settings while issuedDate is empty, because that edit has issued drafts. A message-only edit stays a draft. Invoice line items cannot be edited. Never send, mark sent, record, or collect a payment.',
   'Customer-facing title/message must not include GP FLAG math.',
   'create_client refuses when the same email or full name already exists unless force=true. Look up an existing client before creating a draft.',
   'list_users returns team member ids. Pass those ids as assigneeIds. Assessment and visit times are America/Los_Angeles.',
   'list_tasks is read-only. It lists BASIC_TASK items. Open unscheduled tasks come from schedulingAspects UNSCHEDULED with no status. Dated tasks use REMAINING or COMPLETED across several windows under 1.5 years. The response queries array is the count of each scheduledItems call. It does not create, edit, or delete a task. create_task calls taskCreate only. dryRun defaults to true. emailAssignments is forced false. taskEdit and taskDelete are not called.',
+  'list_timesheet_entries is read-only. It queries timeSheetEntries for a date window (startDate/endDate as America/Los_Angeles calendar days, or after/before). Optional userId maps to filter.assignedTo. It pages until the window is done or maxPages, and returns entries plus per-employee totals with a daily breakdown. It does not create, edit, approve, or mark a timesheet paid. A hidden-due-to-permissions error means the Jobber app needs the Timesheets read scope and a re-authorization.',
   'create_job cannot put a datetime on jobCreate. It creates a one-off job with createVisits false, then visitCreate when startAt and endAt are set. Job lines have no productOrServiceId; the catalog id is copied as name and street price.',
   'Use list_tax_rates to pick taxRateId (id, name, label, rate, default). search_products returns catalog street price, not internal cost. get_products returns internalUnitCost, unitPrice (Jobber defaultUnitCost), markup, and visible. edit_product changes only those cost, price, markup, visible, and description fields on one product and returns before and after. dryRun does not write. Products are not deleted.',
   'Quote lines may set optional, recommended, and productOrServiceId. Recommended lines should also be optional.',
@@ -637,6 +640,57 @@ export const JOBBER_MCP_TOOLS: McpToolDefinition[] = [
         maxPages: { type: 'number', description: 'Pages of 50 to scan per call. Default 20, max 40.' },
         status: { type: 'string', description: 'approved (default) or converted. Call once per status.' },
         cursor: { type: 'string', description: 'nextCursor from a previous truncated call to resume the scan.' },
+      },
+    },
+  },
+  {
+    name: 'list_timesheet_entries',
+    description:
+      'List Jobber timesheet entries for a date window and return payroll-prep totals. Read-only. Pass startDate and endDate as America/Los_Angeles calendar days (Saturday through Friday is a pay period; endDate is inclusive) or after and before as ISO timestamps. Optional userId (assignedTo is an alias) is a user id from list_users and is sent as timeSheetEntries filter.assignedTo. Optional isApproved. Pages timeSheetEntries (first default 50, max 100; maxPages default 20, max 40) and returns nextCursor when truncated. Each entry has id, user id and name, start/end, duration minutes and decimal hours from finalDuration, label, note, approved, approvedBy, paid (true when paidBy is set), paidBy, ticking, and linked job number/title. employees is the per-person total hours, entry count, 40-hour regular/overtime review split, and daily hours in America/Los_Angeles. Does not create, edit, approve, or mark timesheets paid. Does not run payroll.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        startDate: {
+          type: 'string',
+          description: 'Inclusive America/Los_Angeles start date, YYYY-MM-DD. Pass with endDate. Example Saturday 2026-12-26.',
+        },
+        endDate: {
+          type: 'string',
+          description: 'Inclusive America/Los_Angeles end date, YYYY-MM-DD. Pass with startDate. Example Friday 2027-01-01.',
+        },
+        after: {
+          type: 'string',
+          description: 'Window start. ISO timestamp, or YYYY-MM-DD as Los Angeles midnight. Use with before when startDate/endDate are omitted.',
+        },
+        before: {
+          type: 'string',
+          description: 'Window end. ISO timestamp exclusive of later starts after local filtering, or YYYY-MM-DD inclusive of that Los Angeles day.',
+        },
+        userId: {
+          type: 'string',
+          description: 'Optional employee user id from list_users. Sent as filter.assignedTo.',
+        },
+        assignedTo: {
+          type: 'string',
+          description: 'Alias of userId. Jobber TimeSheetEntriesFilterAttributes.assignedTo.',
+        },
+        isApproved: {
+          type: 'boolean',
+          description: 'Optional. true returns approved entries only; false returns unapproved entries only.',
+        },
+        first: {
+          type: 'number',
+          description: 'Page size. Default 50, max 100.',
+        },
+        cursor: {
+          type: 'string',
+          description: 'nextCursor from a previous truncated call.',
+        },
+        maxPages: {
+          type: 'number',
+          description: 'Pages to scan in this call. Default 20, max 40.',
+        },
       },
     },
   },
@@ -1449,7 +1503,7 @@ export async function callJobberMcpTool(
   }
   if (isForbiddenJobberMcpTool(name)) {
     return errorResult(
-      'This gateway cannot send, approve, convert, or delete quotes, cannot send or mark invoices sent, cannot email or text a client, and has no payroll tools. jobComplete was removed; use close_job.'
+      'This gateway cannot send, approve, convert, or delete quotes, cannot send or mark invoices sent, cannot email or text a client, and has no payroll write tools. list_timesheet_entries reads hours only. jobComplete was removed; use close_job.'
     );
   }
 
@@ -1767,6 +1821,29 @@ export async function callJobberMcpTool(
         if (!after || !before) return errorResult('after and before (ISO timestamps) are required.');
         const result = await listApprovedQuotes({ after, before, maxPages: optionalNumber(args, 'maxPages'), status: optionalString(args, 'status') === 'converted' ? 'converted' : 'approved', cursor: optionalString(args, 'cursor') || null }, deps);
         return textResult({ after, before, ...result, note: 'Read-only. Approval time is Jobber transitionedAt (time the quote entered its current status).' });
+      }
+      case 'list_timesheet_entries': {
+        const listed = await listTimesheetEntries(
+          {
+            startDate: optionalString(args, 'startDate'),
+            endDate: optionalString(args, 'endDate'),
+            after: optionalString(args, 'after'),
+            before: optionalString(args, 'before'),
+            userId: optionalString(args, 'userId'),
+            assignedTo: optionalString(args, 'assignedTo'),
+            isApproved: optionalBoolean(args, 'isApproved') ?? null,
+            first: optionalNumber(args, 'first'),
+            cursor: optionalString(args, 'cursor'),
+            maxPages: optionalNumber(args, 'maxPages'),
+          },
+          deps
+        );
+        return textResult({
+          ...listed,
+          note: listed.truncated
+            ? 'Read-only. More timesheet entries exist than this response includes. Pass nextCursor as cursor to continue. employees and totals cover only the entries in this response. Duration uses finalDuration (0 while ticking). regularHours/overtimeHours are a 40-hour review split, not a payroll run. Nothing was created, approved, or marked paid.'
+            : 'Read-only. Duration uses finalDuration (0 while ticking). Daily dates are America/Los_Angeles from startAt. regularHours/overtimeHours are a 40-hour review split, not a payroll run. paid is true when Jobber returned paidBy. payable is not on the 2025-01-20 TimeSheetEntry schema. Nothing was created, approved, or marked paid.',
+        });
       }
       case 'list_payment_records': {
         const after = optionalString(args, 'after');
