@@ -87,7 +87,7 @@ describe('JOBBER_MCP_TOOLS', () => {
     assert.ok(names.includes('create_products'));
     assert.ok(names.includes('list_products'));
     assert.equal(names.includes('delete_product'), false);
-    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.18.0');
+    assert.equal(JOBBER_MCP_SERVER_VERSION, '1.19.0');
     for (const qboWrite of [
       'qbo_journal_entry',
       'qbo_deposit',
@@ -124,6 +124,22 @@ describe('JOBBER_MCP_TOOLS', () => {
     assert.match(deleteDraftTool?.description || '', /quoteArchive/);
     assert.ok(names.includes('list_notes'));
     assert.ok(names.includes('list_tasks'));
+    assert.ok(names.includes('list_timesheet_entries'));
+    assert.equal(names.includes('approve_timesheet'), false);
+    assert.equal(names.includes('payroll'), false);
+    const timesheetTool = JOBBER_MCP_TOOLS.find((tool) => tool.name === 'list_timesheet_entries');
+    const timesheetSchema = timesheetTool?.inputSchema as {
+      required?: string[];
+      properties?: Record<string, { type?: string }>;
+    };
+    assert.equal(timesheetSchema?.required, undefined);
+    assert.equal(timesheetSchema?.properties?.startDate?.type, 'string');
+    assert.equal(timesheetSchema?.properties?.endDate?.type, 'string');
+    assert.equal(timesheetSchema?.properties?.userId?.type, 'string');
+    assert.equal(timesheetSchema?.properties?.cursor?.type, 'string');
+    assert.match(timesheetTool?.description || '', /Read-only/);
+    assert.match(timesheetTool?.description || '', /timeSheetEntries/);
+    assert.match(JOBBER_MCP_INSTRUCTIONS, /list_timesheet_entries/);
     assert.ok(JOBBER_MCP_READONLY_TOOLS.includes('list_tasks'));
     const tasksTool = JOBBER_MCP_TOOLS.find((tool) => tool.name === 'list_tasks');
     const tasksSchema = tasksTool?.inputSchema as {
@@ -1712,6 +1728,65 @@ describe('handleJobberMcpRequest auth gate', () => {
       rpc.result.tools.some((tool) => tool.name === 'complete_job' || tool.name === 'update_job' || tool.name === 'send_job'),
       false
     );
+  });
+});
+
+describe('list_timesheet_entries', () => {
+  it('returns entries and employee totals for a Saturday-Friday window', async () => {
+    const fetchImpl = async (_u: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      assert.match(body.query, /timeSheetEntries/);
+      assert.doesNotMatch(body.query, /mutation/);
+      assert.equal(body.variables.filter.startAt.after, '2026-12-26T08:00:00.000Z');
+      assert.equal(body.variables.filter.startAt.before, '2027-01-02T08:00:00.000Z');
+      assert.equal(body.variables.filter.assignedTo, 'user-1');
+      return new Response(
+        JSON.stringify({
+          data: {
+            timeSheetEntries: {
+              nodes: [
+                {
+                  id: 'ts-1',
+                  startAt: '2026-12-26T16:00:00Z',
+                  endAt: '2026-12-27T00:00:00Z',
+                  duration: 28800,
+                  finalDuration: 28800,
+                  ticking: false,
+                  approved: true,
+                  label: 'Job',
+                  note: 'Pump swap',
+                  user: { id: 'user-1', name: { full: 'Brighton Scala' } },
+                  job: { id: 'job-1', jobNumber: 3599, title: 'Well inspection' },
+                  approvedBy: { id: 'user-admin', name: { full: 'Office Admin' } },
+                  paidBy: null,
+                },
+              ],
+              pageInfo: { hasNextPage: false, endCursor: null },
+              totalCount: 1,
+            },
+          },
+        }),
+        { status: 200 }
+      );
+    };
+    const result = await callJobberMcpTool(
+      'list_timesheet_entries',
+      { startDate: '2026-12-26', endDate: '2027-01-01', userId: 'user-1' },
+      { fetchImpl: fetchImpl as typeof fetch, token: 't' }
+    );
+    assert.equal(result.isError, undefined);
+    const payload = JSON.parse(result.content[0].text) as {
+      count: number;
+      entries: Array<{ durationHours: number; job: { jobNumber: number } | null }>;
+      employees: Array<{ totalHours: number; days: Array<{ date: string }> }>;
+      note: string;
+    };
+    assert.equal(payload.count, 1);
+    assert.equal(payload.entries[0]?.durationHours, 8);
+    assert.equal(payload.entries[0]?.job?.jobNumber, 3599);
+    assert.equal(payload.employees[0]?.totalHours, 8);
+    assert.equal(payload.employees[0]?.days[0]?.date, '2026-12-26');
+    assert.match(payload.note, /Read-only/);
   });
 });
 
