@@ -270,8 +270,12 @@ describe('visitsOverlapSlot / slotMatchesRequest', () => {
 
 const BRIAN = { id: 'user-brian', name: { full: 'Brian Eads' }, email: { raw: 'brian@scwellservice.com' } };
 const COWIN = { id: 'user-cowin', name: { full: 'Cowin' }, email: { raw: 'cowin@scwellservice.com' } };
+const DAVID = { id: 'Z2lkOi8vSm9iYmVyL1VzZXIvNDQ1ODAxNQ==', name: { full: 'David Tucker' }, email: { raw: 'david@scwellservice.com' } };
+const MARSHALL = { id: 'Z2lkOi8vSm9iYmVyL1VzZXIvMjkxMTA4Mg==', name: { full: 'Marshall Car' }, email: { raw: 'marshall@scwellservice.com' } };
+const JEREMIAH_PRIMARY = { id: 'Z2lkOi8vSm9iYmVyL1VzZXIvNDQzODgyOQ==', name: { full: 'Jeremiah Biliunas' }, email: { raw: 'jeremiah@scwellservice.com' } };
 const DOUG = { id: 'user-doug', name: { full: 'Doug Pollack' } };
 const TRAVIS = { id: 'user-travis', name: { full: 'Travis C Sego' }, email: { raw: 'travis@scwellservice.com' } };
+const PRIMARY_IDS = [DAVID.id, MARSHALL.id, 'user-cowin', JEREMIAH_PRIMARY.id, 'user-brian'];
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -423,7 +427,7 @@ describe('lookupOpenSlots — Brighton allowlist', () => {
 
     assert.equal(result.lookupStatus, 'ok');
     assert.deepEqual(result.allowlistedTechIds.filter((id) => id === 'user-doug' || id === 'user-cowin'), ['user-cowin']);
-    assert.equal(result.assignedTechName, 'Cowin');
+    assert.equal(result.assignedTechName, 'Cowin or Brian Eads');
     assert.equal(result.openSlots.some((slot) => slot.technicianId === 'user-doug' || /doug/i.test(slot.technician)), false);
     assert.equal(result.openSlots.some((slot) => slot.startAt === friday.startAt && slot.technicianId === 'user-cowin'), false);
     assert.equal(
@@ -465,7 +469,7 @@ describe('lookupOpenSlots — Brighton allowlist', () => {
   });
 
 
-  it('Ramona stays Brian Eads only even when Doug and Cowin are in Jobber', async () => {
+  it('Ramona offers Cowin ahead of Brian when both are free, and never Doug', async () => {
     const result = await lookupOpenSlots(
       { city: 'Ramona' },
       {
@@ -476,12 +480,13 @@ describe('lookupOpenSlots — Brighton allowlist', () => {
     );
 
     assert.ok(result.openSlots.length > 0);
-    assert.equal(result.assignedTechId, 'user-brian');
-    assert.deepEqual(result.allowlistedTechIds, ['user-brian']);
+    assert.equal(result.assignedTechId, 'user-cowin');
+    assert.deepEqual(result.allowlistedTechIds, ['user-cowin', 'user-brian']);
     assert.equal(
-      result.openSlots.every((slot) => slot.technicianId === 'user-brian'),
+      result.openSlots.every((slot) => slot.technicianId === 'user-cowin'),
       true
     );
+    assert.equal(result.openSlots.some((slot) => slot.technicianId === 'user-doug'), false);
   });
 
   it('Borrego Springs: Anza techs booked, Brian open → Brian still bookable', async () => {
@@ -561,12 +566,17 @@ describe('fallback techs', () => {
       { city: 'Ramona' },
       { now: THU_530PM, accessToken: 'test-token', fetchFn: mockUsersAndVisits(ALL) }
     );
-    assert.equal(result.openSlots[0].technicianId, 'user-brian');
-    assert.equal(result.openSlots.some((s) => s.technicianId !== 'user-brian'), false);
+    assert.equal(result.openSlots[0].technicianId, 'user-cowin');
+    assert.equal(result.openSlots.some((s) => ['user-chris', 'user-haze', 'user-sergio'].includes(s.technicianId)), false);
   });
 
-  it('Ramona: Brian booked first two windows, Chris open → Chris offered first, then Brian', async () => {
-    const occupied = [visitFor(windows[0], 'user-brian', 'Brian Eads'), visitFor(windows[1], 'user-brian', 'Brian Eads')];
+  it('Ramona: Cowin and Brian booked first two windows, Chris open → Chris offered first, then Cowin', async () => {
+    const occupied = [
+      visitFor(windows[0], 'user-cowin', 'Cowin'),
+      visitFor(windows[1], 'user-cowin', 'Cowin'),
+      visitFor(windows[0], 'user-brian', 'Brian Eads'),
+      visitFor(windows[1], 'user-brian', 'Brian Eads'),
+    ];
     const result = await lookupOpenSlots(
       { city: 'Ramona' },
       { now: THU_530PM, accessToken: 'test-token', fetchFn: mockUsersAndVisits(ALL, occupied) }
@@ -575,7 +585,7 @@ describe('fallback techs', () => {
     assert.equal(result.openSlots[0].technicianId, 'user-chris');
     assert.equal(result.openSlots[1].startAt, windows[1].startAt);
     assert.equal(result.openSlots[1].technicianId, 'user-chris');
-    assert.equal(result.openSlots[2].technicianId, 'user-brian');
+    assert.equal(result.openSlots[2].technicianId, 'user-cowin');
     assert.ok(result.allowlistedTechIds.includes('user-chris'));
     assert.equal(result.openSlots.some((s) => s.technicianId === 'user-travis'), false);
   });
@@ -591,7 +601,8 @@ describe('fallback techs', () => {
       { city: 'Ramona' },
       { now: THU_530PM, accessToken: 'test-token', fetchFn: mockUsersAndVisits(ALL, occupied) }
     );
-    assert.equal(result.openSlots[0].startAt, windows[1].startAt);
+    assert.equal(result.openSlots[0].startAt, windows[0].startAt);
+    assert.equal(result.openSlots[0].technicianId, 'user-cowin');
   });
 
   it('Anza and Borrego also use fallback when the primary pool has nothing earlier', async () => {
@@ -632,17 +643,17 @@ describe('fallback techs', () => {
       });
     };
     const result = await lookupOpenSlots({ city: 'Ramona' }, { now: THU_530PM, accessToken: 'test-token', fetchFn });
-    assert.equal(result.openSlots.some((s) => s.technicianId !== 'user-brian'), false);
+    assert.equal(result.openSlots.some((s) => !['user-cowin', 'user-brian'].includes(s.technicianId)), false);
     assert.equal(result.allowlistedTechIds.includes('user-chris'), false);
   });
 
-  it('Murrieta goes to the Anza pool (Doug/Cowin), not Brian by default', async () => {
+  it('Murrieta uses the primary pool (Cowin ahead of Brian), never Doug', async () => {
     const result = await lookupOpenSlots(
       { city: 'Murrieta' },
       { now: THU_530PM, accessToken: 'test-token', fetchFn: mockUsersAndVisits(ALL) }
     );
-    assert.ok(['user-doug', 'user-cowin'].includes(result.openSlots[0].technicianId));
-    assert.equal(result.openSlots.some((s) => s.technicianId === 'user-brian'), false);
+    assert.equal(result.openSlots[0].technicianId, 'user-cowin');
+    assert.equal(result.openSlots.some((s) => s.technicianId === 'user-doug'), false);
   });
 
   it('Murrieta: fallback tech working Ramona that day is not sent; one working Temecula is', async () => {
@@ -660,6 +671,7 @@ describe('fallback techs', () => {
     const occupied = [
       allDay('user-doug', 'Doug Pollack'),
       allDay('user-cowin', 'Cowin'),
+      allDay('user-brian', 'Brian Eads'),
       withCity(late, 'user-chris', 'Chris Glass', 'Ramona'),
       withCity(late, 'user-haze', 'Haze Tarbell', 'Ramona'),
       withCity(late, 'user-sergio', 'Sergio Valdovinos Mendez', 'Temecula'),
@@ -674,7 +686,10 @@ describe('fallback techs', () => {
   });
 
   it('home-zone env keeps an idle fallback tech in their own territory', async () => {
-    const occupied = [visitFor(windows[0], 'user-brian', 'Brian Eads')];
+    const occupied = [
+      visitFor(windows[0], 'user-cowin', 'Cowin'),
+      visitFor(windows[0], 'user-brian', 'Brian Eads'),
+    ];
     const result = await lookupOpenSlots(
       { city: 'Ramona' },
       {
@@ -843,6 +858,7 @@ describe('Jeremiah Biliunas weekday and weekend pool', () => {
   const weekendEnv = envOf({ RECEPTIONIST_WEEKEND_TECHS: 'Jeremiah Biliunas' });
   const noWeekendEnv = envOf({ RECEPTIONIST_WEEKEND_TECHS: '' });
   const pool = [BRIAN, COWIN, DOUG, TRAVIS, JEREMIAH];
+  const spokenPool = 'Cowin, Jeremiah Biliunas, or Brian Eads';
 
   function bookedWeekdays(now: Date, id: string, name: string) {
     return computeOpenSlots({
@@ -892,15 +908,15 @@ describe('Jeremiah Biliunas weekday and weekend pool', () => {
       );
     }
     const ramona = await lookup('Ramona', FRI_6PM, weekendEnv);
-    assert.equal(ramona.assignedTechName, 'Brian Eads');
-    assert.equal(ramona.assignedTechId, 'user-brian');
+    assert.equal(ramona.assignedTechName, spokenPool);
+    assert.equal(ramona.assignedTechId, 'user-cowin');
     const anza = await lookup('Anza', FRI_6PM, weekendEnv);
-    assert.equal(anza.assignedTechName, 'Cowin');
+    assert.equal(anza.assignedTechName, spokenPool);
     const desert = await lookup('Borrego Springs', FRI_6PM, weekendEnv);
-    assert.equal(desert.assignedTechName, 'Cowin or Brian Eads');
+    assert.equal(desert.assignedTechName, spokenPool);
   });
 
-  it('Brian without the weekend roster stays weekday-only when Jeremiah cannot cover Sat/Sun', async () => {
+  it('Cowin and Brian without the weekend roster stay weekday-only when Jeremiah cannot cover Sat/Sun', async () => {
     const occupied = [
       {
         startAt: '2026-09-05T15:00:00.000Z',
@@ -919,11 +935,11 @@ describe('Jeremiah Biliunas weekday and weekend pool', () => {
     ];
     const result = await lookup('Ramona', FRI_6PM, weekendEnv, occupied);
     assert.match(result.openSlots[0].date, /Monday/i);
-    assert.ok(result.openSlots.every((slot) => slot.technicianId === 'user-brian'));
+    assert.ok(result.openSlots.every((slot) => slot.technicianId === 'user-cowin'));
     assert.equal(result.openSlots.some((slot) => /saturday|sunday/i.test(slot.date)), false);
   });
 
-  it('Wed–Fri slots assign Jeremiah when the territory primary is booked, with or without the weekend env', async () => {
+  it('Wed–Fri slots assign Jeremiah when Cowin and Brian are booked, with or without the weekend env', async () => {
     const occupied = [
       ...bookedWeekdays(THU_6PM, 'user-brian', 'Brian Eads'),
       ...bookedWeekdays(THU_6PM, 'user-cowin', 'Cowin'),
@@ -939,35 +955,28 @@ describe('Jeremiah Biliunas weekday and weekend pool', () => {
       assert.ok(weekdaysOnly.openSlots.length > 0, city);
       assert.ok(weekdaysOnly.openSlots.every((slot) => slot.technicianId === JEREMIAH.id), city);
       assert.ok(weekdaysOnly.openSlots.some((slot) => /friday/i.test(slot.date)), city);
-      assert.equal(weekdaysOnly.openSlots.some((slot) => /saturday|sunday|monday|tuesday/i.test(slot.date)), false, city);
+      assert.equal(weekdaysOnly.openSlots.some((slot) => /saturday|sunday/i.test(slot.date)), false, city);
     }
   });
 
-  it('Mon/Tue stay with the territory primary even when Jeremiah is free', async () => {
-    for (const [city, techId] of [
-      ['Ramona', 'user-brian'],
-      ['Anza', 'user-cowin'],
-      ['Murrieta', 'user-cowin'],
-    ] as const) {
+  it('Mon/Tue go to Cowin ahead of Jeremiah when both are free', async () => {
+    for (const city of ['Ramona', 'Anza', 'Murrieta', 'Borrego Springs']) {
       const result = await lookup(city, SUN_6PM, weekendEnv);
       assert.ok(result.openSlots.length > 0, city);
       assert.ok(result.openSlots.every((slot) => /monday|tuesday/i.test(slot.date)), city);
-      assert.ok(result.openSlots.every((slot) => slot.technicianId === techId), city);
+      assert.ok(result.openSlots.every((slot) => slot.technicianId === 'user-cowin'), city);
     }
-    const desert = await lookup('Borrego Springs', SUN_6PM, weekendEnv);
-    assert.ok(desert.openSlots.every((slot) => /monday|tuesday/i.test(slot.date)));
-    assert.equal(desert.openSlots.some((slot) => slot.technicianId === JEREMIAH.id), false);
   });
 
-  it('Mon/Tue are not offered to Jeremiah when he is the only tech with a free board', async () => {
+  it('Mon/Tue are offered to Jeremiah when he is the only primary tech with a free board', async () => {
     const occupied = [
       ...bookedWeekdays(SUN_6PM, 'user-brian', 'Brian Eads'),
       ...bookedWeekdays(SUN_6PM, 'user-cowin', 'Cowin'),
     ];
     const result = await lookup('Borrego Springs', SUN_6PM, weekendEnv, occupied);
-    assert.match(result.openSlots[0].date, /Wednesday/i);
+    assert.match(result.openSlots[0].date, /Monday/i);
     assert.equal(result.openSlots[0].technician, 'Jeremiah Biliunas');
-    assert.equal(result.openSlots.some((slot) => /monday|tuesday/i.test(slot.date)), false);
+    assert.ok(result.openSlots.some((slot) => /monday|tuesday/i.test(slot.date)));
     assert.ok(result.allowlistedTechIds.includes(JEREMIAH.id));
   });
 
@@ -980,7 +989,7 @@ describe('Jeremiah Biliunas weekday and weekend pool', () => {
     assert.equal(result.allowlistedTechIds.includes(JEREMIAH.id), false);
     assert.equal(result.openSlots.some((slot) => slot.technicianId === JEREMIAH.id), false);
     assert.match(result.openSlots[0].date, /Monday/i);
-    assert.equal(result.openSlots[0].technicianId, 'user-brian');
+    assert.equal(result.openSlots[0].technicianId, 'user-cowin');
     assert.equal(result.openSlots.some((slot) => /saturday|sunday/i.test(slot.date)), false);
 
     const pinned = envOf({
@@ -992,7 +1001,7 @@ describe('Jeremiah Biliunas weekday and weekend pool', () => {
     assert.match(ok.openSlots[0].date, /Saturday/i);
   });
 
-  it('a booked primary Friday goes to Jeremiah ahead of a fallback tech', async () => {
+  it('a booked Cowin and Brian Friday goes to Jeremiah ahead of a fallback tech', async () => {
     const friday = computeOpenSlots({
       occupied: [],
       now: THU_530PM,
@@ -1005,7 +1014,7 @@ describe('Jeremiah Biliunas weekday and weekend pool', () => {
       'Ramona',
       THU_530PM,
       noWeekendEnv,
-      [visitFor(friday, 'user-brian', 'Brian Eads')],
+      [visitFor(friday, 'user-brian', 'Brian Eads'), visitFor(friday, 'user-cowin', 'Cowin')],
       [...pool, CHRIS, HAZE, SERGIO]
     );
     const atFriday = result.openSlots.find((slot) => slot.startAt === friday.startAt);
@@ -1019,7 +1028,7 @@ describe('Jeremiah Biliunas weekday and weekend pool', () => {
     const users = [BRIAN, COWIN, DOUG, TRAVIS, JEREMIAH, CHRIS];
     const result = await lookup('Coachella', sun215, weekendEnv, [], users);
     assert.equal(result.lookupStatus, 'ok');
-    assert.equal(result.assignedTechName, 'Cowin');
+    assert.equal(result.assignedTechName, spokenPool);
     assert.equal(result.openSlots.some((slot) => /sunday/i.test(slot.date)), false);
     assert.equal(result.openSlots.some((slot) => /4:00 PM/.test(slot.time)), false);
     const monday = result.openSlots.filter((slot) => /monday/i.test(slot.date));
@@ -1053,6 +1062,49 @@ describe('Jeremiah Biliunas weekday and weekend pool', () => {
     assert.match(noWeekend.openSlots[0].date, /Monday/i);
     assert.match(noWeekend.openSlots[0].time, /8:00 AM and 10:00 AM/);
     assert.equal(noWeekend.openSlots[0].technicianId, 'user-cowin');
+  });
+});
+
+describe('David Tucker primary pool', () => {
+  const PRIMARY = [DAVID, MARSHALL, COWIN, JEREMIAH_PRIMARY, BRIAN, DOUG, TRAVIS, CHRIS];
+
+  it('offers David first in every territory, including Desert Hot Springs, and never Doug or Chris', async () => {
+    for (const city of ['Ramona', 'Anza', 'Desert Hot Springs', 'Borrego Springs', 'Murrieta']) {
+      const result = await lookupOpenSlots(
+        { city },
+        { now: THU_530PM, accessToken: 'test-token', fetchFn: mockUsersAndVisits(PRIMARY) }
+      );
+      assert.equal(result.lookupStatus, 'ok', city);
+      assert.ok(result.openSlots.length > 0, city);
+      assert.equal(result.openSlots[0].technician, 'David Tucker', city);
+      assert.equal(result.openSlots[0].technicianId, DAVID.id, city);
+      assert.equal(result.assignedTechId, DAVID.id, city);
+      assert.deepEqual(result.allowlistedTechIds.slice(0, 5), PRIMARY_IDS, city);
+      assert.equal(result.openSlots.some((slot) => slot.technicianId === CHRIS.id), false, city);
+      assert.equal(result.openSlots.some((slot) => /doug|pollack|travis/i.test(slot.technician)), false, city);
+    }
+  });
+
+  it('falls through the primary order before Chris Glass when earlier techs are booked', async () => {
+    const friday = computeOpenSlots({
+      occupied: [],
+      now: THU_530PM,
+      technicianId: DAVID.id,
+      technicianName: 'David Tucker',
+      maxSlots: 1,
+    })[0];
+    const occupied = [
+      visitFor(friday, DAVID.id, 'David Tucker'),
+      visitFor(friday, MARSHALL.id, 'Marshall Car'),
+    ];
+    const result = await lookupOpenSlots(
+      { city: 'Desert Hot Springs' },
+      { now: THU_530PM, accessToken: 'test-token', fetchFn: mockUsersAndVisits(PRIMARY, occupied) }
+    );
+    const atFriday = result.openSlots.find((slot) => slot.startAt === friday.startAt);
+    assert.equal(atFriday?.technician, 'Cowin');
+    assert.equal(atFriday?.technicianId, 'user-cowin');
+    assert.equal(result.openSlots.some((slot) => slot.technicianId === CHRIS.id && slot.startAt === friday.startAt), false);
   });
 });
 

@@ -46,6 +46,26 @@ const TRAVIS = {
   name: { full: 'Travis C Sego' },
   email: { raw: 'travis@scwellservice.com' },
 };
+const DAVID = {
+  id: 'Z2lkOi8vSm9iYmVyL1VzZXIvNDQ1ODAxNQ==',
+  name: { full: 'David Tucker' },
+  email: { raw: 'david@scwellservice.com' },
+};
+const MARSHALL = {
+  id: 'Z2lkOi8vSm9iYmVyL1VzZXIvMjkxMTA4Mg==',
+  name: { full: 'Marshall Car' },
+  email: { raw: 'marshall@scwellservice.com' },
+};
+const JEREMIAH = {
+  id: 'Z2lkOi8vSm9iYmVyL1VzZXIvNDQzODgyOQ==',
+  name: { full: 'Jeremiah Biliunas' },
+  email: { raw: 'jeremiah@scwellservice.com' },
+};
+const CHRIS = {
+  id: 'user-chris',
+  name: { full: 'Chris Glass' },
+  email: { raw: 'christopher@scwellservice.com' },
+};
 
 type GraphqlBody = {
   query?: string;
@@ -90,7 +110,7 @@ function mockJobber(options: {
     const query = body.query || '';
 
     if (query.includes('ShopUsers')) {
-      return jsonResponse({ data: { users: { nodes: options.users || [BRIAN, COWIN, DOUG] } } });
+      return jsonResponse({ data: { users: { nodes: options.users || [BRIAN] } } });
     }
 
     if (query.includes('OccupiedVisits')) {
@@ -449,7 +469,7 @@ describe('handleBookServiceCall', () => {
     assert.deepEqual(result.visit?.technicians, ['Brian Eads']);
   });
 
-  it('books Saturday for Jeremiah and keeps a free Monday on Brian', async () => {
+  it('books Saturday for Jeremiah and keeps a free Monday on Cowin ahead of Brian', async () => {
     const jeremiah = {
       id: 'Z2lkOi8vSm9iYmVyL1VzZXIvNDQzODgyOQ==',
       name: { full: 'Jeremiah Biliunas' },
@@ -510,17 +530,17 @@ describe('handleBookServiceCall', () => {
       ?.visits?.[0]?.schedule;
     assert.deepEqual(saturdaySchedule?.teamMemberIdsToAssign, [jeremiah.id]);
 
-    const monday = await book(mondayStart, { id: 'user-brian', name: 'Brian Eads' });
+    const monday = await book(mondayStart, { id: 'user-cowin', name: 'Cowin' });
     assert.equal(monday.result.booked, true, monday.result.message);
     assert.match(monday.result.visit?.date || '', /Monday/i);
-    assert.deepEqual(monday.result.visit?.technicians, ['Brian Eads']);
+    assert.deepEqual(monday.result.visit?.technicians, ['Cowin']);
     const mondayVisit = monday.bodies.find((body) => (body.query || '').includes('VisitCreate'));
     const mondaySchedule = (mondayVisit?.variables?.input as { visits?: Array<{ schedule?: { teamMemberIdsToAssign?: string[] } }> })
       ?.visits?.[0]?.schedule;
-    assert.deepEqual(mondaySchedule?.teamMemberIdsToAssign, ['user-brian']);
+    assert.deepEqual(mondaySchedule?.teamMemberIdsToAssign, ['user-cowin']);
   });
 
-  it('books a Wednesday for Jeremiah when Brian is already on that window', async () => {
+  it('books a Wednesday for Jeremiah when Cowin and Brian are already on that window', async () => {
     const jeremiah = {
       id: 'Z2lkOi8vSm9iYmVyL1VzZXIvNDQzODgyOQ==',
       name: { full: 'Jeremiah Biliunas' },
@@ -536,6 +556,11 @@ describe('handleBookServiceCall', () => {
           startAt: wednesday,
           endAt: '2026-09-09T17:00:00.000Z',
           assignedUsers: { nodes: [{ id: 'user-brian', name: { full: 'Brian Eads' } }] },
+        },
+        {
+          startAt: wednesday,
+          endAt: '2026-09-09T17:00:00.000Z',
+          assignedUsers: { nodes: [{ id: 'user-cowin', name: { full: 'Cowin' } }] },
         },
       ],
       createdJob: {
@@ -642,6 +667,80 @@ describe('handleBookServiceCall', () => {
     }
   });
 
+  it('books David Tucker for a Ramona call when the primary pool is free', async () => {
+    const slot = firstOpenSlot(THU_530PM, DAVID.id, 'David Tucker');
+    const { result } = await handleBookServiceCall(
+      {
+        phone: '7605550100',
+        name: 'Pat Wells',
+        address: '100 Well Rd',
+        city: 'Ramona',
+        startAt: slot.startAt,
+      },
+      {
+        now: THU_530PM,
+        accessToken: 'test-token',
+        fetchFn: mockJobber({
+          users: [DAVID, MARSHALL, COWIN, JEREMIAH, BRIAN, DOUG, CHRIS],
+          createdJob: {
+            id: 'job-david-ramona',
+            title: SERVICE_CALL_TITLE,
+            visits: {
+              nodes: [
+                {
+                  id: 'visit-david-ramona',
+                  startAt: slot.startAt,
+                  endAt: slot.endAt,
+                  assignedUsers: { nodes: [{ id: DAVID.id, name: { full: 'David Tucker' } }] },
+                },
+              ],
+            },
+          },
+        }),
+      }
+    );
+    assert.equal(result.booked, true, result.message);
+    assert.deepEqual(result.visit?.technicians, ['David Tucker']);
+    assert.equal(result.assignedTechName, 'David Tucker');
+  });
+
+  it('books David Tucker for Desert Hot Springs instead of Chris Glass when David is free', async () => {
+    const slot = firstOpenSlot(THU_530PM, DAVID.id, 'David Tucker');
+    const { result } = await handleBookServiceCall(
+      {
+        phone: '7605550199',
+        name: 'Desert Caller',
+        address: '12 Palm Dr',
+        city: 'Desert Hot Springs',
+        startAt: slot.startAt,
+      },
+      {
+        now: THU_530PM,
+        accessToken: 'test-token',
+        fetchFn: mockJobber({
+          users: [DAVID, MARSHALL, COWIN, JEREMIAH, BRIAN, CHRIS, DOUG],
+          createdJob: {
+            id: 'job-david-dhs',
+            title: SERVICE_CALL_TITLE,
+            visits: {
+              nodes: [
+                {
+                  id: 'visit-david-dhs',
+                  startAt: slot.startAt,
+                  endAt: slot.endAt,
+                  assignedUsers: { nodes: [{ id: DAVID.id, name: { full: 'David Tucker' } }] },
+                },
+              ],
+            },
+          },
+        }),
+      }
+    );
+    assert.equal(result.booked, true, result.message);
+    assert.deepEqual(result.visit?.technicians, ['David Tucker']);
+    assert.notEqual(result.visit?.technicians?.[0], 'Chris Glass');
+  });
+
   it('creates an Anza Service Call visit assigned to Cowin when Doug is booked', async () => {
     const slot = firstOpenSlot(THU_530PM, 'user-cowin', 'Cowin');
     const { result } = await handleBookServiceCall(
@@ -657,6 +756,7 @@ describe('handleBookServiceCall', () => {
         now: THU_530PM,
         accessToken: 'test-token',
         fetchFn: mockJobber({
+          users: [BRIAN, COWIN, DOUG],
           occupied: [
             {
               startAt: slot.startAt,
@@ -1065,6 +1165,28 @@ describe('checkSchedule booking attach — confirm-lock still holds', () => {
     assert.equal(result.mayBook, false);
     assert.deepEqual(result.openSlots || [], []);
     assert.match(result.message, /office/i);
+  });
+
+  it('checkSchedule offers David Tucker for Ramona and Desert Hot Springs when he is in Jobber', async () => {
+    for (const city of ['Ramona', 'Desert Hot Springs']) {
+      const { result } = await handleCheckSchedule(
+        { phone: '9499039486', city, intent: 'book' },
+        {
+          now: THU_530PM,
+          accessToken: 'test-token',
+          fetchFn: mockJobber({
+            users: [DAVID, MARSHALL, COWIN, JEREMIAH, BRIAN, CHRIS, DOUG],
+            clients: [guyClient],
+          }),
+        }
+      );
+      assert.equal(result.mayBook, true, city);
+      assert.ok((result.openSlots || []).length > 0, city);
+      assert.equal(result.openSlots?.[0]?.technician, 'David Tucker', city);
+      assert.equal(result.openSlots?.[0]?.technicianId, DAVID.id, city);
+      assert.equal((result.openSlots || []).some((slot) => slot.technician === 'Chris Glass'), false, city);
+      assert.equal((result.openSlots || []).some((slot) => /doug|pollack/i.test(slot.technician)), false, city);
+    }
   });
 
   it('returns no bookable slots when Jobber only has Travis (or other non-service techs)', async () => {
@@ -1506,7 +1628,7 @@ describe('shop closed dates (RECEPTIONIST_CLOSED_DATES, Thanksgiving 2026)', () 
               id: 'visit-1',
               startAt,
               endAt: new Date(new Date(startAt).getTime() + 2 * 3_600_000).toISOString(),
-              assignedUsers: { nodes: [{ id: 'user-brian', name: { full: 'Brian Eads' } }] },
+              assignedUsers: { nodes: [{ id: 'user-cowin', name: { full: 'Cowin' } }] },
             },
           ],
         },

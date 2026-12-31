@@ -20,11 +20,13 @@ const team = [
   { email: 'brian@scwellservice.com', name: 'Brian Eads', role: 'field', phone: '(760) 440-8520' },
   { email: 'christopher@scwellservice.com', name: 'Chris Glass', role: 'field', phone: '(760) 440-8520' },
   { email: 'cowin@scwellservice.com', name: 'Cowin', role: 'field', phone: '(760) 440-8520' },
+  { email: 'david@scwellservice.com', name: 'David Tucker', role: 'field', phone: '(760) 440-8520' },
   { email: 'dakota@scwellservice.com', name: 'Dakota Cole', role: 'field', phone: '(760) 440-8520' },
   { email: 'damian@scwellservice.com', name: 'Damian Famania', role: 'field', phone: '(760) 440-8520' },
   { email: 'dylan@scwellservice.com', name: 'Dylan J Rabas', role: 'field', phone: '(760) 440-8520' },
   { email: 'hazemtarbell@gmail.com', name: 'Haze Tarbell', role: 'field', phone: '(760) 440-8520' },
   { email: 'jeff@scwellservice.com', name: 'Jeff Gezewski', role: 'field', phone: '(760) 440-8520' },
+  { email: 'jeremiah@scwellservice.com', name: 'Jeremiah Biliunas', role: 'field', phone: '(760) 440-8520' },
   { email: 'marshall@scwellservice.com', name: 'Marshall Car', role: 'field', phone: '(760) 440-8520' },
   { email: 'sergio@scwellservice.com', name: 'Sergio Valdovinos Mendez', role: 'field', phone: '(760) 440-8520' },
 ];
