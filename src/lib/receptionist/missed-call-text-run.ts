@@ -34,6 +34,11 @@ import {
   type TwilioLeg,
 } from './missed-call-text.ts';
 import { runTextAgent, type ChatModel, type TextAgentTools, type ThreadMessage } from './text-agent.ts';
+import {
+  NAME_LOOKUP_WINDOW_MS,
+  receptionistPhoneForms,
+  usableCallerName,
+} from './cutoff-sms.ts';
 
 export class TextNotAllowedError extends Error {
   constructor(to: string) {
@@ -158,6 +163,70 @@ export async function sendOfficeText(body: string, env: NodeJS.ProcessEnv, fetch
 
 const ROW_COLUMNS = 'id, missed_call_key, caller_phone, outcome, sent_at, thread_status, thread, customer_name, last_inbound_at';
 
+export const MIKE_CALL_SELECT = 'vapi_call_id, phone, customer_name, summary, transcript, duration_sec, called_at, ended_reason, call_outcome';
+export const MIKE_CALL_SELECT_LEGACY = 'vapi_call_id, phone, customer_name, summary, transcript, duration_sec, called_at';
+
+/** Read Mike calls, falling back when ended_reason / call_outcome are not migrated yet. */
+export async function readReceptionistCallsForText(
+  db: any,
+  since: string,
+): Promise<{ rows: any[]; error: string | null; usedLegacy: boolean }> {
+  try {
+    const first = await db.from('receptionist_calls').select(MIKE_CALL_SELECT).gte('called_at', since).limit(500);
+    if (!first.error) return { rows: first.data ?? [], error: null, usedLegacy: false };
+    if (!/ended_reason|call_outcome/i.test(first.error.message || '')) {
+      return { rows: [], error: first.error.message, usedLegacy: false };
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : 'error';
+    if (!/ended_reason|call_outcome/i.test(msg)) return { rows: [], error: msg, usedLegacy: false };
+  }
+  try {
+    const legacy = await db.from('receptionist_calls').select(MIKE_CALL_SELECT_LEGACY).gte('called_at', since).limit(500);
+    if (legacy.error) return { rows: [], error: legacy.error.message, usedLegacy: true };
+    return { rows: legacy.data ?? [], error: null, usedLegacy: true };
+  } catch (e) {
+    return { rows: [], error: e instanceof Error ? e.message : 'error', usedLegacy: true };
+  }
+}
+
+/** Inbound customer texts. A message with no timestamp uses the conversation updated_at. */
+export function inboundSmsFromConversations(
+  rows: Array<{ phone_number?: string | null; messages?: unknown; updated_at?: string | null }>,
+): Array<{ phone: string | null; at: string }> {
+  const inboundSms: Array<{ phone: string | null; at: string }> = [];
+  for (const row of rows) {
+    const messages = Array.isArray(row.messages) ? row.messages : [];
+    for (const message of messages) {
+      if (!message || typeof message !== 'object') continue;
+      const item = message as { role?: string; timestamp?: string; at?: string };
+      if (item.role && item.role !== 'user') continue;
+      const at = typeof item.timestamp === 'string' && item.timestamp
+        ? item.timestamp
+        : typeof item.at === 'string' && item.at
+          ? item.at
+          : row.updated_at;
+      if (!at) continue;
+      inboundSms.push({ phone: row.phone_number ?? null, at });
+    }
+  }
+  return inboundSms;
+}
+
+/** Latest usable caller name from a recent Mike call, matching 10-digit and 1/+1 forms. */
+export async function lookupKnownCallerName(db: any, phone: string, now: Date): Promise<string | null> {
+  const forms = receptionistPhoneForms(phone);
+  if (!forms.length) return null;
+  const since = new Date(now.getTime() - NAME_LOOKUP_WINDOW_MS).toISOString();
+  const calls = await db.from('receptionist_calls')
+    .select('customer_name, called_at, phone')
+    .in('phone', forms)
+    .gte('called_at', since)
+    .order('called_at', { ascending: false })
+    .limit(1);
+  return usableCallerName(calls?.data?.[0]?.customer_name);
+}
+
 export async function loadTextSnapshot(db: any, env: NodeJS.ProcessEnv, now: Date, fetchImpl: typeof fetch = fetch): Promise<{ calls: TextCandidate[]; ctx: TextContext; notes: string[] }> {
   const config = textConfig(env);
   const base = await loadCallbackSnapshot(db, env, now);
@@ -186,8 +255,13 @@ export async function loadTextSnapshot(db: any, env: NodeJS.ProcessEnv, now: Dat
       return [] as any[];
     }
   };
-  const [mike, office, texts, inboundLines, jobs, jobberRequests, twilio] = await Promise.all([
-    read('mike calls', db.from('receptionist_calls').select('vapi_call_id, phone, customer_name, summary, transcript, duration_sec, called_at').gte('called_at', since).limit(500)),
+  const readMike = async () => {
+    const result = await readReceptionistCallsForText(db, since);
+    if (result.error) notes.push(`mike calls: ${result.error}`);
+    return result.rows;
+  };
+  const [mike, office, texts, inboundLines, jobs, jobberRequests, twilio, smsRows] = await Promise.all([
+    readMike(),
     read('office requests', db.from('booking_requests').select('vapi_call_id, phone, service_type, created_at').gte('created_at', sinceWide).limit(1000)),
     read('texts', db.from('missed_call_texts').select('missed_call_key, caller_phone, outcome, sent_at').gte('missed_at', new Date(now.getTime() - 3 * 86400_000).toISOString()).limit(2000)),
     // Mike rows have no called number. Match the inbound recording so a hang-up on Main
@@ -196,6 +270,7 @@ export async function loadTextSnapshot(db: any, env: NodeJS.ProcessEnv, now: Dat
     read('jobber jobs', db.from('jobber_jobs').select('id, client_id, created_at').gte('created_at', sinceWide).limit(2000)),
     readRequests(),
     fetchTwilioCallLegs(since, env, fetchImpl),
+    read('sms conversations', db.from('sms_conversations').select('phone_number, messages, updated_at').gte('updated_at', sinceWide).limit(2000)),
   ]);
   if (twilio.note) notes.push(twilio.note);
 
@@ -258,6 +333,10 @@ export async function loadTextSnapshot(db: any, env: NodeJS.ProcessEnv, now: Dat
       summary,
       spam: f.spam,
       vendor: f.vendor,
+      endedReason: mikeRow?.ended_reason ?? null,
+      callOutcome: mikeRow?.call_outcome ?? null,
+      durationSec: mikeRow?.duration_sec ?? null,
+      transcript: mikeRow?.transcript ?? null,
     }];
   });
   const covered = (call: { phone: string | null; at: string }) => shopAnswered.some((row) => sameTextEpisode(call, row))
@@ -282,8 +361,13 @@ export async function loadTextSnapshot(db: any, env: NodeJS.ProcessEnv, now: Dat
       summary: r.summary ?? null,
       spam: f.spam,
       vendor: f.vendor,
+      endedReason: r.ended_reason ?? null,
+      callOutcome: r.call_outcome ?? null,
+      durationSec: r.duration_sec ?? null,
+      transcript: r.transcript ?? null,
     });
   }
+  const inboundSms = inboundSmsFromConversations(smsRows);
   const ctx: TextContext = {
     laterInbound: base.ctx.laterInbound.concat(mike.map((r) => ({ phone: r.phone, at: r.called_at }))),
     voiceAttempts: base.ctx.voiceAttempts,
@@ -296,13 +380,14 @@ export async function loadTextSnapshot(db: any, env: NodeJS.ProcessEnv, now: Dat
     texts: texts.map((t) => ({ key: t.missed_call_key, phone: t.caller_phone, outcome: t.outcome, sentAt: t.sent_at })),
     staffPhones: staffPhoneSet(env),
     bookings,
+    inboundSms,
   };
   return { calls: newestPerPhone(kept), ctx, notes };
 }
 
 /** A failed exclusion read must not text anyone. Open invoices, holds, and active jobs are not exclusions. */
 export function textPassBlocked(notes: string[]): string | null {
-  return notes.find((n) => /^(mike calls|office requests|texts|opt-outs|jobber jobs|jobber clients|jobber requests):/.test(n)) ?? null;
+  return notes.find((n) => /^(mike calls|office requests|texts|opt-outs|jobber jobs|jobber clients|jobber requests|sms conversations):/.test(n)) ?? null;
 }
 
 export async function runMissedCallTextPass(db: any, env: NodeJS.ProcessEnv, now: Date, fetchImpl: typeof fetch = fetch): Promise<TextRunSummary> {
@@ -455,7 +540,13 @@ export async function handleTextReply(input: {
 
   const model = input.model === undefined ? openAiChatModel(input.env) : input.model;
   if (!model) return { handled: false, reason: 'no_model' };
-  const result = await runTextAgent({ phone: `+1${digits10(input.from)}`, inbound: input.body, thread, now: input.now, model, tools: input.tools });
+  let knownName = usableCallerName(row.customer_name);
+  if (!knownName) {
+    try {
+      knownName = await lookupKnownCallerName(input.db, input.from, input.now);
+    } catch { /* name stays unknown; the texter can still be asked */ }
+  }
+  const result = await runTextAgent({ phone: `+1${digits10(input.from)}`, inbound: input.body, thread, now: input.now, model, tools: input.tools, knownName });
   let sentSid: string | null = null;
   try {
     sentSid = (await sendTextMessage({ to: `+1${digits10(input.from)}`, body: result.reply }, input.env)).sid;

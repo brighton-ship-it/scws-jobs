@@ -1,5 +1,9 @@
 # Supabase migrations
 
+## `20261229_receptionist_calls_cutoff.sql`
+
+Adds `receptionist_calls.ended_reason` and `call_outcome`. The receptionist webhook stores Vapi `endedReason` and Mike's booked/callback/emergency/none outcome. The missed-call text cron uses them to skip "Looks like we got cut off" after a normal ending. Until this is applied, the webhook retries without those columns, and the cron falls back to `booking_requests`, duration, and transcript. Apply it in the SQL Editor. Deploy does not run it.
+
 ## `20261124_qbo_write_audit_tax_code_changed.sql`
 
 Adds `tax_code_changed` to the `qbo_write_audit_status_check` constraint (all earlier values kept). `qbo_invoice` and `qbo_revert_batch` write that status when an invoice write posts but the saved tax code, county rate (4 San Diego / 25 Riverside) or NetAmountTaxable is not what was asked. Until this is applied, that row insert fails the constraint: the tool still returns ok:false with status `tax_code_changed` and "the audit log failed", and the pending row stays pending. Apply it in the SQL Editor after `20261124_qbo_write_audit_unknown.sql`. The rollback is in the file header.

@@ -12,11 +12,11 @@ export const EQUIPMENT_SALE_PRICE_HEADING = '## Equipment sale price (HARD RULE)
 export const MIKE_EQUIPMENT_SALE_PRICE = `## Equipment sale price (HARD RULE)
 This overrides PRICE FIRST, DIAGNOSTIC VISIT PITCH, PRICE OBJECTION, the "no ballpark" list, and the "never invent prices" line when the caller wants to buy equipment.
 
-When a caller asks the price of a pump, booster, tank, motor, filter, control, or other equipment they want to buy (direct sale, pickup, or shipping), give an equipment-only ballpark in that same turn. Do not require a service call first. Do not open with the two hundred dollar visit. Do not say you cannot give a number and then pitch a diagnostic.
+When a caller asks the price of a pump, booster, tank, motor, filter, control, or other equipment they want to buy (direct sale, pickup, or shipping), first ask horsepower (HP) and phase (single-phase or three-phase) if they have not already said both. Do not give any ballpark price until HP and phase are known. After HP and phase are known, give an equipment-only ballpark in that same turn. Do not require a service call first. Do not open with the two hundred dollar visit. Do not say you cannot give a number and then pitch a diagnostic.
 
 - Say it is the equipment only, for pickup or shipping, not installed.
 - Use a catalog street price or a known range already in this prompt or in a tool result. If getServiceInfo only says a technician will call back, ignore that and still give the equipment ballpark you have. Do not invent a precise model price you do not have.
-- One known catalog street price, not a price for every unit: a half-horsepower single-phase Goulds J5S booster is about thirteen hundred twenty-nine dollars street. Use that when they ask for that model, or for a half-horse booster and they do not name a different model. Do not use thirteen twenty-nine for a different horsepower, a different brand, a tank, or any other piece of equipment.
+- One known catalog street price, not a price for every unit: a half-horsepower single-phase Goulds J5S booster is about thirteen hundred twenty-nine dollars street. Use that only after they asked for that model, or for a half-horse single-phase booster. Do not use thirteen twenty-nine for a different horsepower, three-phase, a different brand, a tank, or any other piece of equipment. If they asked about a 1.5–2 HP booster, do not quote the half-horse J5S.
 - If the exact model is not one you know, give an honest ballpark range for that kind of equipment when you have one, and say the office can confirm the exact price. If you have no range, say you don't have that exact model in front of you and the office will confirm the price. Still do not make them book a service call to hear a number.
 - The ranges under The $200 service call (pump repair, pump replacement, pressure tank, water testing, well rehabilitation, new well) are installed or service ranges. Do not quote those as the price of a unit they want to buy.
 - Offer a paid visit only if they want someone on site to diagnose a problem, help size the equipment, or install it. Then say the standing rates: a one-man service call is two hundred dollars for the first hour, then two hundred an hour; a two-man crew is three hundred an hour. Do not offer that visit before they ask for diagnosis, sizing, or install.
@@ -71,6 +71,18 @@ const REPLACEMENTS: ReadonlyArray<readonly [string, string]> = [
   ],
 ];
 
+const PRIOR_SAME_TURN =
+  'When a caller asks the price of a pump, booster, tank, motor, filter, control, or other equipment they want to buy (direct sale, pickup, or shipping), give an equipment-only ballpark in that same turn. Do not require a service call first. Do not open with the two hundred dollar visit. Do not say you cannot give a number and then pitch a diagnostic.';
+
+const NEXT_SAME_TURN =
+  'When a caller asks the price of a pump, booster, tank, motor, filter, control, or other equipment they want to buy (direct sale, pickup, or shipping), first ask horsepower (HP) and phase (single-phase or three-phase) if they have not already said both. Do not give any ballpark price until HP and phase are known. After HP and phase are known, give an equipment-only ballpark in that same turn. Do not require a service call first. Do not open with the two hundred dollar visit. Do not say you cannot give a number and then pitch a diagnostic.';
+
+const PRIOR_J5S =
+  'One known catalog street price, not a price for every unit: a half-horsepower single-phase Goulds J5S booster is about thirteen hundred twenty-nine dollars street. Use that when they ask for that model, or for a half-horse booster and they do not name a different model. Do not use thirteen twenty-nine for a different horsepower, a different brand, a tank, or any other piece of equipment.';
+
+const NEXT_J5S =
+  'One known catalog street price, not a price for every unit: a half-horsepower single-phase Goulds J5S booster is about thirteen hundred twenty-nine dollars street. Use that only after they asked for that model, or for a half-horse single-phase booster. Do not use thirteen twenty-nine for a different horsepower, three-phase, a different brand, a tank, or any other piece of equipment. If they asked about a 1.5–2 HP booster, do not quote the half-horse J5S.';
+
 export function applyEquipmentSalePriceRule(prompt: string): string {
   let next = prompt;
   for (const [from, to] of REPLACEMENTS) {
@@ -80,11 +92,18 @@ export function applyEquipmentSalePriceRule(prompt: string): string {
       throw new Error(`Mike prompt is missing a pricing line this rule has to change: ${from.slice(0, 90)}`);
     }
   }
+  if (next.includes(PRIOR_SAME_TURN)) next = next.replace(PRIOR_SAME_TURN, NEXT_SAME_TURN);
+  if (next.includes(PRIOR_J5S)) next = next.replace(PRIOR_J5S, NEXT_J5S);
   if (!next.includes(EQUIPMENT_SALE_PRICE_HEADING)) {
     if (!next.includes(INSERT_BEFORE)) {
       throw new Error('Mike prompt is missing the NEVER GO SILENT anchor');
     }
     next = next.replace(INSERT_BEFORE, `${MIKE_EQUIPMENT_SALE_PRICE}\n\n${INSERT_BEFORE}`);
+  } else if (!next.includes('first ask horsepower (HP) and phase')) {
+    const start = next.indexOf(EQUIPMENT_SALE_PRICE_HEADING);
+    const after = next.indexOf('\n## ', start + EQUIPMENT_SALE_PRICE_HEADING.length);
+    const end = after === -1 ? next.length : after;
+    next = `${next.slice(0, start)}${MIKE_EQUIPMENT_SALE_PRICE}${next.slice(end)}`;
   }
   return next;
 }

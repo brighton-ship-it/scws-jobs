@@ -65,7 +65,7 @@ function wellCertToolResult(): Record<string, unknown> {
   };
 }
 
-export function textAgentSystemPrompt(now: Date, phone: string): string {
+export function textAgentSystemPrompt(now: Date, phone: string, knownName?: string | null): string {
   const when = new Intl.DateTimeFormat('en-US', {
     timeZone: 'America/Los_Angeles', weekday: 'long', month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit',
   }).format(now);
@@ -76,7 +76,8 @@ Your job by text: find out what's going on, and get them booked for a two hundre
 Rules:
 - Texts are short: 1 to 2 sentences, under 300 characters, no lists, no emojis, no links.
 - First tool call is lookup_customer with their number. If found, use their name and address on file (confirm it once). If not found, don't say so; just ask.
-- Ask one thing at a time: the problem, then name, then street address and town of the well.
+- If you already know their name from the Mike call or the customer record, use it and do not ask for their name again.${knownName ? ` Their name is ${knownName}.` : ''}
+- Ask one thing at a time: the problem, then name only if you do not already know it, then street address and town of the well.
 - For a service problem (no water, pump not working, low pressure, leak, tank, cycling) in the service area: call check_service_area with the town, then check_schedule. Offer the earliest listed slot (or two). Say "That's a $200 service call, which covers the first hour." If check_service_area includes a drive surcharge, still book and say the first visit adds that charge ($100 per hour of drive past 1 hour from the nearer shop). Wait for a clear yes before book_job, and pass that slot's startAt exactly.
 - Never offer or book a slot that starts at 4:00 PM Pacific or later, or that runs past 4:00 PM. There is no 4:00–6:00 PM window. If they ask for 4:00, 5:00, or 6:00 PM, say we don't book after 4:00 PM and offer the latest listed window that ends by 4:00 PM, or the next morning.
 - ${WELL_CERT_RULE.replace(/^## .+\n/, '')}
@@ -152,13 +153,14 @@ export async function runTextAgent(input: {
   now: Date;
   model: ChatModel;
   tools: TextAgentTools;
+  knownName?: string | null;
 }): Promise<AgentResult> {
   const nowIso = input.now.toISOString();
   const thread: ThreadMessage[] = [...input.thread, { role: 'user', content: input.inbound.slice(0, 1000), at: nowIso }];
   let booked = alreadyBooked(thread);
   let handedOff = false;
   let urgent = false;
-  const messages: any[] = [{ role: 'system', content: textAgentSystemPrompt(input.now, input.phone) }];
+  const messages: any[] = [{ role: 'system', content: textAgentSystemPrompt(input.now, input.phone, input.knownName) }];
   for (const m of thread.slice(-30)) {
     if (m.role === 'tool') messages.push({ role: 'system', content: `Earlier ${m.name} result: ${m.content.slice(0, 1500)}` });
     else messages.push({ role: m.role, content: m.content });

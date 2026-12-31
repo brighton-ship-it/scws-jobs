@@ -1,8 +1,10 @@
 /**
  * Missed-call / hang-up text follow-up (CHIIRP-style), pure rules only.
  *
- * One text from SCWS to every inbound caller who did not end up with a real booking,
- * whether or not they reached Mike. A callback or emergency row is not a booking.
+ * Ring hang-ups and voicemail still get one missed-call text. A Mike call gets the
+ * "Looks like we got cut off" text only for a genuine mid-call drop or abandon.
+ * A normal assistant ending, createCallback, flagEmergency, book_job, or a caller
+ * who already texted does not get that cut-off SMS.
  * Replies go to the AI text conversation (text-agent.ts), which books with Mike's tools and
  * hands off to the office (Liz) when needed.
  *
@@ -19,6 +21,7 @@ import { staffLines } from '../ads/staff-lines.ts';
 import { type OutreachAttempt } from '../ads/callbacks.ts';
 import { PORTED_LINES, TRACKING_SOURCES } from '../phone-calls/config.ts';
 import { doNotCallText, zonedParts, DEFAULT_HOLD_PHRASES } from './mike-callback.ts';
+import { cutoffSkipReason } from './cutoff-sms.ts';
 
 /** Brighton's cell. Test calls come from here; it never gets a real follow-up text. */
 export const OWNER_TEST_NUMBERS = ['4083181171', '7603312502', '7604630493'];
@@ -43,6 +46,10 @@ export interface TextCandidate {
   vendor: boolean;
   /** Set when this candidate is a Mike call, so a booking row for that call can match. */
   vapiCallId?: string | null;
+  endedReason?: string | null;
+  callOutcome?: string | null;
+  durationSec?: number | null;
+  transcript?: string | null;
 }
 
 export interface TextConfig {
@@ -213,8 +220,10 @@ export interface TextContext {
   /** Earlier text rows (any outcome). */
   texts: Array<{ key: string; phone: string | null; outcome: string; sentAt: string | null }>;
   staffPhones: Set<string>;
-  /** Real-booking evidence. Callback and emergency rows are ignored. */
+  /** Real-booking evidence. Callback and emergency rows skip the cut-off SMS separately. */
   bookings: BookingRow[];
+  /** Inbound customer texts, used to skip a follow-up when they already engaged. */
+  inboundSms: Array<{ phone: string | null; at: string }>;
 }
 
 export type TextDecision =
@@ -277,6 +286,26 @@ export function decideText(
   if (mikeCallFinished({ vapiCallId: call.vapiCallId ?? null, phone: call.phone, at: call.at }, ctx.bookings ?? [])) {
     return { action: 'skip', reason: 'booked' };
   }
+  const cutoffSkip = cutoffSkipReason(
+    {
+      phone: call.phone,
+      at: call.at,
+      trigger: call.trigger,
+      endedReason: call.endedReason,
+      callOutcome: call.callOutcome,
+      durationSec: call.durationSec,
+      transcript: call.transcript,
+      vapiCallId: call.vapiCallId,
+      summary: call.summary,
+    },
+    {
+      bookings: ctx.bookings ?? [],
+      inboundSms: ctx.inboundSms ?? [],
+      nowMs: now.getTime(),
+      booked: false,
+    },
+  );
+  if (cutoffSkip) return { action: 'skip', reason: cutoffSkip };
 
   const to = `+1${phone}`;
   const body = textBody(call.trigger, config.option);

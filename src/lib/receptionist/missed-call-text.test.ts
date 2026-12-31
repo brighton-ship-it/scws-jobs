@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { decideText, textConfig, textAllowedFor, textBody, mikeCallFinished, newestPerPhone, callerTurns, trackingNumberForCaller, classifyInboundParents, parseTwilioLegs, WORDING, STOP_WORDS, type TextCandidate, type TextContext, type TwilioLeg } from './missed-call-text.ts';
+import { decideText, textConfig, textAllowedFor, textBody, mikeCallFinished, newestPerPhone, callerTurns, trackingNumberForCaller, classifyInboundParents, parseTwilioLegs, WORDING, STOP_WORDS, isRealBookingServiceType, type TextCandidate, type TextContext, type TwilioLeg } from './missed-call-text.ts';
 import { PORTED_LINES, TRACKING_SOURCES } from '../phone-calls/config.ts';
 import { sendTextMessage, TextNotAllowedError, handleTextReply } from './missed-call-text-run.ts';
 
@@ -11,7 +11,7 @@ const call = (over: Partial<TextCandidate> = {}): TextCandidate => ({
 });
 const ctx = (over: Partial<TextContext> = {}): TextContext => ({
   laterInbound: [], voiceAttempts: [], work: new Map(), activeJobPhones: new Set(), unpaidPhones: new Set(),
-  holdPhones: new Set(), holdNotes: [], dncPhones: new Set(), texts: [], staffPhones: new Set(), bookings: [], ...over,
+  holdPhones: new Set(), holdNotes: [], dncPhones: new Set(), texts: [], staffPhones: new Set(), bookings: [], inboundSms: [], ...over,
 });
 const FULL = { MISSED_CALL_TEXT_ENABLED: 'true' } as NodeJS.ProcessEnv;
 
@@ -118,6 +118,9 @@ describe('wording and helpers', () => {
     assert.equal(mikeCallFinished({ vapiCallId: 'v1', phone: '+16195550142', at: '2026-10-19T16:55:00Z' }, [{ ...callback, serviceType: 'Job' }]), true);
     assert.equal(mikeCallFinished({ vapiCallId: null, phone: '+16195550142', at: '2026-10-19T16:55:00Z' }, [{ ...callback, vapiCallId: null, serviceType: 'On-site assessment' }]), true);
     assert.equal(mikeCallFinished({ vapiCallId: 'v2', phone: '+17605550000', at: '2026-10-19T16:55:00Z' }, [{ ...callback, serviceType: 'Job' }]), false);
+    assert.equal(isRealBookingServiceType('pump service call'), false);
+    assert.equal(isRealBookingServiceType('Service Call'), false);
+    assert.equal(mikeCallFinished({ vapiCallId: 'v4', phone: '+16195550142', at: '2026-10-19T16:55:00Z' }, [{ ...callback, vapiCallId: 'v4', serviceType: 'Caller asked about a service call' }]), false);
   });
   it('newest call per phone; caller turns; STOP words', () => {
     const out = newestPerPhone([call({ key: 'a', at: '2026-10-19T16:00:00Z' }), call({ key: 'b', at: '2026-10-19T16:30:00Z' })]);
@@ -190,14 +193,19 @@ describe('Brighton 10/29: text unless there was a real booking', () => {
     }
   });
 
-  it('texts a Mike call that only filed a callback request', () => {
+  it('does not text a Mike call that already filed a callback request', () => {
     const row = one([parent('CAm', 90), child('CAmike', 'CAm', MIKE, 70)]);
     assert.equal(row.candidate?.trigger, 'mike_unfinished');
     const callback = { vapiCallId: 'v-cb', phone: CALLER, at: '2026-10-19T16:56:00Z', serviceType: 'Callback', kind: 'booking_request' as const };
     assert.equal(mikeCallFinished({ vapiCallId: 'v-cb', phone: CALLER, at }, [callback]), false);
-    const sent = decideText({ ...row.candidate!, vapiCallId: 'v-cb' }, ctx({ bookings: [callback] }), f, NOW, 'mobile');
-    assert.equal(sent.action, 'send');
-    if (sent.action === 'send') assert.match(sent.body, /cut off/);
+    const skipped = decideText({
+      ...row.candidate!,
+      vapiCallId: 'v-cb',
+      durationSec: 115,
+      endedReason: 'assistant-ended-call',
+      transcript: 'AI: What is going on?\nUser: Need a booster pump\nAI: I will have the office call you.',
+    }, ctx({ bookings: [callback] }), f, NOW, 'mobile');
+    assert.deepEqual(skipped, { action: 'skip', reason: 'callback' });
   });
 
   it('skips a Mike call that ended in a real booking', () => {
@@ -224,6 +232,16 @@ describe('Brighton 10/29: text unless there was a real booking', () => {
     const under = one([parent('CA19', 40), child('CA19shop', 'CA19', SHOP, 19)]);
     assert.equal(under.candidate?.trigger, 'ring_hangup');
     assert.equal(decideText(under.candidate!, ctx(), f, NOW, 'mobile').action, 'send');
+  });
+
+  it('still texts a ring hang-up or voicemail even if the caller already texted', () => {
+    const inbound = [{ phone: CALLER, at: '2026-10-19T16:50:00Z' }];
+    const ring = decideText(call({ trigger: 'ring_hangup', summary: 'Hung up while ringing.' }), ctx({ inboundSms: inbound }), f, NOW, 'mobile');
+    assert.equal(ring.action, 'send');
+    if (ring.action === 'send') assert.match(ring.body, /Sorry we missed your call/);
+    const voicemail = decideText(call({ trigger: 'voicemail', summary: 'Left a voicemail.' }), ctx({ inboundSms: inbound }), f, NOW, 'mobile');
+    assert.equal(voicemail.action, 'send');
+    if (voicemail.action === 'send') assert.match(voicemail.body, /Sorry we missed your call/);
   });
 });
 
