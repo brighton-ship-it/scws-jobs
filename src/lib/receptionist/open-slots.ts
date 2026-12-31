@@ -7,11 +7,10 @@
  * working-days data and the service techs historically have no weekend visits, so an
  * empty board on a weekend must not be read as "available". A slot is returned
  * only when it does not overlap a Jobber visit for an allowlisted tech
- * (Ramona: Brian Eads; Anza: Cowin; desert: both). Jeremiah Biliunas is bookable
- * in every territory on Wednesday–Friday, and on Saturday/Sunday only when his
- * name is in RECEPTIONIST_WEEKEND_TECHS. Monday/Tuesday stay with the territory
- * primary. Fallback techs Chris/Haze/Colton/Sergio are offered only when strictly
- * earlier and fully open. After-hours callers (including Friday night) are offered
+ * (primary pool: David Tucker, Marshall Car, Cowin, Jeremiah Biliunas, Brian Eads).
+ * Saturday/Sunday slots exist only for a tech whose name is in
+ * RECEPTIONIST_WEEKEND_TECHS. Fallback techs Chris/Haze/Colton/Sergio are offered
+ * only when strictly earlier and fully open. After-hours callers (including Friday night) are offered
  * the next open window. If no allowed tech has a window, return no slots. If
  * Jobber is down, return no slots — never invent times or assign Travis or Doug.
  *
@@ -708,7 +707,7 @@ export function computeOpenSlots(options: {
   return slots;
 }
 
-/** First allowlisted tech who is free at a window wins (Cowin before Brian in the desert). */
+/** First allowlisted tech who is free at a window wins (primary pool order). */
 export function mergeOpenSlots(slotsByTech: OpenSlot[][], maxSlots = MAX_OPEN_SLOTS): OpenSlot[] {
   const byStart = new Map<string, OpenSlot>();
   for (const slots of slotsByTech) {
@@ -953,8 +952,8 @@ export async function lookupOpenSlots(
         env,
       }).filter((slot) => isAllowlistedTechId(slot.technicianId, primaryAllowIds))
     );
-    // Jeremiah's calendar is read here. Territory primary still wins the same startAt.
-    // Mon/Tue are dropped; Sat/Sun stay off unless his name is on the weekend roster.
+    // Extra roster (empty after Dec 31 2026). Primary pool already includes Jeremiah.
+    // Same startAt still prefers the earlier primary tech.
     const extraSlotsByTech = extraResolved.map((tech) =>
       computeOpenSlots({
         occupied,

@@ -1,44 +1,57 @@
 /**
- * Shop assignment for Sarah's $200 service call.
+ * Shop assignment for the $200 service call (AI receptionist and any slot lookup
+ * that shares this roster).
  *
- * Territories (Brighton, authoritative):
- *   Ramona / west / central SD → Brian Eads only
- *   Anza / high-desert         → Cowin
- *   Borrego / Anza-side desert → Cowin AND Brian (earliest open slot across both)
+ * Primary pool (Brighton, Dec 31 2026), same order in every territory:
+ *   1. David Tucker
+ *   2. Marshall Car
+ *   3. Cowin
+ *   4. Jeremiah Biliunas
+ *   5. Brian Eads
+ * Earliest open slot still wins. When two primary techs are free at the same
+ * start, the roster order above is the tie-break. Territory classification is
+ * kept for fallback location gating and travel estimates.
  *
- * Brian and Cowin are identified from this repo's team roster emails
- * (scripts/seed-team.ts), then the Jobber users query id. Never guess Travis.
- * Doug Pollack is deactivated in Jobber (Oct 2026) and is blocked by name and user id.
+ * Techs are identified from roster emails, then the Jobber users query id.
+ * Never guess Travis. Doug Pollack is deactivated in Jobber (Oct 2026) and is
+ * blocked by name and user id.
  *
- * Fallback service techs (Oct 10 2026, Brighton): Chris Glass, Haze Tarbell, Colton
+ * Fallback / overflow (Oct 10 2026, Brighton): Chris Glass, Haze Tarbell, Colton
  * Hagler, Sergio Valdovinos Mendez. They are offered only when their Jobber calendar is
  * empty for the window AND the slot is strictly earlier than the primary pool's first
  * slot (or the primary pool has none). They apply to every territory.
  *
- * Jeremiah Biliunas (Oct 24 2026, Brighton) is bookable in every territory on
- * Wednesday–Friday, and on Saturday/Sunday when RECEPTIONIST_WEEKEND_TECHS lists his
- * exact Jobber name. Monday and Tuesday stay with the territory primary (Brian/Cowin).
- * He is not a fallback and he is not selected by setting the weekend roster to "all".
- *
  * Never assign Travis, Brighton, Doug Pollack, a drill crew, or anyone else outside
- * the primary pool, the fallback roster, and that extra roster.
+ * the primary pool and the fallback roster.
  */
 
 import { getCountyByCity } from '../tax-rates.ts';
 
+export const TECH_DAVID_TUCKER = 'David Tucker';
+export const TECH_MARSHALL_CAR = 'Marshall Car';
 export const TECH_COWIN = 'Cowin';
+export const TECH_JEREMIAH_BILIUNAS = 'Jeremiah Biliunas';
 export const TECH_BRIAN_EADS = 'Brian Eads';
 
 export type ShopTerritory = 'ramona' | 'anza' | 'desert';
 
-/** Exact identities — roster emails. */
+/** Exact identities — roster emails and known Jobber user ids. */
 export const SERVICE_TECH_ROSTER = {
-  brian: {
-    key: 'brian' as const,
-    name: TECH_BRIAN_EADS,
-    email: 'brian@scwellservice.com',
+  david: {
+    key: 'david' as const,
+    name: TECH_DAVID_TUCKER,
+    email: 'david@scwellservice.com',
     altNames: [] as string[],
-    envIdKey: 'JOBBER_TECH_BRIAN_EADS_ID' as const,
+    envIdKey: 'JOBBER_TECH_DAVID_TUCKER_ID' as const,
+    jobberId: 'Z2lkOi8vSm9iYmVyL1VzZXIvNDQ1ODAxNQ==',
+  },
+  marshall: {
+    key: 'marshall' as const,
+    name: TECH_MARSHALL_CAR,
+    email: 'marshall@scwellservice.com',
+    altNames: [] as string[],
+    envIdKey: 'JOBBER_TECH_MARSHALL_CAR_ID' as const,
+    jobberId: 'Z2lkOi8vSm9iYmVyL1VzZXIvMjkxMTA4Mg==',
   },
   cowin: {
     key: 'cowin' as const,
@@ -46,8 +59,34 @@ export const SERVICE_TECH_ROSTER = {
     email: 'cowin@scwellservice.com',
     altNames: [] as string[],
     envIdKey: 'JOBBER_TECH_COWIN_ID' as const,
+    jobberId: 'Z2lkOi8vSm9iYmVyL1VzZXIvMjkwNDcxNQ==',
+  },
+  jeremiah: {
+    key: 'jeremiah' as const,
+    name: TECH_JEREMIAH_BILIUNAS,
+    email: 'jeremiah@scwellservice.com',
+    altNames: [] as string[],
+    envIdKey: 'JOBBER_TECH_JEREMIAH_BILIUNAS_ID' as const,
+    jobberId: 'Z2lkOi8vSm9iYmVyL1VzZXIvNDQzODgyOQ==',
+  },
+  brian: {
+    key: 'brian' as const,
+    name: TECH_BRIAN_EADS,
+    email: 'brian@scwellservice.com',
+    altNames: [] as string[],
+    envIdKey: 'JOBBER_TECH_BRIAN_EADS_ID' as const,
+    jobberId: 'Z2lkOi8vSm9iYmVyL1VzZXIvMzE0NTY5Mw==',
   },
 };
+
+/** Primary service-call pool, Brighton Dec 31 2026. Order is the same-slot tie-break. */
+export const PRIMARY_SERVICE_TECH_ORDER = [
+  SERVICE_TECH_ROSTER.david,
+  SERVICE_TECH_ROSTER.marshall,
+  SERVICE_TECH_ROSTER.cowin,
+  SERVICE_TECH_ROSTER.jeremiah,
+  SERVICE_TECH_ROSTER.brian,
+] as const;
 
 /** Everyone else on the roster Sarah must never assign. */
 export const BLOCKED_SERVICE_EMAILS = new Set([
@@ -62,7 +101,6 @@ export const BLOCKED_SERVICE_EMAILS = new Set([
   'damian@scwellservice.com',
   'dylan@scwellservice.com',
   'jeff@scwellservice.com',
-  'marshall@scwellservice.com',
 ]);
 
 /** Deactivated / former Jobber users, blocked by id even if their name changes. */
@@ -125,27 +163,24 @@ export const FALLBACK_TECH_ROSTER = {
 };
 
 /**
- * Extra bookable tech. Not part of the Mon/Tue territory primary and not a fallback.
- * weekdayPool is PT weekday indexes (Sun=0 … Sat=6) he may be offered on besides
- * Saturday/Sunday, which stay gated by RECEPTIONIST_WEEKEND_TECHS.
+ * Jeremiah is now in the primary pool. Kept so older imports still resolve his
+ * identity; weekdayPool is unused for assignment (he is bookable Mon–Fri like
+ * the rest of the primary pool). Weekend days still require RECEPTIONIST_WEEKEND_TECHS.
  */
 export const WEEKEND_EXTRA_TECH_ROSTER = {
   jeremiah: {
-    key: 'jeremiah' as const,
-    name: 'Jeremiah Biliunas',
-    email: 'jeremiah@scwellservice.com',
-    altNames: [] as string[],
-    envIdKey: 'JOBBER_TECH_JEREMIAH_BILIUNAS_ID' as const,
-    weekdayPool: [3, 4, 5] as const, // Wed, Thu, Fri
+    ...SERVICE_TECH_ROSTER.jeremiah,
+    weekdayPool: [1, 2, 3, 4, 5] as const,
   },
 };
 
 export type ShopTech = {
-  key: 'cowin' | 'brian' | 'chris' | 'haze' | 'colton' | 'sergio' | 'jeremiah';
+  key: 'david' | 'marshall' | 'cowin' | 'jeremiah' | 'brian' | 'chris' | 'haze' | 'colton' | 'sergio';
   name: string;
   email: string;
   altNames: string[];
   envIdKey: string;
+  jobberId?: string;
 };
 
 export type WeekendExtraTech = ShopTech & {
@@ -360,21 +395,22 @@ export function fallbackHomeZones(env: NodeJS.ProcessEnv = process.env): Map<str
   return out;
 }
 
-/** Allowed Sarah assignees for this job location. */
-export function allowedTechsForLocation(input: {
+/** Primary service-call pool. Same five techs in every territory. */
+export function primaryServiceTechs(): ShopTech[] {
+  return PRIMARY_SERVICE_TECH_ORDER.map((tech) => ({ ...tech, altNames: [...tech.altNames] }));
+}
+
+/**
+ * Allowed service-call assignees for this job location.
+ * Location still classifies territory for fallback gating; the primary pool is
+ * the same five techs everywhere (Dec 31 2026).
+ */
+export function allowedTechsForLocation(_input: {
   city?: string | null;
   address?: string | null;
   zip?: string | null;
 }): ShopTech[] {
-  const territory = assignShopTerritory(input);
-  if (territory === 'desert') {
-    // Anza tech first so ties go to Cowin; Brian is merged in so the earliest slot wins.
-    return [{ ...SERVICE_TECH_ROSTER.cowin }, { ...SERVICE_TECH_ROSTER.brian }];
-  }
-  if (territory === 'anza') {
-    return [{ ...SERVICE_TECH_ROSTER.cowin }];
-  }
-  return [{ ...SERVICE_TECH_ROSTER.brian }];
+  return primaryServiceTechs();
 }
 
 /** Fallback techs: same for every territory. Order is the tie-break order. */
@@ -438,6 +474,7 @@ export function userMatchesTech(user: JobberUser, tech: ShopTech): boolean {
   const names = [tech.name, ...(tech.altNames || [])].map((value) => value.toLowerCase());
 
   if (expectedEmail && email && email === expectedEmail) return true;
+  if (tech.jobberId && user.id === tech.jobberId) return true;
   if (names.includes(name)) return true;
   return false;
 }
@@ -504,9 +541,12 @@ export function resolveFallbackTechs(
   return resolved;
 }
 
-/** Jeremiah (and any later weekend-extra roster entry), matched like the other techs. */
+/**
+ * Extra weekday roster. Empty after Dec 31 2026: Jeremiah is in the primary pool.
+ * Kept so lookupOpenSlots can still merge a future extra without a second code path.
+ */
 export function weekendExtraTechs(): WeekendExtraTech[] {
-  return [{ ...WEEKEND_EXTRA_TECH_ROSTER.jeremiah }];
+  return [];
 }
 
 export function resolveWeekendExtraTechs(
@@ -524,7 +564,7 @@ export function resolveWeekendExtraTechs(
   return resolved;
 }
 
-/** Spoken list: "Brian Eads" or "Cowin or Brian Eads". */
+/** Spoken list: "David Tucker" or "Cowin or Brian Eads". */
 export function formatTechNames(names: string[]): string {
   const unique = names.map((name) => name.trim()).filter(Boolean);
   if (unique.length === 0) return '';
